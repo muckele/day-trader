@@ -1,6 +1,9 @@
 # Stage 2 — design decisions for the real M4 gate
 
-**Status: PROPOSED (fix round 2).** Written 2026-11-25 for owner review. Nothing here is approved.
+**Status: APPROVED 2026-11-25.**
+- **Owner's words:** "Approve all", in reply to "Do you approve the 21 Stage 2 decisions as recommended?".
+- **What was approved:** every recommended option, S2-D1 to S2-D21, exactly as written below (text of fix round 2, `f1a345e`). It covers design direction only.
+- **What still needs separate approval:** every real action (push, construction, download, signing, VM start) remains its own owner-approval stop in the session where it runs. So does any Phase 4 contract amendment.
 
 - **Revision:** in the folder `~/day-trader-evidence/production-acceptance-tooling/20261125T170349Z-stage2-plan/`:
   - fix round 1 answers the independent review `plan-review.md` (REJECT: Critical 2, Important 12, Minor 16);
