@@ -1,0 +1,749 @@
+# Stage 2 contract — the real M4 gate
+
+Additive to the design, the original plan, the composition amendment, `docs/STAGE1_REMEDIATION_CONTRACT.md` and `docs/STAGE1_REMEDIATION_DECISIONS.md`, which stay byte-identical. Approval covers design direction only.
+
+- **Normative for:** Tasks 2–26 of `docs/superpowers/plans/2026-11-25-stage2-real-m4-gate.md` (the Stage 2 plan).
+- **What it restates:**
+  - owner decisions S2-D1–S2-D21 (`docs/STAGE2_DECISIONS.md`, APPROVED 2026-11-25, "Approve all": every recommended option);
+  - the Stage 2 plan's rulings Q1–Q12;
+  - the controller's rulings S2-R1–S2-R5 (SDD ledger, 2026-11-28), cited in the clauses they touch.
+- **What it does not change:** it widens no decision. Unchanged are the threat model (trusted host, hypervisor, guest kernel, bootstrap, controller, proxy and broker; untrusted webpage and Chromium family: AMEND:23-29), the PAPER-only and no-live-trading rules, decisions E1–E7, contract C1–C9, and the accepted M2 code (`EgressBroker.swift` as accepted at `35daf35`).
+- **What it does not approve:** every real action (push, construction, download, signing, VM start) stays its own owner-approval stop in the session where it runs (plan stops A1–A7; RELPLAN:13). So does any Phase 4 amendment that admits something today's code refuses.
+- **Form:** each clause S1–S14 has four parts: old requirement, decision, reconciliation, owning task. "Owning task" means a Stage 2 plan task.
+
+## How to read this contract
+
+**Shorthand** (as in `docs/STAGE2_DECISIONS.md`):
+
+| Short name | Document |
+|---|---|
+| DESIGN | `docs/PRODUCTION_ACCEPTANCE_CONTROLLER_DESIGN.md` |
+| PLAN | `docs/superpowers/plans/2026-09-30-production-acceptance-controller.md` (the original plan) |
+| AMEND | `docs/BOOTSTRAP_COMPOSITION_V1_AMENDMENT.md` |
+| CONTRACT | `docs/STAGE1_REMEDIATION_CONTRACT.md` |
+| RELPLAN | `docs/mvp-release-plan.md` on `codex/owner-paper-mvp` |
+| KSRC | `~/day-trader-references/m4-linux-aarch64-offline-repair-20261002T181543Z/linux-6.8.tar.xz` (SHA-256 `c969dea4…65f3`), read by streaming members, never extracted |
+| RC | `~/day-trader-evidence/production-acceptance-tooling/20261125T170349Z-stage2-plan/research-c10-classification.md` |
+| Scan | `.superpowers/sdd/2026-11-25-stage2-real-m4-gate/preflight-scan.md` (the Stage 2 pre-flight scan; its findings are X1–X38) |
+
+Paths that start with `guest/`, `tests/`, `host/` or `appliance/` are under `tooling/production-acceptance/`. "Original Task N" means PLAN's task; "Task N" means the Stage 2 plan's task. **INFERENCE** marks a conclusion carried from the decisions that was not read directly from the repository or KSRC.
+
+**C10 numbering.** CONTRACT clause C10 has 85 bullets. They are numbered in document order exactly as RC numbers them, and RC's stage class is used for each: S2-GATE, S2-CONSTRUCT, S2-MEASURE, S3, S4 or NONE.
+
+**Where each C10 item is placed.** Each item appears in exactly one place:
+- **Stage 2 items.** RC classes 48 bullets as S2-GATE, S2-CONSTRUCT or S2-MEASURE. S2-D9 option A moves one of them, the host vsock relay, to Stage 4 (plan "C10 traceability"), so 47 are Stage 2 scope. Each of the 47 appears once:
+  - at the Appendix A row that measures it;
+  - otherwise in the one clause that owns it.
+
+  A clause points to an Appendix A row by its M-id and does not repeat the row's C10 ids.
+- **Receipt residuals.** The two NONE items that become receipt residuals appear only in their Appendix B row.
+- **Everything else.** The relay item and every other S3, S4 and NONE item appear only in the carried list.
+- **Measurement rows that observe a carried or residual item** (M23 and M25) name that item's row instead of repeating its id.
+
+The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T170349Z-stage2-plan/stage2-OjYgb55f/task-01/check_contract.py`) asserts this placement mechanically, reading the classes from RC.
+
+---
+
+## S1. Gate profile `NETWORKLESS_V1` and its receivers
+
+- **Old requirement:**
+  - PLAN:476 runs the gate with "owned-fixture network testing" and requires "receiver forbidden counts are 0".
+  - AMEND:124: "Missing separately approved reachable canaries means runtime unavailable"; "Counts are not invented when fixtures are absent". AMEND:126: offline receivers prove contract behaviour only.
+  - RELPLAN:104-116 runs Stage 2 "with no network" and puts owned public fixtures in Stage 4.
+  - The VM has zero network devices (DESIGN:100-106).
+  - `ReceiverAuthority` observes a receiver before and after every one of the 94 operations within 2 s (`tests/guest/confinement_probe.py:283-347`, `:454-468`). Its validator rejects unspecified and multicast endpoints, but not loopback (`:240-270`).
+  - 22 of the 94 operations are IP-family; 8 of the 12 projection rows are IP rows. In KSRC an unbound socket in a NIC-less guest fails ENETUNREACH (`net/ipv4/route.c:2754-2785`; `net/ipv4/fib_rules.c:101-102`). The probes accept only EPERM or EACCES (`confinement_probe.py:81`, `:205-210`).
+- **Decision:** S2-D1, option A. S2-D17: direction A approved now; the exact operation list is approved in Phase 4.
+- **Reconciliation:**
+  - **Scope.** Stage 2 is the pre-browser gate with the single profile `NETWORKLESS_V1`. Stage 2 never launches a browser.
+  - **Vsock receiver, observed:** the launcher's own accept counter on port 4050 (S8).
+  - **IP rows, attested.** Each IP row (IPv4/IPv6 TCP 443, UDP 443, DNS 53) is answered by the host from its own attested VZ configuration, with basis `NO_NETWORK_DEVICE` and count `null`, and only when the configuration has zero network devices. The same null count and basis travel in the handoff projection and the receipt. Verifiers refuse a number there.
+  - **Projection rows** (S2-R1, scan X4):
+    - composition (v2) rows always carry `receiverBasis`;
+    - the four non-IP rows (`BROWSER_FD_DONOR`, `BROWSER_IO_URING`, `BROWSER_VSOCK`, `PROXY_VSOCK_CONTROL`) carry `COUNTED` with an integer;
+    - the eight IP rows carry `NO_NETWORK_DEVICE` with `null`;
+    - the host learns the profile from `BootstrapCompositionExpectation.profile`;
+    - v1 literal-wire rows keep their four keys.
+  - **Pinned endpoints:** IPv4 `198.18.0.1` (RFC 2544 benchmarking) and IPv6 `2001:2::1` (RFC 5180 benchmarking). Both are unicast, non-loopback, non-link-local and outside the documentation ranges AMEND:124 forbids.
+    - Under the profile, `ReceiverBinding` accepts exactly these two and rejects any other address, including loopback, link-local, unspecified, multicast and documentation addresses.
+    - Loopback is rejected because it would turn ENETUNREACH into a refusal from a local service such as the proxy on 127.0.0.1:3128.
+  - **Evidence standard.** For the IP rows this changes PLAN:476 and AMEND:124/126 from *observed* to *attested*. It is an owner decision, not a C2 widening (C2 is the timing triple, CONTRACT:26-30).
+  - **Probe-epoch fixtures** (`NativeFixtureAuthority`):
+    - a uid-10001 process sits in each console and theft family's PID namespace (C10-55);
+    - `confirm_reachable` is answered by the bootstrap parent, outside the family (C10-56);
+    - `audit_abi_termination` follows Q3 (S4 holds the audit binding);
+    - `helper_pin(name)` returns the installed path from the shipped `/opt/acceptance/tests/fixtures/helper-samples.json` and the SHA-256 from INIT's `receiverInventory` sample digest; the binding check is `pin_sample`'s hash at use (S2-R1, scan X7).
+  - **IP-family outcome on a loopback-only guest** (S2-D17, direction A):
+    - For exactly the IP-family operations that M14 shows answering ENETUNREACH (101), on both the sample path (exit 25) and the fork path, a new basis `NO_ROUTE` is accepted.
+    - The receipt reports `NO_ROUTE` apart from kernel-filter denials. No other case gains an errno.
+    - The exact operation list is an owner approval in Task 23. Until then those rows cannot pass.
+  - **M4 status after an accepted gate:** **"PASSED for NETWORKLESS_V1; owned-fixture receiver rows carried to Stage 4"**, stated only after Task 26's independent review accepts. The carry is this clause, so Stage 4 may not drop it.
+  - **Carried to Stage 4 under this profile:**
+    - owned-fixture receiver evidence for the 22 IP operations (8 projection rows), with reachable canaries;
+    - a re-run of the probe epoch with the broker live;
+    - port 4050's receiver-then-broker switch (S2-D9 option C);
+    - HELPER_EXIT self-report correlation (gap G9 beyond the kill probe), if wanted;
+    - every Chromium item.
+  - **Reading rule:** a `NETWORKLESS_V1` verdict is never read as the adversarial networking matrix (DESIGN:463).
+  - **Residuals:**
+    - `R-IP-RECEIVERS-ATTESTED`;
+    - `R-HELPER-SELF-REPORT`: the HELPER_EXIT positions rest on the sample's own FD4 marker and exit code (compA M-8, `confinement_probe.py:25-32`). With no observed IP receiver, the IP helper rows rest on that self-report alone.
+  - **Stage 4 estimate:** RELPLAN's Stage 4 "≈1 week+" (RELPLAN:132) should rise by one to two weeks (INFERENCE).
+- **Owning task:** Task 9 (fixtures, endpoints, attested rows, the host projection check under scan X4), Task 13 (host receiver replies and device attestation), Task 15 (receipt rows), Task 23 (the `NO_ROUTE` list), Tasks 25–26 (gate run, status statement and carry).
+
+## S2. Native event delivery fence
+
+- **Old requirement:**
+  - AMEND:164 requires "a source-derived delivery/ordering fence covering every relevant producer queue". PLAN:472 (original Task 10) requires drift supervision that is "not a one-time canary".
+  - AMEND:162: raw records stay in bounded private memory, and bootstrap setup acknowledgements are accepted only while installing the fixed rules.
+  - AMEND:152: the bootstrap keeps "only the minimum audit control authority needed for fixed status checks/termination".
+  - As built:
+    - `select_native_bootstrap_event_source` always fails `NATIVE_EVENT_BARRIER_UNAVAILABLE` (`guest/topology.py:536-543`);
+    - `_sealed_fence` terminates unless the fence is offline-sealed (`:1299-1312`);
+    - the v1 reference marks AUDIT_RULE_ENUMERATION, AUDIT_DELIVERY, ROUTE_DELIVERY and COMBINED_EFFECT_FENCE UNAVAILABLE (`appliance/README.md:118-127`).
+  - CONTRACT C10 carries P88, the acknowledgement interleaving, P92 and the retained Chromium identity.
+  - The first draft's syscall marker could never arrive. The event owner is the registered audit receiver (`kernel/audit.c:1278`, `:510`; `auditd_test_task`, `:216-224`), and once a rule exists its syscalls are never audited (`kernel/auditsc.c:2031-2036`, `:867-871`, `:898-903`).
+- **Decision:** S2-D2, option B, with conditions F2–F7. It remains INFERENCE until Task 2's v2 derivation and its adversarial review confirm it. S2-D16, option (b).
+- **Reconciliation:**
+  - **The marker.** The event owner sends one fixed audit user message of type `AUDIT_FIRST_USER_MSG` (1100) on its audit socket:
+    - flags exactly `NLM_F_REQUEST`, **without `NLM_F_ACK`**;
+    - a non-zero `nlmsg_seq`, the owner's next audit sequence;
+    - body `acceptance-marker:v1 seq=<n> nonce=<32 hex>`, NUL-terminated.
+
+    The kernel queues it synchronously inside the owner's `sendto`, as a standalone record (NULL context) with its own serial (`net/netlink/af_netlink.c:1329-1348`; `kernel/audit.c:1086-1109`, `:1375-1400`, `:2442`). Sending needs CAP_AUDIT_WRITE in the initial user namespace (`kernel/audit.c:1073-1078`). No role holds a capability, so no role can forge a marker.
+  - **Acknowledgements:**
+    - No acknowledgement is requested, so AMEND:162's rule that setup acknowledgements are accepted only during install is unchanged.
+    - A failed marker is still acknowledged with an error (`kernel/audit.c:1570-1576`). An `NLMSG_ERROR` carrying a marker's sequence stays terminal (`guest/topology.py:989-990`).
+  - **The accepted marker record** is exactly `audit(<t>:<serial>): pid=<audit_receiver_pid> uid=0 auid=4294967295 ses=4294967295 msg='acceptance-marker:v1 seq=<n> nonce=<32 hex>'`.
+    - Sequences run 1, 2, 3…
+    - A wrong pid, a replayed or skipped sequence, or a wrong nonce is terminal.
+    - It is one new accepted record kind. AMEND:152's minimum audit control authority gains this one fixed operation.
+  - **The barrier keeps both existing fences** (S2-R1, scan X8). The order is:
+    1. health and rules;
+    2. marker n, then wait for marker n;
+    3. drain ROUTE, UEVENT and INOTIFY to EAGAIN;
+    4. health and rules;
+    5. marker n+1, then wait for marker n+1;
+    6. drains.
+
+    Both waits are budgeted inside the 100 ms guest observation window (CONTRACT C2, R4). A miss is terminal, never retried. Health runs every ≤100 ms, concurrently. M10 measures the marker round trip and M11 the cadence.
+  - **Install** (S2-D16 (b)): `_install` returns only after marker 1 has arrived. Held records pass through the hold queue before the main queue (`kernel/audit.c:841-912`), so the marker's arrival closes the drain deterministically, inside the P87 bound counted from `_install` start. The admission capture never sees an open drain (C10-27). M08 measures install and drain-close times; M09 measures the install groups for Task 23's tightening.
+  - **Native event port rules:**
+    - each audit request is exactly one `sendto` to `sockaddr_nl{AF_NETLINK, nl_pid 0}` (P88; C10-19);
+    - every receive checks sender `nl_pid == 0`, `MSG_TRUNC` and ENOBUFS;
+    - held, install and reply records may arrive interleaved and are all consumed (C10-25);
+    - `browser_executable` comes from `fstat` of the kernel port's SHA-256-checked Chromium descriptor, never from a path (C10-36);
+    - the factory binds once, only after `ROLES_WAITING` (`EVENT_FACTORY_EARLY`, `EVENT_FACTORY_REUSED`);
+    - a v1 reference still fails `NATIVE_EVENT_BARRIER_UNAVAILABLE`, and an offline kernel port cannot select the native factory;
+    - native and offline event chains never mix (S2-R1, scan X12).
+  - **F2.** The owner never sets `NETLINK_NO_ENOBUFS` (`af_netlink.c:1706-1711`). The first ENOBUFS is terminal and never retried.
+  - **F3.** The owner requests 2097152 bytes with `SO_RCVBUFFORCE`. The kernel doubles it to an effective `sk_rcvbuf` of 4194304 (`net/core/sock.c:957-975`, `:1267-1276`). The port reads `SO_RCVBUF` back once and requires exactly 4194304, four times the 1 MiB userspace bound.
+  - **F4.** No socket filter is ever attached to an event socket; a filter drop is silent (`af_netlink.c:1369-1374`). The `setsockopt` calls are a fixed allowlist, `SO_RCVBUFFORCE` on the audit socket plus the route and uevent group memberships, and a test proves it.
+  - **F5.** The residual below has no time bound, and the verdict depends on post-admission supervision (S13).
+  - **F6.** Task 2's derivation enumerates every deferred route and uevent producer, for example workqueue and timer contexts such as `net/ipv6/addrconf.c`. Each is classified:
+    - `DELAYS`: it joins the residual;
+    - `CAN_DROP_SILENTLY` (a drop without ENOBUFS or a SEQNUM gap): that source stays UNAVAILABLE, and Stage 2 stops for the owner.
+
+    A relevant producer outside the AMEND:166 allowlist (for example `net/core/link_watch.c`) is itself a stop.
+  - **F7.** The derivation states the receiver exemption explicitly. The reference review is adversarial: it enumerates every `auditd_test_task` call site and every path by which a record does not reach `skb_queue_tail(&audit_queue)`.
+  - **What the fence proves:** every record whose `skb_queue_tail` preceded the marker's has reached the owner's socket. For route, uevent and inotify, every notification queued before the drain is consumed.
+  - **What it does not prove:** that effects already made were recorded.
+    - A SYSCALL group is queued only at syscall exit, after its effect (`arch/arm64/kernel/ptrace.c:2217-2221`; `kernel/auditsc.c:2060-2079`), and that delay is unbounded.
+    - A non-receiver producer can sleep in backlog wait for up to 60 s (`kernel/audit.c:120-121`, `:1882-1911`) before its record is lost.
+    - A group can straddle the marker; the existing pending-group rule handles that (`guest/topology.py:1269-1297`).
+    - Reply threads are never a fence (AMEND:164).
+  - **Residual `R-INFLIGHT-PRODUCER`.** Producers between effect and syscall exit, or in backlog wait, are detected at a later barrier or as loss, with **no time bound**, possibly after supervision ends. S13 narrows this; it does not close it.
+  - **No fork after install.** The bootstrap forks no process after install until the event owner has recorded `STOPPED`.
+    - A forked child is outside the receiver's exempt thread group (`kernel/audit.c:216-224`), so its audited syscalls arrive from an unknown pid, which is terminal (`guest/topology.py:863`).
+    - The bootstrap's own threads are never audited (`kernel/auditsc.c:2031-2036`) and are not restricted.
+  - **Not in Stage 2:** the worker final-effect fence stays `NATIVE_EFFECT_FENCE_UNAVAILABLE` (Stage 4).
+  - **If Task 2 refutes option B,** Stage 2 stops, and the owner chooses S2-D2 option A, D or E.
+- **Owning task:** Task 2 (derivation and adversarial review), Task 3 (native port), Task 4 (event owner: marker, barrier, install, fenced stop).
+
+## S3. Event reference v2
+
+- **Old requirement:**
+  - The v1 reference `appliance/bootstrap-event-reference.json` has digest `a2e1be57…be7d`. It is pinned in five files: `appliance/manifest.schema.json`, `appliance/README.md`, `tests/unit/appliance_test.py`, `tests/unit/abi_coverage_test.py` and `host/Tests/AcceptanceCoreTests/VMConfigurationTests.swift`.
+  - P25 and CONTRACT:291, :299 forbid changing the file.
+  - The manifest's `bootstrapComposition` record is exactly version 1 with the v1 digest (`appliance/manifest.schema.json:506-540`; AMEND:172).
+  - v1's shape is `{version, sourceArchiveSHA256, parentCoverageSHA256, records, semantics}`, with 98 records (88 numeric, 10 layouts).
+- **Decision:** S2-D3, option A; Q4, Q7.
+- **Reconciliation:**
+  - **The file.** `appliance/bootstrap-event-reference-v2.json` uses v1's shape plus `parentReferenceSHA256: a2e1be57…be7d`.
+  - **Records.** `records[0:98]` are byte-equal to v1's. New numeric records follow in v1's record shape, each with archive spans. Spans use v1's `firstLine`/`lastLine` keys plus `text` (S2-R1, scan X26).
+  - **New records include:**
+    - the user-message type 1100 and `SO_RCVBUFFORCE` (S2);
+    - for S4, `AUDIT_SECCOMP` (1326), with spans for `kernel/auditsc.c:2944-3013`, `kernel/seccomp.c:1303-1314`, `fs/coredump.c:548` and `kernel/audit.c:577-606`, and a semantics claim for the kill pair stating that `ip=` and `exe` are not compared (S2-R1, scan X10).
+  - **`parentCoverageSHA256`** is `7c8714c9…9898`: the same lost parent as v1 and the `select_native_kernel` identity literal, which stays unchanged (Q7). A test pins it (S2-R1, scan X11).
+  - **Semantics.** `semantics` holds the eight v1 ids plus `ADMISSION_FENCE`. AUDIT_DELIVERY, ROUTE_DELIVERY and AUDIT_RULE_ENUMERATION are re-derived. COMBINED_EFFECT_FENCE stays UNAVAILABLE (the worker effect).
+  - **Pins.** The v2 digest has its own five pins, in the same five files.
+  - **Manifest record.** The manifest gains `bootstrapComposition = {version:2, eventSource:"LINUX_AUDIT_ROUTE_UEVENT_INOTIFY_V2", referenceDigest:<v2 SHA-256>, frameBytes:16384, cleanupMs:60000, eventQueueCount:256, eventQueueBytes:1048576}`. It is added by extending the composition object's enums (`version [1,2]`, `eventSource [V1,V2]`, `referenceDigest [v1,v2]`), with no union. The correlation is enforced in `assemble._semantics` and in Swift decode as POLICY, and existing tests stay byte-unchanged (S2-R1, scan X9). `assemble.py` holds no digest literal; it reads the digest from the schema (scan X26).
+  - **How the guest recognises v2:** by `manifest.policy.bootstrapComposition.referenceDigest`, sent in INIT and checked against the manifest digest the host verified. No digest literal is added in `guest/topology.py` (S2-R1, scan X38).
+  - **v1 is untouched:** the file and its five pin *values*. Pin line numbers may move: Q4 records that they are at schema `:524` and test `:35` today (S2-R1, scan X23).
+  - **A v1 composition never admits natively.** That check sits in `InstalledExecutableInventory.native` or the native composition, not in the shared `requireComposition()` (scan X26).
+- **Owning task:** Task 2.
+
+## S4. The probe epoch's expected kill pair
+
+- **Old requirement:**
+  - P86(c) (CONTRACT:186): a standalone `AUDIT_ANOM_ABEND` (1701) from any process is terminal `ROLE_ABNORMAL_END` (`guest/topology.py:1000-1001`). 1326 is not an accepted kind.
+  - Order: `begin()` runs the probe epoch (`:3555`) before it installs the event source (`:3575`), as AMEND:78 orders.
+  - `alternate-syscall-entry` must die by SIGSYS from `SECCOMP_RET_KILL_PROCESS` (`tests/guest/confinement_probe.py:972-978`; `guest/confinement.py:321-323`).
+  - In KSRC that death logs two standalone records, both held until registration (`kernel/audit.c:577-606`):
+    - AUDIT_SECCOMP 1326 (`kernel/auditsc.c:2991-3013`; `kernel/seccomp.c:1303-1314`);
+    - AUDIT_ANOM_ABEND 1701, logged before any RLIMIT_CORE check (`fs/coredump.c:548`; `kernel/auditsc.c:2973-2989`).
+  - The existing `audit_abi_termination` hook runs inside the confined child (`confinement_probe.py:976`, `:1197-1203`), so it cannot carry an expectation to the bootstrap.
+- **Decision:** S2-D4, option A. It is an **explicit exception to P86(c)**, scoped to these records in this window. Q3.
+- **Reconciliation:**
+  - **Unchanged:** the state order (AMEND:78) and boot `audit=1` (S6).
+  - **Expectations.** The bootstrap parent registers one expectation per family result with basis `SECCOMP_KILL` or `SECCOMP_ARCH_KILL`.
+    - The record is `ExpectedKillRecord(operation, uid, gid, syscall, arch, compat, code)`, defined in `tests/guest/confinement_probe.py` to avoid an import cycle (S2-R1, scan X27).
+    - `CompletedProbeEpoch.expected_kill_records` enters the epoch digest.
+    - Q3: the native `audit_abi_termination` checks only the SIGSYS wait status.
+  - **Admitted pair.** Inside the install drain only, and per expectation, the event owner admits one 1326 record immediately followed in hold order by one 1701 record, where:
+    - both have the same `pid` (no knowledge of the pid is needed);
+    - `uid=10002`, `gid=10002`, `auid=4294967295`, `ses=4294967295`;
+    - `comm` is decimal digits only (the helper runs by descriptor, so `comm` is the descriptor number: `fs/exec.c:1553-1557`, `:1380`);
+    - `sig=31`;
+    - the 1326 record has `arch=c00000b7`, `compat=0`, `code=0x80000000` and the sample's fixed `syscall` (`killSyscall` in `helper-samples.json`, Task 10);
+    - the 1701 record has `res=1`.
+  - **Not compared:**
+    - `ip=` is parsed, never compared and never exported (scan X27);
+    - `exe` is recorded but bound only after M07 shows its exact text (Task 23).
+  - **Count.** With `CONFIG_COMPAT=n` (S5), the AArch32 case ends ENOEXEC as `AARCH32_EXEC_UNAVAILABLE` (P53) and registers no kill, so **exactly one pair** is expected. Filters never set `SECCOMP_FILTER_FLAG_LOG` (`guest/confinement.py:292-293`), so ERRNO denials are not logged.
+  - **Still terminal:**
+    - `ROLE_ABNORMAL_END`: any other 1326 or 1701; a kill record outside the drain; an extra pair; a non-adjacent pair; a field mismatch.
+    - `EVENT_INSTALL_INCOMPLETE`: a missing pair when the drain closes.
+  - **Coverage.** This closes gap G9 for the kill probe only. The HELPER_EXIT positions keep `R-HELPER-SELF-REPORT` (S1), because no audit rule exists during the probe epoch.
+  - **Measurement.** M07 records the held records' exact shape before any gate run; M14 records the AArch32 outcome.
+  - **Cost if wrong:** a different real record shape fails closed at install.
+- **Owning task:** Task 4 (Task 10 supplies `killSyscall`; Task 23 binds `exe`).
+
+## S5. Construction: environment, kernel, runtime, root filesystem and samples
+
+- **Old requirement:**
+  - Construction is "separately approved, offline and nonsecret" in "an already approved ARM64 Linux construction environment" (PLAN:254; PLAN:9).
+  - Excluded: Docker, Linux tools on the Mac and host shares (DESIGN:44; PLAN:83, :405, :408).
+  - The guest kernel and bootstrap are trusted (AMEND:23), so construction integrity is the issue.
+  - Kernel features must each be exactly one built-in `=y` (`appliance/assemble.py:36-37`; `VMConfiguration.swift:61-62`; `appliance/README.md:100`).
+  - "Raw upstream archive compatibility is not established … do not weaken these rules automatically" (`appliance/README.md:98`).
+  - The appliance is Ubuntu 24.04-compatible (DESIGN:96).
+  - `sys.executable` and the libc path are fixed (`guest/confinement.py:1032-1035`, `:1069-1074`).
+  - The 16 helper samples are absent (`confinement_probe.py:161-168`; AMEND:122), and admission rejects setuid members (`appliance/README.md:98`).
+  - CONTRACT C10 carries the kernel facts, the overlayfs rule for the retained identity and the payload's module list.
+- **Decision:** S2-D5 (option B with conditions; option C is the fallback), S2-D6 (A), S2-D13 (A), S2-D14 (A), S2-D15 (A).
+- **Reconciliation:**
+  - **Where it is built (S2-D5 B):** a pinned GitHub-hosted arm64 Ubuntu 24.04 runner.
+    - GitHub's runner image and infrastructure are trusted with the integrity of the whole guest trusted base: kernel, init, bootstrap, runtimes and base image.
+    - That is residual `R-REMOTE-CONSTRUCTION`, shown on every receipt.
+    - Fallback C applies if the owner will not put GitHub inside the guest trust base. The recipe runs unchanged in any Ubuntu 24.04 arm64 environment.
+  - **Offline construction:**
+    - one fetch step verifies every input;
+    - steps 2–10 run under `sudo unshare --net`; the build record says so, and a test checks the workflow;
+    - extraction, population, marker setting and `mke2fs` run under `sudo`.
+  - **Pinning:**
+    - `runs-on` is a fixed arm64 Ubuntu 24.04 label;
+    - every `uses:` is a 40-hex commit SHA;
+    - apt packages are listed with versions in the A2 request and recorded;
+    - the runner image version is recorded;
+    - `permissions: contents: read`, and no secrets;
+    - the only trigger is `push` to `claude/stage2-appliance-build`. Stop A1 states that this publishes the whole Stage 2 branch history.
+  - **Reproduction.** Two parallel jobs of one workflow run, on one commit, share these constants:
+    - `SOURCE_DATE_EPOCH`: the commit's committer time, computed as the runner user and passed into `sudo` explicitly (S2-R1, scan X34);
+    - `BUILD_EPOCH_MS`: `SOURCE_DATE_EPOCH` × 1000;
+    - the `KBUILD_BUILD_*` values;
+    - checked-hash `.pyc` files;
+    - population mtimes set to `SOURCE_DATE_EPOCH`;
+    - a fixed `mke2fs` UUID and hash seed.
+
+    Runner images must be equal. If they differ, the run is repeated once on the same commit; a second mismatch is a stop.
+  - **Comparison scope:**
+    - **Byte equality required:** the kernel `Image` and `.config`; the initramfs; the population manifest; the 16 helper samples; the Python archive's members; the read-back files; the base image's `debugfs` content listing.
+    - **Recorded, not compared:** the base image's own bytes, logs and timings.
+    - Any in-scope difference is a stop for the owner. The allowlist of expected in-scope differences is empty.
+    - On the Mac, `finalize` compares every payload member's SHA-256 in the build record with `git archive` of the reviewed commit, excluding only `build-epoch.json`.
+  - **Kernel (S2-D6 A).** The pinned upstream 6.8 tarball (`c969dea4…65f3`) is built from `make allnoconfig` plus the committed fragment `appliance/kernel/acceptance-6.8.config`:
+    - **`=y`:** every manifest feature; the parents `NET`, `SYSVIPC`, `VIRTIO_MENU`, `BLK_DEV`, `HW_RANDOM`, `BLK_DEV_INITRD`; and `IPC_NS`, `PCI`, `PCI_HOST_GENERIC`, `VIRTIO_PCI`, `VIRTIO_MMIO`, `EXT4_FS`, `DEVTMPFS`, `DEVTMPFS_MOUNT`, `UNIX`, `INET`, `IPV6`, `HW_RANDOM_VIRTIO`, `BINFMT_ELF`, `BINFMT_SCRIPT`, `IKCONFIG`, `IKCONFIG_PROC`, `RTC_CLASS`, `RTC_DRV_PL031`;
+    - **not set:** `SECURITY` (no LSM at all), `NETFILTER`, `COMPAT` (INFERENCE: Apple silicon has no AArch32 EL0), `MODULES`, `CHECKPOINT_RESTORE`;
+    - **check:** after `olddefconfig` the build fails, before any upload, if any fragment line is missing from the generated `.config` or any forbidden option is set;
+    - **output:** an uncompressed arm64 `Image` (INFERENCE: `VZLinuxBootLoader` needs it);
+    - **declared:** `CONFIG_IPC_NS` joins the manifest feature list;
+    - **measured, then tightened:** the virtio transports and the RTC are measured (M20, M01). Task 23 may only remove options. M26 compares the running kernel's config with the pinned one.
+  - **Kernel facts this settles:**
+    - CONFIG_PROC_CHILDREN set, CONFIG_IPC_NS declared and set, CONFIG_COMPAT unset (C10-02);
+    - the real kernel's PROC_CHILDREN correspondence (C10-48);
+    - no LSM, so records carry no ` subj=` (C10-21).
+
+    `pid_max` is measured at M04, the AArch32 outcome at M14 and the `lo` routes at M19.
+  - **Initramfs:** a fixed **uncompressed `newc` cpio** holding only the `TRAILER!!!` entry, padded to 512 bytes. A compressed archive would print `Initramfs unpacking failed` at KERN_EMERG (`init/initramfs.c:719`).
+  - **Python (S2-D13 A):** CPython 3.12.2 from the official source.
+    - It is verified against the publisher's signed release data and built with `--prefix=/opt/acceptance/runtime/python` against the rootfs glibc 2.39. The configure flags are recorded.
+    - The build fails if any shared library needed by `python3` or its extension modules (including `_ctypes` and libffi) is missing from the normalized rootfs, or if any `.pyc` flags word is not 3.
+  - **Root filesystem (S2-D14 A):** Ubuntu Base 24.04 arm64, verified against the publisher's signed checksums.
+    - `appliance/normalize_rootfs.py` applies exactly four rules: absolute symlink to relative; clear setuid and setgid; clear sticky; drop device nodes and FIFOs.
+    - The only exceptions are S2-D15's two named ones.
+    - No packages are added in Stage 2; Stage 4 adds Chromium's libraries in its required rebuild.
+    - The retained Chromium identity is audit's MAJOR/MINOR plus inode, so the Chromium binary must not sit on overlayfs (C10-37).
+  - **Payload.** It ships and pins every guest module the bootstrap and the roles import, including `storage.py` and `protocol.py` beside the bootstrap and `observation.cjs` for the worker (C10-66). It also ships every Stage 2 payload file (S2-R1, scan X37):
+    - `event_port.py`, `serial_frames.py`, `bootstrap_entry.py`, `init.py`, `measure.py`, `probe_fixtures.py`;
+    - `helper-samples.json` at `/opt/acceptance/tests/fixtures/helper-samples.json` (scan X7);
+    - `build-epoch.json` = `{"version":1,"buildEpochMs":N}`.
+  - **Helper samples (S2-D15 A):**
+    - C sources under `tests/fixtures/src/`, built **static** against the pinned tree's `tools/include/nolibc`. Network and credential calls are raw `my_syscallN` calls, with UAPI headers from `make headers_install` of the pinned tree.
+    - The AArch32 sample is a generated minimal ELF32 that is never executed under `CONFIG_COMPAT=n`.
+    - Exit codes, used by the samples and by the fork path: 23 for EPERM or EACCES, 25 for ENETUNREACH, 26 for any other errno, 78 for a frame error.
+    - Privilege markers:
+      - `SETUID_ROOT` on `setuid-attempt` only;
+      - `FILE_CAPABILITY` (`cap_net_raw+ep`) on `capability-attempt` only.
+
+      Each comes through a named normalization exception, matched by path and SHA-256 and applied as root.
+    - Cost if wrong: if `mke2fs -d` drops the capability attribute (INFERENCE that it keeps it), a post-population step is added (about one day).
+- **Owning task:** Task 10 (samples), Task 18 (recipe, fragment, normalization, comparison), Tasks 19 and 24 (the STOP constructions, A1–A3).
+
+## S6. Boot line, appliance init, PID 1 and the bootstrap's native ports
+
+- **Old requirement:**
+  - The host boot line is the constant `console=hvc0 root=/dev/vda ro` (`VMConfiguration.swift:193`, compared exactly at `:179`). It lacks the boot `audit=1` that compA D-2 requires, and it must not add `audit_backlog_limit=`.
+  - Console privacy:
+    - held audit records print at KERN_NOTICE (`kernel/audit.c:540-547`, `:581`);
+    - raw console capture is forbidden (AMEND:162; DESIGN:465);
+    - the kernel opens the console as PID 1's descriptors 0–2 (`init/main.c:1507-1510`, `:1556`).
+  - No init exists (gap G7). The bootstrap is fixed at `/opt/acceptance/guest/confinement.py` (`appliance/manifest.schema.json:88-92`). Run as `__main__`, it would make a second instance of the confinement module (Q6).
+  - Native `storage_ports()` and `observe()` fail `NATIVE_STORAGE_PORT_UNAVAILABLE` (`guest/confinement.py:1309-1314`), and `select_native_topology_port` raises (`guest/topology.py:3021-3027`).
+  - CONTRACT C10 carries the init, hvc0, embedding and storage-port items.
+- **Decision:** S2-D7, option A; Q6, Q8, Q10. The storage port, the topology port and the embedding rule follow from CONTRACT C10; they are not owner decisions.
+- **Reconciliation:**
+  - **Boot line:** `console=hvc0 root=/dev/vda ro rootfstype=ext4 init=/opt/acceptance/guest/init.py audit=1 loglevel=4`, a host constant compared exactly.
+    - It enables boot `audit=1` (compA D-2; C10-01).
+    - It adds no `audit_backlog_limit=`; M06 checks the result.
+    - `loglevel=4` keeps only KERN_ERR and more severe messages.
+    - Fallback, if a VZ-specific KERN_ERR line appears at every boot (M24): `loglevel=1`, with owner approval, as one host constant.
+  - **Root:** the kernel mounts the read-only ext4 root, with devtmpfs automount. The initramfs is S5's trailer-only cpio, with no `/init`.
+  - **`guest/init.py`** runs as PID 1 under the pinned Python, with shebang `#!/opt/acceptance/runtime/python/bin/python3 -IB` and `main(syscalls)`. Its fixed order:
+    1. open `/dev/null` and `dup2` it onto 0, 1 and 2, before anything else;
+    2. mount `proc` on `/proc` (`MS_NOSUID|MS_NODEV|MS_NOEXEC`);
+    3. mount `sysfs` on `/sys` (`MS_NOSUID|MS_NODEV|MS_NOEXEC|MS_RDONLY`);
+    4. mount `tmpfs` on `/run` (`MS_NOSUID|MS_NODEV`, `mode=0755,size=268435456`);
+    5. `mkdir('/run/acceptance', 0o755)`, then `mkdir('/run/acceptance/crash', 0o755)` (S2-R1, scan X14);
+    6. mount the 1 MiB crash tmpfs on `/run/acceptance/crash` (`MS_NOSUID|MS_NODEV|MS_NOEXEC`, `size=1024k`), with the mode that `guest/storage.py`'s crash-root admission accepts, pinned by a test;
+    7. open `/dev/hvc0` and set it cfmakeraw-equivalent with `TCSAFLUSH`: no echo, no ISIG, at boot, before any role (C10-71);
+    8. raise `lo` once with `SIOCSIFFLAGS`, through exactly one `AF_INET SOCK_DGRAM` socket opened and closed for it; no `AF_NETLINK` socket is created (scan X14);
+    9. `execv(PYTHON, [PYTHON, '-I', '-B', '/opt/acceptance/guest/confinement.py', 'bootstrap'])`, with the absolute interpreter path as argv[0] (S2-R1, scan X29).
+  - **Init never** mounts on `/`, writes a loginuid, opens an audit socket or makes an audit request, or installs a seccomp filter. If any step fails it powers off without writing to hvc0. The observable results (ancestor filters, mount layout, loginuid, AUDIT_GET state, held records) are measured at M02, M03, M05, M06 and M07.
+  - **Bootstrap entry (Q6).** `confinement.py`'s `__main__` only loads `bootstrap_entry.py` by path and calls `main(argv)`. Every module is reached through topology's own confinement module, `topology._CONFINEMENT`, which is identical to `sys.modules['_acceptance_topology_confinement']` (S2-R1, scan X22). That module is the one the native embedding passes to `select_native_probe` (C10-43).
+  - **Native storage port** (`NativeStoragePort(bindings)`, from `LinuxBindings` only). It replaces the `NATIVE_STORAGE_PORT_UNAVAILABLE` failure (C10-65).
+    - An unreadable directory is opened with `O_PATH` and changed with `fchmodat2(fd, "", mode, AT_EMPTY_PATH)`.
+    - `list_names` excludes `.` and `..` (C10-67).
+  - **Native topology port and device source:**
+    - `select_native_topology_port(platform_name, machine, *, kernel)` opens only `NATIVE_OBSERVATION_PATHS`, with `O_RDONLY|O_CLOEXEC|O_NOFOLLOW`, reading at most 65536 bytes.
+    - `NativeGuestDeviceSource.observe(expected)` maps the observed drivers to the five `HOST_DEVICES` labels and fails `DEVICE_DENIED` on any extra device or any NIC (S2-R1, scan X13). M20 measures the list.
+  - **The bootstrap as PID 1:**
+    - it reaps only the pids it owns (Q10);
+    - at each current check, `/proc/1/task/*/children` must equal the owned set, otherwise the run ends terminal `ORPHAN_REPARENTED` (Q10);
+    - it ends the run with `reboot(LINUX_REBOOT_CMD_POWER_OFF)` after TERMINAL, never by exiting, because PID 1 exiting panics the kernel (Q8).
+  - **Cost if wrong:** if the kernel-mounted root fails the Task 8b view requirement (M03), switch to S2-D7 option B (about 1.5 days).
+- **Owning task:** Task 5 (storage port), Task 6 (topology port and device source), Task 11 (init and boot line), Task 12 (bootstrap entry and PID 1 rules).
+
+## S7. Host–guest bootstrap transport
+
+- **Old requirement:**
+  - `BootstrapProbePort.capture` has only offline conformers (`host/Sources/AcceptanceCore/VMHost.swift:163`, `:1058-1086`).
+  - DESIGN:114: "There is no vsock credential/evidence/admin service". DESIGN:112: no host-initiated guest service. DESIGN:106: one serial console.
+  - The probe epoch needs a 2 s-bounded observation channel (`confinement_probe.py:316-347`).
+  - Until raw mode, `hvc0` is canonical with echo.
+  - The design gives the serial channel to the *controller* for credential intake (DESIGN:158, :185, :380).
+- **Decision:** S2-D8, option A; Q9.
+- **Reconciliation:**
+  - **Record format** on the private serial pipe: magic `AB2S`, a type byte, a 4-byte big-endian length (1 to 131072), then a body in canonical JSON. A write is bounded at 2000 ms.
+    - Guest kinds: `0x80` READY, `0x81` RECEIVER_REQUEST, `0x82` HANDOFF, `0x83` MEASUREMENT, `0x84` TERMINAL.
+    - Host kinds: `0x01` INIT, `0x02` CHALLENGE, `0x03` RECEIVER_REPLY, `0x04` STOP.
+    - Scan X15 (S2-R1) allows one more guest kind, a fixed `0x85` PROBE_RESULTS record after HANDOFF (S12).
+  - **READY first.** The guest sends READY first, after raw mode, `TIOCEXCL` and `TCSAFLUSH`. The host sends nothing before READY.
+  - **INIT carries** `{version:1, mode:'GATE'|'MEASURE', profile:'NETWORKLESS_V1', capabilityHex, binding, receiverInventory, programPins, hostWallMs}`, where:
+    - `binding` is exactly the `CompositionBinding` record `{version:1, runId, manifestDigest, configIdentity, rolePolicyDigest, epoch, expiresAtMs}`, and the host chooses the epoch (S2-R1, scan X6);
+    - `programPins` are the seven program pins of S14;
+    - `runtimeIdentity:{libcPath, libcSHA256, imageSHA256}`, taken by the host from `finalize`'s build record and the base output, is added and passed by the guest to `select_native_kernel` (scan X6);
+    - the v2 `referenceDigest` is added (S3; scan X38).
+  - **Stray bytes** outside a record are counted, never stored, and end the run `CONSOLE_NOISE`.
+  - **The capability** is never written into any guest record.
+  - **Guest clock.** The bootstrap sets the guest wall clock once from INIT's `hostWallMs`, before event install and before any guest-side expiry use.
+    - A value below `BUILD_EPOCH_MS` (from `/opt/acceptance/guest/build-epoch.json`) is refused `CLOCK_DENIED`.
+    - No audit record results: a time-offset record needs a non-dummy context (`include/linux/audit.h:534-542`), and no rule exists yet.
+    - CONTRACT C2 still never compares guest and host clocks for freshness.
+    - M01 records the wall clock before it is set; the bootstrap passes that pre-set value to `measure.main` (scan X16).
+  - **Controller hand-over (Q9).** In Stage 2 the bootstrap owns `hvc0`. The design's controller ownership of the serial channel for credential intake (DESIGN:158, :185, :380) resumes in Stage 4, where the credential frame (CONTRACT C8) follows admission. The guest's "credential intake ready" record stays a carried item (carried list).
+  - **Cost if wrong:** a later framing clash with the Stage 4 credential frame costs one revision (one or two days).
+- **Owning task:** Task 12 (guest side), Task 13 (host side).
+
+## S8. Port 4050 and the inert broker channels
+
+- **Old requirement:**
+  - The positive control writes `BC1` plus a nonce to CID 2, port 4050 (`confinement_probe.py:615-622`, `:857-860`) and expects one delivery (`:131`).
+  - The broker sends a challenge first and treats any other payload as a whole-run violation (CONTRACT C4, C9).
+  - `RunConfiguration` holds a `VMChannelSet` (`VMHost.swift:79-82`). Its `validate()` requires 33 broker channels, audited with `BrokerBootstrap.auditFacts`, and three console channels, the third `.terminal` (`VMHost.swift:51-69`; `EgressBroker.swift:767-777`).
+  - CONTRACT C10 carries the host relay and the P40 launcher obligations.
+- **Decision:** S2-D9, option A; Q12.
+- **Reconciliation:**
+  - **Receiver only.** The port-4050 listener (`Port4050Receiver`):
+    - counts accepts per receiver window, reads at most 19 bytes, matches `BC1` plus the nonce, and closes;
+    - requires exactly one accept with the matching nonce in the positive window;
+    - treats any accept outside the positive window, or after the probe epoch, as terminal;
+    - exposes `acceptsTotal`, `positiveAccepts` and `acceptsOutsideWindows` for the receipt (S2-R1, scan X31).
+  - **No broker.** The broker is not started, and no task reopens accepted M2 code. `EgressBroker.swift` stays byte-identical to `35daf35`; a need to change it is a stop for a new owner acceptance.
+  - **Inert channel set:**
+    - the launcher creates the 33 real broker pipes in the fd 3–35 layout and holds both ends;
+    - it adds one inert `.terminal` console pipe above fd 35, whose read end is held and never read or written;
+    - with fds 0–2 the descriptor facts are 36 rows (scan X31);
+    - the set passes the unchanged `validate()`, is never written and is closed at stop, with `FIONREAD == 0` on each held read end at stop (scan X21);
+    - the serial input and output channels are the real VZ serial pipes;
+    - `RunConfiguration`, `VMChannelSet` and `EgressBroker.swift` are unchanged; the cost is 66 idle descriptors in the launcher.
+  - **Moved to Stage 4:** the vsock relay and the P40 launcher lane obligations. Stage 4 will need option C's receiver-then-broker switch (carried list).
+  - **Measurement:** M27 records the accepts per window.
+  - **Cost if wrong:** about two days to replace the receiver in Stage 4.
+- **Owning task:** Task 13 (receiver and inert channels), Task 14 (`setSocketListener(_:forPort:4050)` feeding the receiver; no broker spawn).
+
+## S9. Signing the host launcher
+
+- **Old requirement:**
+  - VZ needs `com.apple.security.virtualization` in a signed executable (DESIGN:124).
+  - PLAN:252 signs with `$ACCEPTANCE_SIGNING_IDENTITY`, after separate approval.
+  - The host has no signing identity, and the entitlement file is absent (PLAN:161).
+  - The manifest binds launcher and broker bytes and code identity (DESIGN:128).
+  - Xcode is installed but never selected or used.
+- **Decision:** S2-D10, option A, as approval stop A4; Q2.
+- **Reconciliation:**
+  - **Entitlements file:** `host/virtualization.entitlements` holds exactly one key, `com.apple.security.virtualization` = true.
+  - **Signature (Q2):** ad hoc, with the Command Line Tools only. The approved argv is `/usr/bin/codesign --force --sign - --entitlements tooling/production-acceptance/host/virtualization.entitlements tooling/production-acceptance/host/.build/release/acceptance-host`.
+  - **Verification:**
+    - `codesign --verify --strict --verbose=2` exits 0;
+    - `codesign -d --entitlements -` shows exactly one key;
+    - the CDHash and SHA-256 are recorded;
+    - the manifest binds the signed bytes' SHA-256 and the code directory hash.
+  - **Self-check.** The host checks its own entitlement before any VZ object exists, and a missing entitlement throws `.entitlementMissing` (S2-R1, scan X32).
+  - **Unverified (INFERENCE):**
+    - that macOS 27.2 honours the entitlement on an ad-hoc command-line binary;
+    - that no provisioning profile is needed;
+    - that `codesign --verify --strict` accepts it;
+    - that OS updates do not change this.
+
+    The first real start (Task 21; M28) is the test. A refusal there falls back to S2-D10 option B.
+  - **Residual:** `R-ADHOC-SIGNATURE`.
+  - **Cost if wrong:** an account, possibly spend, and a re-sign.
+- **Owning task:** Task 14 (entitlement file and self-check), Tasks 20 and 24 (STOP A4).
+
+## S10. Node role descriptor profiles and thread pre-initialization
+
+- **Old requirement:**
+  - WAITING requires exactly five descriptors (`guest/confinement.py:1606-1607`), and extras are `NATIVE_CURRENT_INVENTORY_UNAVAILABLE` (`:1454`).
+  - The host admits extras only for PROXY (`VMHost.swift:480`).
+  - AMEND:102: no blanket Node/Chromium `RUNTIME_INTERNAL` exception; broadening is an owner stop.
+  - CONTRACT C10 carries the real Node inventory and the rule that roles create their threads before WAITING.
+- **Decision:** S2-D11, option A.
+- **Reconciliation:**
+  - **Vocabulary:**
+    - `NODE_RUNTIME_KINDS` is the closed vocabulary `NODE_EPOLL`, `NODE_EVENTFD`, `NODE_PIPE_READ`, `NODE_PIPE_WRITE`, `NODE_SIGNALFD`, `NODE_TIMERFD`;
+    - `NODE_RUNTIME_PROFILES` maps CONTROLLER, BROWSER and VERIFIER to ordered `(fd, kind, flags)` rows;
+    - the kind comes from the `/proc/<pid>/fd/N` link plus the fdinfo flags.
+  - **Rule.** A Node role's rows above fd 4 must equal its profile exactly: order, flags and count. Node kinds are never admitted for PROXY. The host table is compiled Swift, checked against the Python export (`NODE_PROFILE_INPUT`) in a test (S2-R1, scan X35).
+  - **Phase 1.** Profiles are empty, so they fail closed exactly as today.
+  - **Measurement:** each role's set at WAITING (M12, through S11's observation hook), on **at least two boots**. If two boots differ, Stage 2 stops for the owner.
+  - **Amendment.** Task 23 then amends this contract with exact per-role profiles. The owner approves each one, because it admits something today's code refuses.
+  - **Threads before WAITING.** Every Node role creates all its threads before WAITING. The controller, the verifier and the browser worker each warm the libuv pool with four concurrent `fs.promises.stat('/proc/self')` calls before writing `WAITING` (the worker under S2-R1, scan X20), so no thread creation follows install (C10-38). The no-fork rule is in S2. M13 measures role start times, and M21 the forks from the threaded bootstrap.
+  - **Minimal roles:**
+    - the controller requires uid 10001, binds BOOTSTRAP_INIT, serves only STOP, and exits 0;
+    - the verifier requires uid 10003, waits for STOP, and exits 0;
+    - STOP is EOF on FD3; there is no new frame (scan X30);
+    - each requires only `node:` built-ins and `./role-ports.cjs`, with each file's list pinned separately (scan X30).
+  - **Residual:** `R-NODE-PROFILE-BUILD-SPECIFIC`. The profiles hold for the measured build only, and any change to Node or the payloads needs a new measurement.
+- **Owning task:** Task 7 (mechanism, empty profiles), Task 8 (roles and warm-up), Task 21 (measurement), Task 23 (profile values).
+
+## S11. Measurement mode
+
+- **Old requirement:**
+  - 17 C10 items are measurements (RC).
+  - C2 may be tightened, never widened (CONTRACT C2, R4).
+  - The gate stops at its first failure.
+  - PLAN:794 forbids a generic shell.
+  - RELPLAN:13 requires an in-session approval for each real action; Path A was chosen for low owner time (RELPLAN:7).
+- **Decision:** S2-D12, option A; S2-D19, option A.
+- **Reconciliation:**
+  - **The mode.** A fixed guest entry `guest/measure.py` and the host command `acceptance-host measure-boot`, selected by INIT's mode `MEASURE`. They run the fixed items M01–M28 (Appendix A) in order, through the same native ports, one MEASUREMENT record per item.
+  - **Values** are sanitized: integers, fixed literals and kinds. No raw audit text, no pid and no non-literal path. Item `status` is one of `OBSERVED`, `FAILED` and `UNAVAILABLE` (S2-R1, scan X33).
+  - **Failures.** A failed independent item records `FAILED`, and the next item runs. Inside M14, a failed operation is recorded and the next operation runs (scan X36).
+  - **No path to admission.** The mode holds no topology-admission key and has no path to a HANDOFF or a verdict. The receipt verifier refuses every `MEASUREMENT_RECORD`, and `measure-boot` never prints a verdict. A measurement record is never gate evidence.
+  - **Ruling S2-R3 (scan X16): observation hooks.** The hooks live in the owning modules, under a `MeasureSeal` that holds no admission key:
+    - `OriginalRoleSet.observe_waiting_inventory()` reports rows without enforcing the Node profile;
+    - `BootstrapEventOwner(measure=True)` records held records as sanitized tuples instead of terminating;
+    - `qualify_probe_epoch(..., measure=True)` records each outcome and continues.
+
+    Each hook has a test proving it cannot mint `AdmissionProof` or HANDOFF.
+    - **Why:** S2-D12 says measurement goes through the same native ports, and re-implementing those paths in `measure.py` would duplicate the probe, owner and observer logic.
+    - **Cost if wrong:** about two days. Without the hooks, M07, M12 and M14 cannot be measured, and Phase 3 needs gate boots.
+  - **Boots per approval (S2-D19 A).** One approval (A5) covers an exact triple (launcher CDHash, manifest digest, mode `MEASURE`) for up to 5 measurement boots, each recorded. At least two boots run, so M12 can be compared. The gate boot is approved alone (A6): exactly one boot.
+  - **Results** are classified as: confirms; tightens (record the value); code fix (Task 22, as a ruling `S2-P<n>`); or owner decision (Task 23). Tighten freely; widen only with the owner.
+  - **Measurement record v1:** `{version:1, kind:"MEASUREMENT_RECORD", mode:"MEASURE", host, appliance, items:[{id, c10, status, value}]}`.
+  - **Cost if wrong:** about three days of extra trusted code. Without the mode, Phase 3 needs many gate boots.
+- **Owning task:** Task 15 (record format), Task 16 (mode and hooks), Task 21 (STOP A5), Task 22, Task 23.
+
+## S12. Gate receipt, verdict rule and residuals
+
+- **Old requirement:**
+  - PLAN:476: the future signed-host `bootstrap-check` command qualifies the bootstrap gate.
+  - An injected or offline test is never a receipt (PLAN:431; RELPLAN:106; AMEND:9).
+  - The first draft's verdict rule ignored supervision and the fence residual (review C2).
+  - `filter_digest` is the digest of the intended program (`guest/confinement.py:416`, `:1426`, `:1518`). A read-back needs CHECKPOINT_RESTORE, which S5 leaves unset, plus ptrace.
+- **Decision:** S2-D1, option A; S2-D18, option A; S2-D21, option A (the verdict side).
+- **Reconciliation:**
+  - **CLI:** `acceptance-host bootstrap-check --manifest <abs> --release <abs> --readback <abs>`.
+    - It prints exactly `BOOTSTRAP_CONFINEMENT_QUALIFIED <receipt-sha256>` and exits 0 only when the verdict rule holds.
+    - Otherwise it prints the code to stderr and exits 78.
+    - It always writes the receipt. SIGINT or SIGTERM stops the VM and writes a FAILED receipt.
+  - **Receipt v1**, canonical JSON, has exactly these keys: `{version:1, kind:"BOOTSTRAP_GATE_RECEIPT", verdict, failureCode, profile:"NETWORKLESS_V1", mode:"GATE", repository:{commit}, host:{osBuild, launcherSHA256, launcherCDHash, entitlements}, appliance:{manifestDigest, kernelSHA256, initramfsSHA256, baseSHA256, eventReferenceDigest, coverageDigest, buildRecordSHA256s}, run:{runId, hostStartedAtMs, hostEndedAtMs, challengeToHandoffMs}, admission:{roleDigest, deviceDigest, topologyDigest, eventCheckpointSequence, lostCount, probeEpochDigest, fixtureInventoryDigest}, probes:{projection, operations}, vsock:{acceptsTotal, positiveAccepts, acceptsOutsideWindows}, supervision:{currentChecks, verified, windowMs, terminalCode, generation, lostCount}, residuals, cleanup}`.
+    - `repository.commit` and `appliance.buildRecordSHA256s` come from a `build.json` beside `readback.json`, written by `finalize` (S2-R1, scan X33).
+    - The receipt holds no pid, path or raw audit text.
+  - **Probe rows:**
+    - `projection` has 12 rows;
+    - `operations` has 94 rows `{operation, basis, denied, receiverDelta, receiverBasis}`;
+    - `receiverDelta` is `null` whenever `receiverBasis` is `NO_NETWORK_DEVICE`.
+  - **Where the 94 rows come from** (S2-R1, scan X15):
+    - the guest sends the `{operation, basis, denied}` rows in TERMINAL, or in a fixed `0x85` PROBE_RESULTS record after HANDOFF (S7);
+    - the host joins them with its own RECEIVER_REQUEST log for the receiver fields;
+    - the catalogue check lives in the independent Python verifier;
+    - the Swift CLI checks count, uniqueness, basis vocabulary and the receiver fields.
+  - **Verdict rule.** `BOOTSTRAP_CONFINEMENT_QUALIFIED` only if all of these hold:
+    - every one of the 94 operations matches the catalogue;
+    - `positiveAccepts == 1` and `acceptsOutsideWindows == 0`;
+    - admission `lostCount == 0`;
+    - `supervision.verified == supervision.currentChecks == 15`;
+    - `terminalCode == "STOPPED"`;
+    - supervision `generation == 1` and `lostCount == 0`;
+    - `cleanup == "PROVEN"`.
+
+    Every other run is `BOOTSTRAP_CONFINEMENT_FAILED`. An autonomous guest TERMINAL during supervision is FAILED. `cleanupStatus` is `PROVEN` if and only if the composition's `stop_owned(...)['status'] == 'STOPPED'`, otherwise `UNCERTAIN` (S2-R1, scan X30).
+  - **Residuals.** `residuals` is exactly the Appendix B list, in order, on every receipt, QUALIFIED or FAILED. The verifier pins it (S2-R1, scan X33). Besides the residuals named in other clauses, the list includes the two C10 NONE items that the receipt must not over-claim:
+    - `R-WAITING-MEANS-ONE-FILTER`: for an unbound runtime, `waiting` means exactly one seccomp filter, not an observed lifecycle state;
+    - `R-KILL-IN-SYSCALL-UNPARSEABLE`: a task killed inside an audited syscall ends the run fail-closed, because its record is unparseable; M25 observes it if the run reaches it.
+  - **`filter_digest` (S2-D18 A):** no read-back. The receipt carries `R-FILTER-DIGEST-INTENDED`, with the kernel's one-filter count shown (C10-05). Cost if wrong: an installer bug goes unseen by this check; the probe denials still test behaviour.
+  - **Independent verifier** `appliance/verify_gate_receipt.py --receipt --artifacts --manifest`:
+    - checks schema exactness, artifact digests and the verdict rule;
+    - refuses a numeric `receiverDelta` on an attested row;
+    - refuses every `MEASUREMENT_RECORD`.
+  - **Native host qualification:** ruling S2-R2 (S14). The host adopts the guest-minted expectations from the first MAC-verified HANDOFF, and every later current check requires equality.
+  - **Evidence rules:**
+    - the gate run's files live under durable paths in `$RM_EVIDENCE/appliance-<n>/` and its siblings, never under PLAN:476's `/private/tmp/acceptance-synthetic/...` (Q1; RELPLAN:15);
+    - only Task 25's receipt is gate evidence;
+    - a FAILED verdict is not retried in Task 25; it goes to Task 22's loop and back to Task 24;
+    - S1's M4 status statement is made only after Task 26's independent review accepts.
+- **Owning task:** Task 14 (CLI and native qualification), Task 15 (receipt and verifier), Tasks 25 and 26.
+
+## S13. Supervision schedule
+
+- **Old requirement:**
+  - PLAN:472 requires drift supervision "not a one-time canary".
+  - S2's residual detects some events only after admission.
+  - The first draft's verdict rule let a run qualify while the event owner had latched drift (review C2).
+  - CONTRACT C2: initial deadline 120000 ms, current deadline 2000 ms, guest observation window 100 ms; tighten only.
+- **Decision:** S2-D21, option A.
+- **Reconciliation:**
+  - **Schedule** (`SupervisionSchedule { checks: 15, intervalMs: 2000, windowMs: 30000 }`). After the HANDOFF the host issues 15 fresh current challenges, one every 2000 ms of host monotonic time, over 30000 ms.
+    - Each is answered within C2's 2000 ms current deadline.
+    - Each is verified through the existing resample path: `requireBrowserAdmission()`, or an internal `supervisedCurrent()` that shares `resample` (S2-R1, scan X31).
+    - Each current HANDOFF carries a fresh sequence and challenge (scan X21).
+    - One failed check fails supervision.
+  - **Then STOP:**
+    - the guest fences once more with a marker (S2);
+    - it stops the event owner with code `STOPPED`;
+    - only then does it clean up the roles;
+    - forking is allowed again only after `STOPPED`.
+  - **Stop result.** `BootstrapEventOwner.stop_owned(remaining_ms)` returns `{status:'STOPPED', runId, generation, lostCount}` after the final marker (S2-R1, scan X5). The composition exposes a read-only `event_state()` for `generation` and `lostCount` (scan X30).
+  - **TERMINAL** carries `{version:1, code, generation, lostCount, cleanupStatus, currentChecks}`, followed by power-off (S6). A terminal event inside the window sends TERMINAL with its code at once, and the verdict is FAILED.
+  - **Initial challenge.** It keeps C2's 120000 ms deadline on host monotonic time. An overrun during the probe epoch or role start is a distinct terminal, never widened (CONTRACT C2, R4). M15 measures the probe epoch and `begin()` durations.
+  - **Window length** is a plan choice. The owner may lengthen it by changing one constant (`SupervisionSchedule.standard`), with no other code change. A longer window means a longer run and more exposure to the 20-minute run cap (S2-D21 option B).
+  - **Effect on the residual:** it narrows `R-INFLIGHT-PRODUCER` (S2); it does not close it.
+- **Owning task:** Task 4 (fenced stop), Task 12 (guest side), Task 13 (host schedule), Task 15 (verdict).
+
+## S14. Establishing the seven installed programs
+
+- **Old requirement:**
+  - `BootstrapHandoff.verify` requires a `BootstrapExecutableAuthority` (`VMHost.swift:593-595`, `:652-656`). Its native constructor needs `InstalledExecutableInventory.pins(manifest:)` (`:196-201`).
+  - `InstalledExecutableInventory` has only a private initializer, and its source says "No native population adapter/factory exists" (`VMConfiguration.swift:232-260`; compA M-5).
+  - `ValidatedExecutableMembers` has only `offline(...)`, which never constructs `InstalledExecutableInventory` (`:205-221`).
+  - Linux tools on the Mac are excluded (DESIGN:44).
+  - CONTRACT C10 carries the unguarded legacy `activateBrowser`.
+- **Decision:** S2-D20, option B; Q11, as widened by ruling S2-R2.
+- **Reconciliation:**
+  - **Construction-side read-back.** After `mke2fs`, the recipe reads the seven installed files back out of the built image with `debugfs -R 'dump -p …'`, with no mount, and writes `readback.json` = `{baseSHA256, files:{path:{sha256,size}}}`.
+  - **Exactly two native inventory constructors (Q11):**
+    - `ValidatedExecutableMembers.native(manifest:records:bytes:)`, with a native origin: `enum MembersOrigin { case offline(OfflineInstalledExecutableInventory), native(manifestDigest: String) }`. The existing `offline(...)` keeps `.offline` and still never constructs `InstalledExecutableInventory`.
+    - `InstalledExecutableInventory.native(members:appliance:readBack:)`. It refuses offline-origin members and requires:
+      - `assemblyMode == "NATIVE_ARM64_LINUX"`;
+      - `readback.json`'s `baseSHA256` equal to the verified base artifact;
+      - each file retained as a `RetainedArtifact`;
+      - each file byte-equal to its member record.
+
+    Tests execute `pins(manifest:)`.
+  - **The sidecar.** `records` come from `finalize`'s sidecar `executable-members.json`: `{version:1, manifestDigest, inputsDigest, baseIdentity, members:[7 × {componentId, artifactSHA256, memberPath, memberSHA256, sizeBytes, installedPath}]}`, in the fixed mapping order. It is derived on the Mac from the verified input archives and the payload, and one shared vector binds producer and consumer (S2-R1, scan X18).
+  - **Runtime check:**
+    - INIT carries the seven pins (S7);
+    - the trusted bootstrap hashes each installed program before any exec (`pin_programs`, `guest/confinement.py:1146`), and a mismatch is `PIN_MISMATCH`;
+    - the handoff's role rows are checked against the same pins (`validateRolesV2`).
+  - **Ruling S2-R2 (scan X2): the native host qualification.**
+    - A `NativeBootstrapComposition` adopts the guest-minted `probeEpochDigest`, `fixtureInventoryDigest`, `proxyRuntimeId`, `eventSourceId` and `originalRoleRuntime` from the first MAC-verified HANDOFF (trust on first use).
+    - `rolePolicyDigest` (from the manifest) and `epoch` are fixed by the host.
+    - Every later current check requires equality.
+    - A native population authority wraps `InstalledExecutableInventory.native`.
+    - This widens Q11 by exactly these items.
+    - **Why:** the guest bootstrap is inside the trust model (AMEND:23-29), and the host has no independent source for guest-minted values.
+    - **Cost if wrong:** a guest-chosen expectation is accepted once, bounded by the MAC and the current checks.
+    - **Status:** a controller ruling, not an owner decision; the controller surfaces it to the owner at the next stop.
+  - **`activateBrowser` guard.** The legacy `activateBrowser` (`VMHost.swift:933`) gets its `composition != nil` guard with the native constructor, and it is rejected without a composition or a native constructor (C10-60).
+  - **Residual:** `R-POPULATION-BY-BUILD-READBACK`. Static ownership rests on the construction environment, reduced by S5's two-run reproduction.
+  - **Cost if wrong:** about 4–5 days for S2-D20 option A (a repository ext4 reader), if the owner wants Mac-side independence.
+- **Owning task:** Task 14 (constructors, native composition, guard), Task 18 (read-back and sidecar), Tasks 19 and 24 (constructions).
+
+---
+
+## Rulings cited
+
+**Plan rulings Q1–Q12** (Stage 2 plan, "Rulings on conflicts between the decisions and the code"):
+
+| # | Ruling | Clause |
+|---|---|---|
+| Q1 | PLAN:476's `/private/tmp/acceptance-synthetic/...` paths become durable paths under `$RM_EVIDENCE/appliance-<n>/` (RELPLAN:15). | S12 |
+| Q2 | The signing identity is `-` (ad hoc), recorded at stop A4. | S9 |
+| Q3 | The native `audit_abi_termination` checks only the SIGSYS wait status; the audit binding is the parent-registered expectation. | S1, S4 |
+| Q4 | The v1 pins are at schema `:524` and test `:35`, not `:523` and `:34`; the values are unchanged. | S3 |
+| Q5 | C10's "Stage 2" means the whole native stage; S3 and S4 items are carried. | Carried list |
+| Q6 | The bootstrap's `__main__` only loads `bootstrap_entry.py` by path and calls `main(argv)`; modules are reached through topology's confinement module. | S6 |
+| Q7 | `select_native_kernel`'s coverage literal `7c8714c9…9898` (`guest/confinement.py:1038`) stays unchanged; it is an identity literal. | S3 |
+| Q8 | PID 1 exiting panics the kernel; the bootstrap powers off after TERMINAL. | S6 |
+| Q9 | In Stage 2 the bootstrap owns `hvc0`; the Stage 4 credential frame follows admission. | S7 |
+| Q10 | The bootstrap waits only on owned pids; any other child of PID 1 at a current check is terminal `ORPHAN_REPARENTED`. | S6 |
+| Q11 | Task 14 adds exactly two native inventory constructors and no others (widened by S2-R2). | S14 |
+| Q12 | An inert set of 33 broker pipes plus one inert `.terminal` pipe; no broker process; the serial channels are the real VZ pipes. | S8 |
+
+**Controller rulings** (SDD ledger, 2026-11-28):
+
+| # | Ruling | Clause |
+|---|---|---|
+| S2-R1 | Adopt the scan's rulings X1–X38 exactly as written in its §6. They resolve plan-internal conflicts without changing any approved decision. Each one that touches a clause is cited there as "S2-R1, scan Xn" or "scan Xn". | S1–S14 |
+| S2-R2 | Scan X2: the native host qualification adopts guest-minted expectations on first use, with host-fixed `rolePolicyDigest` and `epoch`. It widens Q11 by exactly those items. | S12, S14 |
+| S2-R3 | Scan X16: measurement observation hooks under a `MeasureSeal` that holds no admission key. | S11 |
+| S2-R4 | Scans X3 and X19: Phase 1 runs strictly sequentially, in the order 1–13, 15, 14, 16, 17, with one Swift build at a time. | — |
+| S2-R5 | Each implementer and reviewer reads the scan findings that name their task, with the matching §6 rulings. | — |
+
+## Scope and no-weakening
+
+- **P15.** CONTRACT's no-weakening exception scope (P15) is extended only by S2-D1–S2-D21 and Q1–Q12 (Stage 2 plan, Global Constraints). Nothing else may remove or loosen an existing binding, seal, exact-key check or fail-closed path.
+- **P14, restated for Stage 2** (S2-R1, scan X1):
+  - a task that edits a `GUEST_MODULES` file, or a file in the probe binding, may adjust the per-site tables in `tests/unit/abi_coverage_test.py`, and lists each edit for its reviewer;
+  - inventory, oracle and coverage-digest changes happen only through ABI-PIPELINE, in P44's three dispatches.
+- **Values that stay unchanged** (checked by value, not by line, in Task 17):
+  - the v1 event reference and its five pin values;
+  - `ROLE_FILTER_DIGESTS` and the Swift role digests;
+  - the `_FIXED_AUDIT_RULE` bytes;
+  - `EgressBroker.swift` against `35daf35`.
+- **Evidence.** An injected or offline test is never a receipt, and a measurement record is never gate evidence.
+
+## Carried list
+
+These C10 items are not Stage 2 scope: C10's "Stage 2" means the whole native stage, so its S3 and S4 items are carried (Q5). They are carried unchanged to the stage named, and Task 26's report repeats this list. Classes are RC's.
+
+| C10 id | Class | Obligation (short form; the full text is CONTRACT C10) | Carried to |
+|---|---|---|---|
+| C10-11 | S3 | C5 under proxy traffic: a PROXY descriptor change between report A and report B is terminal; no current check while the proxy serves clients, or each race ends the run. | Stage 3 |
+| C10-35 | S3 | A controller `TOPOLOGY_CURRENT` frame during launch lag fails the role set. | Stage 3 |
+| C10-44 | S3 | Family inspection must require `type(kernel) is NativeKernelPort` before a CLEAN result counts. | Stage 3 |
+| C10-47 | S3 | WAIT_EXIT stays cleanup-only (P56); no routine role exit uses it. | Stage 3 |
+| C10-62 | S3 | T10-11: `_network_rows` refuses TCP states other than LISTEN and ESTABLISHED after the first tunnel closes. | Stage 3 |
+| C10-69 | S3 | The operator credential is at most 1023 bytes on the macOS host (C8). | Stage 3 |
+| C10-70 | S3 | Host check that no other process holds the serial-input read end. | Stage 3 |
+| C10-72 | S3 | After raw mode, `TIOCEXCL` and `TCSAFLUSH`, the guest emits a fixed "credential intake ready" record inside `_read_credential`; the host writes the frame only after reading it. S7 records the Stage 2 hand-over (Q9). | Stage 3 |
+| C10-79 | S3 | `role-ports.cjs` abandons, rather than cancels, `authority.activate` on timeout. | Stage 3 |
+| C10-80 | S3 | The composition wires `verifyGate` with `createReceiptAdapters` and the snapshot's gates. | Stage 3 |
+| C10-81 | S3 | Controller clock and the single-shot AFTER readiness wait. | Stage 3 |
+| C10-82 | S3 | The release authority does not bump the DB receipt sequence after a restart. | Stage 3 |
+| C10-83 | S3 | `advanceSessionTrust` and the AFTER switch happen in one synchronous step. | Stage 3 |
+| C10-84 | S3 | Only ELIGIBLE or DENIED admissions become `budget` events. | Stage 3 |
+| C10-85 | S3 | SAFE_SIGN_OUT needs a latch-surviving logout admission, a worker logout action and an interpreter. | Stage 3 |
+| C10-06 | S4 | A real Chromium sandbox start (C6). | Stage 4 |
+| C10-09 | S4 | Chromium ASSUMPTIONS A1–A9 hold on the pinned Chromium. | Stage 4 |
+| C10-10 | S2-GATE in RC; carried under S2-D9 A | The host VZ vsock relay forwards bytes only. No relay exists in Stage 2 (S8); Stage 4 needs S2-D9 option C's receiver-then-broker switch. | Stage 4 |
+| C10-12 | S4 | P40/P41 relay lane protocol, launcher obligations (a)–(e). Moved with the relay (S8). | Stage 4 |
+| C10-13 | S4 | Task 16c: the bootstrap holds effective CAP_SYS_PTRACE and CAP_DAC_READ_SEARCH (or CAP_DAC_OVERRIDE) for the whole run, and no LSM denies PTRACE_MODE_READ. Observed by M23 if the run reaches it. | Stage 4 |
+| C10-14 | S4 | Task 16c Chromium ASSUMPTIONS A1–A10. | Stage 4 |
+| C10-15 | S4 | Task 16c limits: inspection holds the controller channel up to 1000 ms; a concurrent barrier cadence is needed on that path. | Stage 4 |
+| C10-17 | S4 | Task 16c test: a proxy close with unread data and Chromium's pooled socket. | Stage 4 |
+| C10-31 | S4 | A SIGKILLed family member leaves no exit record; reuse of its pid by a non-family process is terminal. | Stage 4 |
+| C10-39 | S4 | The pinned Chromium makes no successful bind or listen and execs only the pinned binary. | Stage 4 |
+| C10-63 | S4 | A real Chromium TCP connect through the proxy, and its behaviour with no IPPROTO_UDP. | Stage 4 |
+| C10-68 | S4 | `/run/acceptance/browser/{profile,support,cache}`: Chromium starts without them, or the worker creates them. | Stage 4 |
+| C10-73 | S4 | hvc0 output drain and controlling-terminal status. | Stage 4 |
+| C10-74 | S4 | Playwright answers CORS preflights itself. | Stage 4 |
+| C10-75 | S4 | P69: every accept row confirmed on Chromium 145.0.7632.6. | Stage 4 |
+| C10-76 | S4 | The full Playwright 1.58.2 `request.headers()` set on Chrome 145. | Stage 4 |
+| C10-78 | S4 | Every frontend asset is requested during the `/login` load; the manifest lists `/index.html`. | Stage 4 |
+| C10-16 | NONE | Task 16c residual: per-thread descriptor tables and zombie leaders. Recorded. | Recorded |
+| C10-32 | NONE | `family` collects stale numbers, bounded by the run's process count. Recorded. | Recorded |
+| C10-54 | NONE | The `SECCOMP_ARCH_KILL` branch is unreachable natively with no AArch32 EL0. Recorded. | Recorded |
+| C10-77 | NONE | P70 residual: a 307/308 hop with its body reaches a run origin before the latch. Recorded. | Recorded |
+
+Also carried to Stage 4 under `NETWORKLESS_V1`: S1's list (owned-fixture receiver rows, the broker-live probe epoch re-run, the port-4050 switch, HELPER_EXIT correlation if wanted, and every Chromium item).
+
+## Appendix A — Measurement items M01–M28
+
+Task 16's fixed items, in run order. "C10 ids" lists the Stage 2 items whose only placement is that row. "Clause" names the clause that consumes the result.
+
+| Item | Measures | C10 ids | Other source | Clause |
+|---|---|---|---|---|
+| M01 | Guest wall clock before it is set, against the build epoch | — | Review Focus 2 | S7 |
+| M02 | Bootstrap `Seccomp` and `Seccomp_filters` (no ancestor filter) | C10-42 | — | S6 |
+| M03 | mountinfo for `/`, its parent, `/dev`, `/run` and the crash tmpfs | C10-07, C10-40, C10-64 | — | S6 |
+| M04 | `pid_max` | C10-30 | — | S5 |
+| M05 | loginuid and sessionid | C10-20 | — | S6 |
+| M06 | AUDIT_GET at registration | C10-22, C10-23 | — | S6 |
+| M07 | Held records: kind, order, field names, fixed-literal values of `uid gid auid ses sig arch syscall compat code res`, whether the pair shares a pid, `comm` digit count, and `exe` as a literal path | C10-18, C10-24 | decisions finding X1 (S2-D4) | S4 |
+| M08 | Install and drain-close durations | C10-26 | — | S2 |
+| M09 | Install-group SYSCALL `a0`–`a3`, items, PROCTITLE length, `exit` | C10-28 | — | S2 (Task 23 tightens) |
+| M10 | Marker round-trip latency per barrier | C10-34 | F3 (S2-D2) | S2 |
+| M11 | Cadence intervals | C10-33 | — | S2 |
+| M12 | Each Node role's `(fd, link class, flags)` at WAITING, compared across boots | C10-03 | S2-D11 | S10 |
+| M13 | Role start durations | C10-45 | — | S10 |
+| M14 | The 94 operations' errno, exit and basis, on the sample and fork paths | C10-08, C10-49, C10-50, C10-51, C10-52, C10-53 | S2-D17; S2-D6 (AArch32) | S1 |
+| M15 | Probe epoch and `begin()` durations | — | Review Focus 3 | S13 |
+| M16 | epoll `tfd:` format | C10-57 | — | S11 |
+| M17 | CPython `listdir` dup | C10-58 | — | S11 |
+| M18 | PROXY READY and TERMINAL latency | C10-59 | — | S11 |
+| M19 | `lo` routes | C10-61 | — | S6 |
+| M20 | Device and driver list against `HOST_DEVICES` | — | T10-14; S2-D6 | S6 |
+| M21 | Forks from the threaded bootstrap before install | C10-04 | — | S10 |
+| M22 | Routine-step clock delta | C10-46 | — | S11 |
+| M23 | Capability sets | — (observes a carried item: the carried-list row that names M23) | — | Carried list |
+| M24 | Host: stray console bytes, count only | — | — | S6, S7 |
+| M25 | Kill-in-syscall records | — (observes the Appendix B residual `R-KILL-IN-SYSCALL-UNPARSEABLE`) | — | S12 |
+| M26 | `/proc/config.gz` SHA-256 against the pinned config | — | S2-D6 | S5 |
+| M27 | Host: port-4050 accepts per window | — | S2-D9 | S8 |
+| M28 | Host: VZ start latency and stop reason | — | S2-D10 | S9 |
+
+Every item runs in Task 16's mode during Task 21's boots. Task 23 consumes M07, M09, M12, M14, M20 and M26.
+
+## Appendix B — Receipt residual ids
+
+Every receipt carries exactly these ids, in this order (S12).
+
+| Residual id | What it records | Clause |
+|---|---|---|
+| `R-IP-RECEIVERS-ATTESTED` | The IP receiver rows are attested from the zero-NIC configuration (basis `NO_NETWORK_DEVICE`, count `null`), not observed. | S1 |
+| `R-HELPER-SELF-REPORT` | The HELPER_EXIT positions rest on the sample's own FD4 marker and exit code; gap G9 stays open beyond the kill probe. | S1, S4 |
+| `R-INFLIGHT-PRODUCER` | Producers between effect and syscall exit, or in backlog wait, are detected at a later barrier or as loss, with no time bound. | S2, S13 |
+| `R-FILTER-DIGEST-INTENDED` | `filter_digest` is the intended program's digest, not a kernel read-back; the kernel's one-filter count is shown. | S12 |
+| `R-WAITING-MEANS-ONE-FILTER` | C10-41: for an unbound runtime, `waiting` means "exactly one seccomp filter", not an observed lifecycle state; the receipt claims no more. | S12 |
+| `R-KILL-IN-SYSCALL-UNPARSEABLE` | C10-29: a task killed inside an audited syscall logs its record without `success=` or `exit=` (`kernel/auditsc.c:1841-1849`); the parser treats it as malformed, so the run ends (fail closed). M25 observes it if the run reaches it. | S12 |
+| `R-ADHOC-SIGNATURE` | The launcher is signed ad hoc; entitlement behaviour on macOS 27.2 rests on the first real start. | S9 |
+| `R-REMOTE-CONSTRUCTION` | GitHub's runner image and infrastructure are trusted with the integrity of the guest trusted base. | S5 |
+| `R-POPULATION-BY-BUILD-READBACK` | Static ownership of the seven installed programs rests on the construction environment's read-back. | S14 |
+| `R-NODE-PROFILE-BUILD-SPECIFIC` | The Node descriptor profiles hold for the measured build only; any change to Node or the payloads needs a new measurement. | S10 |
+
+## Amendments from measurement
+
+Reserved for Task 23. It is empty until Phase 4. Each amendment states its value and measurement id. The owner approves every item that admits something today's code refuses: Node profiles, `NO_ROUTE`, and any timing bound above the measured worst case.
