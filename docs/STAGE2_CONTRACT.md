@@ -6,9 +6,9 @@ Additive to the design, the original plan, the composition amendment, `docs/STAG
 - **What it restates:**
   - owner decisions S2-D1–S2-D21 (`docs/STAGE2_DECISIONS.md`, APPROVED 2026-11-25, "Approve all": every recommended option);
   - the Stage 2 plan's rulings Q1–Q12;
-  - the controller's rulings S2-R1–S2-R5 (SDD ledger, 2026-11-28), cited in the clauses they touch.
+  - the controller's rulings S2-R1–S2-R7 (SDD ledger, 2026-11-28), cited in the clauses they touch.
 - **What it does not change:** it widens no decision. Unchanged are the threat model (trusted host, hypervisor, guest kernel, bootstrap, controller, proxy and broker; untrusted webpage and Chromium family: AMEND:23-29), the PAPER-only and no-live-trading rules, decisions E1–E7, contract C1–C9, and the accepted M2 code (`EgressBroker.swift` as accepted at `35daf35`).
-- **What it does not approve:** every real action (push, construction, download, signing, VM start) stays its own owner-approval stop in the session where it runs (plan stops A1–A7; RELPLAN:13). So does any Phase 4 amendment that admits something today's code refuses.
+- **What it does not approve:** every real action (push, construction, download, signing, VM start) stays its own owner-approval stop in the session where it runs (plan stops A1–A7; RELPLAN:13). So does any Phase 4 contract amendment (`docs/STAGE2_DECISIONS.md:6`; ruling S2-R6, recorded in S11).
 - **Form:** each clause S1–S14 has four parts: old requirement, decision, reconciliation, owning task. "Owning task" means a Stage 2 plan task.
 
 ## How to read this contract
@@ -480,7 +480,11 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
     - **Why:** S2-D12 says measurement goes through the same native ports, and re-implementing those paths in `measure.py` would duplicate the probe, owner and observer logic.
     - **Cost if wrong:** about two days. Without the hooks, M07, M12 and M14 cannot be measured, and Phase 3 needs gate boots.
   - **Boots per approval (S2-D19 A).** One approval (A5) covers an exact triple (launcher CDHash, manifest digest, mode `MEASURE`) for up to 5 measurement boots, each recorded. At least two boots run, so M12 can be compared. The gate boot is approved alone (A6): exactly one boot.
-  - **Results** are classified as: confirms; tightens (record the value); code fix (Task 22, as a ruling `S2-P<n>`); or owner decision (Task 23). Tighten freely; widen only with the owner.
+  - **Results** are classified as: confirms; tightens (record the value); code fix (Task 22, as a ruling `S2-P<n>`); or owner decision (Task 23).
+  - **Approval of Phase 4 contract amendments** (a conflict between the plan and the owner's approval record):
+    - **Old requirement:** the Stage 2 plan says "tighten freely; widen only with the owner" (plan line 20). Its Task 23 asks the owner to approve only "every item that admits something today's code refuses" (plan line 1310).
+    - **Newer record:** the owner's approval block (`docs/STAGE2_DECISIONS.md:6`) keeps every real action as its own approval stop and adds, unqualified: "So does any Phase 4 contract amendment". The owner's approval record outranks the plan.
+    - **Reconciliation (ruling S2-R6):** every Phase 4 contract amendment needs separate owner approval, tightenings included. Cost if wrong: one extra owner approval at Task 23 for amendments that only tighten.
   - **Measurement record v1:** `{version:1, kind:"MEASUREMENT_RECORD", mode:"MEASURE", host, appliance, items:[{id, c10, status, value}]}`.
   - **Cost if wrong:** about three days of extra trusted code. Without the mode, Phase 3 needs many gate boots.
 - **Owning task:** Task 15 (record format), Task 16 (mode and hooks), Task 21 (STOP A5), Task 22, Task 23.
@@ -631,10 +635,12 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
 | S2-R3 | Scan X16: measurement observation hooks under a `MeasureSeal` that holds no admission key. | S11 |
 | S2-R4 | Scans X3 and X19: Phase 1 runs strictly sequentially, in the order 1–13, 15, 14, 16, 17, with one Swift build at a time. | — |
 | S2-R5 | Each implementer and reviewer reads the scan findings that name their task, with the matching §6 rulings. | — |
+| S2-R6 | Task 1 review I-1: every Phase 4 contract amendment needs separate owner approval, tightenings included. The owner's approval record outranks the plan's "tighten freely; widen only with the owner". | Preamble, S11, Amendments from measurement |
+| S2-R7 | Task 1 review m-1: the P15 bullet names S2-R2's widening of Q11, pending owner surfacing. | Scope and no-weakening |
 
 ## Scope and no-weakening
 
-- **P15.** CONTRACT's no-weakening exception scope (P15) is extended only by S2-D1–S2-D21 and Q1–Q12 (Stage 2 plan, Global Constraints). Nothing else may remove or loosen an existing binding, seal, exact-key check or fail-closed path.
+- **P15.** CONTRACT's no-weakening exception scope (P15) is extended only by S2-D1–S2-D21 and Q1–Q12 (Q11 as widened by S2-R2, pending owner surfacing) (Stage 2 plan, Global Constraints; ruling S2-R7). Nothing else may remove or loosen an existing binding, seal, exact-key check or fail-closed path.
 - **P14, restated for Stage 2** (S2-R1, scan X1):
   - a task that edits a `GUEST_MODULES` file, or a file in the probe binding, may adjust the per-site tables in `tests/unit/abi_coverage_test.py`, and lists each edit for its reviewer;
   - inventory, oracle and coverage-digest changes happen only through ABI-PIPELINE, in P44's three dispatches.
@@ -746,4 +752,9 @@ Every receipt carries exactly these ids, in this order (S12).
 
 ## Amendments from measurement
 
-Reserved for Task 23. It is empty until Phase 4. Each amendment states its value and measurement id. The owner approves every item that admits something today's code refuses: Node profiles, `NO_ROUTE`, and any timing bound above the measured worst case.
+Reserved for Task 23. It is empty until Phase 4. Each amendment states its value and measurement id.
+
+Who approves an amendment (recorded in full in S11):
+- **Old requirement:** the plan asks the owner to approve only "every item that admits something today's code refuses: Node profiles, `NO_ROUTE`, and any timing bound above the measured worst case" (plan line 1310), and otherwise lets Phase 4 "tighten freely" (plan line 20).
+- **Newer record:** the owner's approval block says "So does any Phase 4 contract amendment" (`docs/STAGE2_DECISIONS.md:6`), unqualified.
+- **Reconciliation (ruling S2-R6):** the owner approves every amendment in this section separately, tightenings included.
