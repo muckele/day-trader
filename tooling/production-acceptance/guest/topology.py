@@ -383,8 +383,44 @@ _AUDIT_SET_CHANGES = (('audit_enabled', 1, 1), ('audit_failure', 0, 1),
 # 133-134; AUDIT_UID_UNSET and AUDIT_SID_UNSET are (unsigned int)-1, include/uapi/
 # linux/audit.h:503-504). C10: nothing writes the bootstrap's loginuid, and no LSM
 # adds " subj=" (kernel/audit.c:2188-2190).
-_AUDIT_UNSET_SESSION = 'auid=4294967295 ses=4294967295'
+_AUDIT_UNSET_ID = '4294967295'
+_AUDIT_UNSET_SESSION = 'auid=%s ses=%s' % (_AUDIT_UNSET_ID, _AUDIT_UNSET_ID)
 _EVENT_OWNER = 'EVENT_OWNER'
+# Stage 2 Task 4 (contract S2; S2-D2 option B): the owner's marker record as audit_receive_msg logs it
+# (kernel/audit.c:1394-1400): audit_log_common_recv_msg "pid=%d uid=%u " (:1086-1103; pid is the sender's tgid),
+# the unset session, no " subj=" with no LSM, then " msg='%.*s'" of the NUL-terminated body; NULL context, so a
+# standalone record with its own serial (:1105-1109). The header is audit_log_start's (:1924-1925).
+_AUDIT_RECORD_HEADER = r'audit\((?:0|[1-9][0-9]*)\.[0-9]{3}:[1-9][0-9]*\): '
+_AUDIT_MARKER_TEXT = re.compile(
+    _AUDIT_RECORD_HEADER + r"pid=(?P<pid>[1-9][0-9]*) uid=0 " + re.escape(_AUDIT_UNSET_SESSION)
+    + r" msg='acceptance-marker:v1 seq=(?P<sequence>[1-9][0-9]*) nonce=(?P<nonce>[0-9a-f]{32})'")
+# S2-D4 option A (contract S4): the probe epoch's kill pair. Both records begin with audit_log_task
+# (kernel/auditsc.c:2944-2963): "auid=%u uid=%u gid=%u ses=%u", no " subj=" with no LSM, " pid=%d comm=" and the
+# untrusted comm (quoted, or hex when it holds a control character, kernel/audit.c:2094-2136), then " exe=" and the
+# executable's untrusted path or "(null)" (:2209-2224). AUDIT_SECCOMP (1326) adds
+# " sig=%ld arch=%x syscall=%ld compat=%d ip=0x%lx code=0x%x" (kernel/auditsc.c:3003-3013); AUDIT_ANOM_ABEND (1701)
+# adds " sig=%ld res=1" (:2973-2989). ip= is parsed here, never compared and never kept (scan X27).
+_KILL_TASK_TEXT = (r'auid=(?P<auid>[0-9]+) uid=(?P<uid>[0-9]+) gid=(?P<gid>[0-9]+) ses=(?P<ses>[0-9]+) '
+                   r'pid=(?P<pid>[1-9][0-9]*) comm=(?P<comm>[^ ]+) exe=(?P<exe>[^ ]+) sig=(?P<sig>[0-9]+)')
+_AUDIT_SECCOMP_TEXT = re.compile(
+    _AUDIT_RECORD_HEADER + _KILL_TASK_TEXT + r' arch=(?P<arch>[0-9a-f]+) syscall=(?P<syscall>-?[0-9]+) '
+    r'compat=(?P<compat>[0-9]+) ip=0x[0-9a-f]+ code=(?P<code>0x[0-9a-f]+)')
+_AUDIT_ANOM_ABEND_TEXT = re.compile(_AUDIT_RECORD_HEADER + _KILL_TASK_TEXT + r' res=1')
+# The helper runs by descriptor (glibc fexecve), so the kernel names it /dev/fd/<n> and sets comm to the decimal
+# descriptor number (fs/exec.c:1553-1557, :1380), quoted by audit_log_n_string.
+_KILL_COMM = re.compile(r'"(?:0|[1-9][0-9]*)"')
+# include/uapi/asm-generic/signal.h:46: seccomp kills and dumps with SIGSYS (kernel/seccomp.c:1303-1314).
+_SIGSYS = 31
+# Ruling S2-R17: the native port sends AUDIT_SET and AUDIT_ADD_RULE at its fixed setup sequences 1 and 2; the owner's
+# own audit-request and marker sequences start above them and never collide.
+_PORT_SETUP_SEQUENCES = 2
+# The per-poll record bound _consume_records admits (NativeEventPort._POLL_RECORDS): a native poll that returned
+# fewer records read every source to EAGAIN.
+_POLL_RECORDS = 256
+# C10-33: the native health cadence runs a health check whenever the last one is this old, well inside the 100 ms
+# interval _verify_health_and_rules enforces; its thread looks every _CADENCE_POLL_S of real time.
+_HEALTH_CADENCE_MS = 50
+_CADENCE_POLL_S = 0.005
 _AUDIT_FIELD = re.compile(r'(?:^| )([A-Za-z_][A-Za-z0-9_]*)=([^ ]+)')
 _AUDIT_A0 = re.compile(r'0|[1-9a-f][0-9a-f]{0,15}')
 _AUDIT_INODE = re.compile(r'[1-9][0-9]{0,19}')
@@ -445,6 +481,8 @@ _OFFLINE_EVENT_NATIVE_SEAL = object()
 # bind makes a _NativeEventNative.
 _NATIVE_EVENT_FACTORY_SEAL = object()
 _NATIVE_EVENT_SEAL = object()
+# Stage 2 Task 4 (scan X12): only LinuxBootstrapEventSource.install makes an owner over a bound native port.
+_NATIVE_EVENT_OWNER_SEAL = object()
 _EVENT_CHECKPOINT_SEAL = object()
 
 
@@ -697,22 +735,46 @@ def select_native_bootstrap_event_source(reference, platform_name, machine, *, k
 
 
 class BootstrapEventOwner:
-    """One finite original event owner with sticky failure and cleanup."""
-    def __init__(self, binding, native, budget, seal=None):
-        if (seal is not _OFFLINE_EVENT_NATIVE_SEAL
-                or type(binding) is not _CONFINEMENT.CompositionBinding
-                or type(native) is not _OfflineEventNative
-                or native._seal is not _OFFLINE_EVENT_NATIVE_SEAL
+    """One finite original event owner with sticky failure and cleanup.
+
+    Two chains, never mixed (scan X12): an offline literal-record double under the offline seal, fenced by its
+    sealed all-source fence; or the bound native port under the native seal, fenced by the owner's own audit
+    marker (contract S2, ADMISSION_FENCE). The native owner needs the marker because it is the registered audit
+    receiver: none of its own syscalls is ever audited (the receiver exemption, kernel/auditsc.c:2031-2036, :867-871;
+    auditd_test_task, kernel/audit.c:216-224), and for the same reason a process it forked would be outside that
+    exemption and terminal, so nothing forks between install and STOPPED (global constraint).
+    """
+    def __init__(self, binding, native, budget, seal=None, *, expected_kills):
+        native_fence = type(native) is _NativeEventNative
+        if native_fence:
+            sealed = (seal is _NATIVE_EVENT_OWNER_SEAL and native._seal is _NATIVE_EVENT_SEAL
+                      and type(native.native) is _EVENT_PORT.NativeEventPort)
+        else:
+            sealed = (seal is _OFFLINE_EVENT_NATIVE_SEAL and type(native) is _OfflineEventNative
+                      and native._seal is _OFFLINE_EVENT_NATIVE_SEAL)
+        try: expected_kills = _PROBES._validated_kills(expected_kills)
+        except Exception: sealed = False
+        if (not sealed or type(binding) is not _CONFINEMENT.CompositionBinding
                 or type(budget) is not CleanupBudget):
             _fail('AUTHORITY_LOST')
         self.binding, self._native, self._port, self._budget = (
             binding, native, native.native, budget)
+        self._native_fence = native_fence
         self._source_identity = secrets.token_hex(16)
         self.generation, self.sequence = 1, 0
         self._sources, self._wakeup, self.selector = {}, None, None
         self._obligations, self._pending_groups = [], {}
         self._pending_count, self._pending_bytes = 0, 0
-        self._audit_sequence, self._lost, self._last_health = 0, None, None
+        # Ruling S2-R17: the owner's sequences start above the port's setup sequences 1 and 2.
+        self._audit_sequence, self._lost, self._last_health = _PORT_SETUP_SEQUENCES, None, None
+        # Contract S2: markers run 1, 2, 3...; the one outstanding (number, nonce), if any.
+        self._marker_sequence, self._marker_pending = 0, None
+        # S2-D4 option A (contract S4): the expectations still unmet, the 1326 record awaiting its 1701
+        # ({record, pid, exe}), and the admitted pairs (operation, exe of each record) kept privately for
+        # measurement M07; exe is not compared until Task 23, and no pid or ip is kept.
+        self._kill_expected, self._kill_open, self._kill_admitted = list(expected_kills), None, []
+        # C10-33: the native health cadence (start_cadence).
+        self._cadence, self._cadence_stop = None, threading.Event()
         self._audit_pids = dict(self._port.audit_role_pids)
         self._highest_audit_serial, self._seen_audit_serials = 0, set()
         # P86: asynchronous AUDIT records consumed so far, and whether install
@@ -784,7 +846,8 @@ class BootstrapEventOwner:
             if (self.selector is None or type(self.selector).__name__ != 'PollSelector'
                     or hasattr(self.selector, 'fileno')
                     or not callable(getattr(self.selector, 'register', None))
-                    or not callable(getattr(self.selector, 'close', None))):
+                    or not callable(getattr(self.selector, 'close', None))
+                    or (self._native_fence and not callable(getattr(self.selector, 'select', None)))):
                 _fail('EVENT_SETUP_DENIED')
             for owner in self._sources.values(): self.selector.register(owner, 1)
             self.selector.register(self._wakeup, 1)
@@ -793,11 +856,23 @@ class BootstrapEventOwner:
             self._verify_health_and_rules()
             if self._drift:
                 self._terminate('EVENT_DRIFT')
-            # P87: the install steps returned. Install completes (the P86 window
-            # closes) once both expected groups are consumed, here or later in
-            # the drain, bounded by the 1000 ms pending bound.
+            # P87: the install steps returned. Offline, install completes (the P86
+            # window closes) once both expected groups are consumed, here or later
+            # in the drain, bounded by the 1000 ms pending bound.
             self._install_done = True
-            self._complete_install()
+            if self._native_fence:
+                # P92 option (b), S2-D16: _install returns only after marker 1 has
+                # arrived. Held records pass through kauditd's hold queue before
+                # the main queue (kernel/audit.c:841-912) and the install groups
+                # were queued before the marker, so its arrival closes the drain
+                # (_close_install_drain), inside the 100 ms window from this health
+                # check and the P87 bound counted from _install start.
+                self._marker_fence(min(self._last_health + GUEST_OBSERVATION_WINDOW_MS,
+                                       self._install_started + 1000))
+                if not self._installed:
+                    self._terminate('EVENT_INSTALL_INCOMPLETE')
+            else:
+                self._complete_install()
             self._check_pending(installing=True)
         except Exception as error:
             if isinstance(error, TopologyError): failure = error
@@ -877,11 +952,12 @@ class BootstrapEventOwner:
         # P85: the AUDIT_GET reply's mask word is 0. Linux 6.8 memsets the reply
         # (kernel/audit.c:1238) and sets every field except mask (:1239-1250);
         # the AUDIT_STATUS_* OR belongs only to an AUDIT_SET request mask.
-        if (status[0] != 0 or status[1:6] != (1, 0, receiver, 0, 256)
-                or (self._lost is None and status[6] != 0)
-                or (self._lost is not None and status[6] != self._lost)):
+        # Ruling S2-R13: the lost counter is compared with 0 at every check, never
+        # with its previous value. The marker fence proves delivery only while
+        # nothing was lost (event reference v2, ADMISSION_FENCE).
+        if status[0] != 0 or status[1:6] != (1, 0, receiver, 0, 256) or status[6] != 0:
             self._terminate('EVENT_SOURCE_TERMINAL')
-        if self._lost is None: self._lost = status[6]
+        self._lost = status[6]
         rule_sequence = self._next_audit_sequence()
         records = self._audit_exchange(
             'LIST_RULES', rule_sequence, 'AUDIT_RULES_DENIED')
@@ -1146,14 +1222,28 @@ class BootstrapEventOwner:
         match = re.search(r'audit\([^:]+:([1-9][0-9]*)\):', text)
         if match is None: self._terminate('EVENT_SOURCE_TERMINAL')
         serial = int(match.group(1))
-        # P86 (c): a core-dump-signal death anywhere logs a standalone
-        # AUDIT_ANOM_ABEND (audit_core_dumps, kernel/auditsc.c:2973-2989). It is
-        # complete on arrival and deliberately always terminal (C10): any crash of
-        # any process, a Chromium helper included, ends the run.
-        if kind == 1701:
-            self._terminate('ROLE_ABNORMAL_END')
         first = self._audit_records == 0
         self._audit_records += 1
+        # S2-D4 option A (contract S4): an expected AUDIT_SECCOMP record is
+        # immediately followed, in hold order, by its AUDIT_ANOM_ABEND; any other
+        # record between them is terminal.
+        if self._kill_open is not None and kind != 1701:
+            self._terminate('ROLE_ABNORMAL_END')
+        # Contract S2 (S2-D2 option B): the owner's own audit marker.
+        if kind == 1100:
+            self._marker_record(text, serial)
+            return
+        # P86 (c): a core-dump-signal death anywhere logs a standalone
+        # AUDIT_ANOM_ABEND (audit_core_dumps, kernel/auditsc.c:2973-2989). It is
+        # complete on arrival and deliberately terminal (C10): any crash of any
+        # process, a Chromium helper included, ends the run. S2-D4 option A is its
+        # one explicit, named exception (contract S4): inside the install drain
+        # only, the probe epoch's expected seccomp-kill pair (kernel/auditsc.c:
+        # 2943-3013) is admitted by _kill_record; every other 1701 or 1326 there,
+        # and any after the drain, stays ROLE_ABNORMAL_END.
+        if kind in (1326, 1701):
+            self._kill_record(kind, text, serial)
+            return
         if kind == 2000:
             # P86 (a): with boot audit=1 the kernel holds its AUDIT_KERNEL record
             # (kauditd_hold_skb, kernel/audit.c:577-606) and unicasts the hold
@@ -1217,23 +1307,7 @@ class BootstrapEventOwner:
         if kind not in (1300, 1302, 1305, 1306, 1307, 1309, 1327):
             self._terminate('EVENT_SOURCE_TERMINAL')
         if serial not in self._pending_groups:
-            # P63: a group serial is new exactly once, within the window below
-            # the highest serial seen; a repeat or an older serial is terminal.
-            highest = self._highest_audit_serial
-            if (serial in self._seen_audit_serials
-                    or highest - serial > _AUDIT_SERIAL_WINDOW):
-                self._terminate('EVENT_SOURCE_TERMINAL')
-            self._seen_audit_serials.add(serial)
-            if serial > highest:
-                self._highest_audit_serial = serial
-                floor = serial - _AUDIT_SERIAL_WINDOW
-                self._seen_audit_serials = {
-                    seen for seen in self._seen_audit_serials if seen >= floor}
-                transition = self._browser_transition
-                if transition is not None:  # P64: exited members leave with the window
-                    transition['exited'] = {
-                        pid: ended for pid, ended in transition['exited'].items()
-                        if ended >= floor}
+            self._claim_serial(serial)
         group = self._pending_groups.setdefault(serial, {
             'first': observed, 'events': set(), 'count': 0, 'bytes': 0,
             'syscalls': [], 'sockaddrs': [], 'paths': [], 'execves': [],
@@ -1360,6 +1434,105 @@ class BootstrapEventOwner:
         del self._install_expected[index], self._install_claims[index]
         self._complete_install()
 
+    def _claim_serial(self, serial):
+        """P63: a new serial (a group's first record, or a standalone record) is
+        new exactly once, within the window below the highest serial seen; a
+        repeat or an older serial is terminal."""
+        highest = self._highest_audit_serial
+        if (serial in self._seen_audit_serials
+                or highest - serial > _AUDIT_SERIAL_WINDOW):
+            self._terminate('EVENT_SOURCE_TERMINAL')
+        self._seen_audit_serials.add(serial)
+        if serial > highest:
+            self._highest_audit_serial = serial
+            floor = serial - _AUDIT_SERIAL_WINDOW
+            self._seen_audit_serials = {
+                seen for seen in self._seen_audit_serials if seen >= floor}
+            transition = self._browser_transition
+            if transition is not None:  # P64: exited members leave with the window
+                transition['exited'] = {
+                    pid: ended for pid, ended in transition['exited'].items()
+                    if ended >= floor}
+
+    def _marker_record(self, text, serial):
+        """Contract S2: the one outstanding marker, exactly as the kernel logs it,
+        from the registered receiver (this process), with the next sequence and
+        its nonce. A wrong pid, a replayed or skipped sequence, a wrong nonce, any
+        other text, or a marker with none outstanding is terminal. Marker 1, during
+        install, closes the install drain (S2-D16 (b))."""
+        match = _AUDIT_MARKER_TEXT.fullmatch(text)
+        number, nonce = self._marker_pending or (None, None)
+        if (match is None or number is None
+                or int(match['pid']) != self._port.audit_receiver_pid
+                or int(match['sequence']) != number
+                or match['nonce'] != nonce):
+            self._terminate('EVENT_SOURCE_TERMINAL')
+        self._claim_serial(serial)
+        self._marker_pending = None
+        self.sequence += 1
+        if not self._installed:
+            self._close_install_drain()
+
+    def _kill_record(self, kind, text, serial):
+        """S2-D4 option A (contract S4), the explicit, named exception to P86(c):
+        inside the install drain only, one AUDIT_SECCOMP record (kernel/auditsc.c:
+        3003-3013) of a parent-registered expectation, immediately followed by one
+        AUDIT_ANOM_ABEND (:2973-2989) of the same pid. Both carry audit_log_task's
+        fields (:2943-2963); the 1326 also the expected arch, syscall, compat and
+        code. exe is kept, never compared (Task 23); ip= is never compared or kept.
+        Anything else is ROLE_ABNORMAL_END."""
+        seccomp = kind == 1326
+        match = (_AUDIT_SECCOMP_TEXT if seccomp else _AUDIT_ANOM_ABEND_TEXT).fullmatch(text)
+        if self._installed or match is None:
+            self._terminate('ROLE_ABNORMAL_END')
+        if seccomp:
+            if self._kill_open is not None:
+                self._terminate('ROLE_ABNORMAL_END')
+            for record in self._kill_expected:
+                if (self._kill_task(match, record)
+                        and match['arch'] == record.arch
+                        and match['syscall'] == str(record.syscall)
+                        and match['compat'] == str(record.compat)
+                        and match['code'] == record.code):
+                    break
+            else:
+                self._terminate('ROLE_ABNORMAL_END')
+            self._claim_serial(serial)
+            self._kill_open = {'record': record, 'pid': match['pid'], 'exe': match['exe']}
+        else:
+            open_pair = self._kill_open
+            if (open_pair is None or match['pid'] != open_pair['pid']
+                    or not self._kill_task(match, open_pair['record'])):
+                self._terminate('ROLE_ABNORMAL_END')
+            self._claim_serial(serial)
+            self._kill_expected.remove(open_pair['record'])
+            self._kill_admitted.append((open_pair['record'].operation, open_pair['exe'], match['exe']))
+            self._kill_open = None
+        self.sequence += 1
+
+    @staticmethod
+    def _kill_task(match, record):
+        """The audit_log_task fields both kill records must carry: the unset
+        auid and ses, the role's uid and gid, SIGSYS and a decimal comm."""
+        return (match['auid'] == _AUDIT_UNSET_ID and match['ses'] == _AUDIT_UNSET_ID
+                and match['uid'] == str(record.uid) and match['gid'] == str(record.gid)
+                and match['sig'] == str(_SIGSYS)
+                and _KILL_COMM.fullmatch(match['comm']) is not None)
+
+    def _close_install_drain(self):
+        """The install drain closes (offline: both install groups consumed after
+        the steps returned; native: marker 1's record). Every install group and
+        every expected kill pair must be complete by then: a missing one is
+        EVENT_INSTALL_INCOMPLETE, a 1326 still awaiting its 1701 is
+        ROLE_ABNORMAL_END. After it, any kill record is terminal (contract S4)."""
+        if not self._install_done or self._install_expected:
+            self._terminate('EVENT_INSTALL_INCOMPLETE')
+        if self._kill_open is not None:
+            self._terminate('ROLE_ABNORMAL_END')
+        if self._kill_expected:
+            self._terminate('EVENT_INSTALL_INCOMPLETE')
+        self._installed = True
+
     def _record(self, value):
         if type(value) is not tuple or len(value) != 5:
             self._terminate('EVENT_SOURCE_TERMINAL')
@@ -1414,10 +1587,11 @@ class BootstrapEventOwner:
             self._record(value)
 
     def _complete_install(self):
-        """P87: install completes once its steps returned and both expected install
-        groups were consumed."""
-        if self._install_done and not self._install_expected:
-            self._installed = True
+        """P87: offline, install completes once its steps returned and both
+        expected install groups were consumed. The native drain closes only at
+        marker 1 (_marker_record, S2-D16 (b))."""
+        if not self._native_fence and self._install_done and not self._install_expected:
+            self._close_install_drain()
 
     def _check_pending(self, *, installing=False):
         now = self._port.current_monotonic_ms()
@@ -1466,6 +1640,45 @@ class BootstrapEventOwner:
                 or not fence.supported):
             self._terminate('NATIVE_EVENT_BARRIER_UNAVAILABLE')
 
+    def _fence(self, window_end):
+        """One all-source fence of a barrier: the native owner's marker fence, or
+        the offline chain's sealed fence (which checks pending itself)."""
+        if self._native_fence:
+            self._marker_fence(window_end)
+            self._check_pending()
+        else:
+            self._sealed_fence()
+
+    def _marker_fence(self, window_end):
+        """Contract S2 (S2-D2 option B, ADMISSION_FENCE): one owner-sent audit
+        marker n, then the wait for its record until WINDOW_END on the event clock,
+        then ROUTE, UEVENT and INOTIFY drained to EAGAIN. The marker is queued
+        synchronously in the owner's sendto (kernel/audit.c:1375-1400, :2442), so
+        its arrival proves every record queued before it was delivered, while the
+        lost counter is 0 (S2-R13). It requests no acknowledgement (review N1); an
+        error acknowledgement at its sequence stays terminal (_audit_record). A
+        miss is terminal and never retried. Only native; it never routes through
+        the offline sealed fence (scan X12)."""
+        number, nonce = self._marker_sequence + 1, secrets.token_hex(16)
+        self._marker_sequence, self._marker_pending = number, (number, nonce)
+        try: self._port.send_audit_marker(number, nonce, self._next_audit_sequence())
+        except Exception: self._terminate('EVENT_SOURCE_TERMINAL')
+        while True:
+            try: records = tuple(self._port.poll_records(self.selector))
+            except Exception: self._terminate('EVENT_SOURCE_TERMINAL')
+            self._consume_records(records)
+            # The poll that consumed the marker, or a later one, read every source
+            # to EAGAIN after it when it returned fewer than the per-poll bound.
+            if self._marker_pending is None and len(records) < _POLL_RECORDS:
+                break
+            now = self._port.current_monotonic_ms()
+            if type(now) is not int or now < 0 or now >= window_end:
+                self._terminate('EVENT_SOURCE_TERMINAL')
+            if self._marker_pending is not None:
+                try: self.selector.select((window_end - now) / 1000)
+                except Exception: self._terminate('EVENT_SOURCE_TERMINAL')
+        if self._drift: self._terminate('EVENT_DRIFT')
+
     def barrier(self):
         with self._lock:
             if self._terminal is not None: _fail('EVENT_SOURCE_TERMINAL')
@@ -1480,27 +1693,108 @@ class BootstrapEventOwner:
             self._verify_health_and_rules()
             if self._drift: self._terminate('EVENT_DRIFT')
             self._check_pending()
-            self._sealed_fence()
+            # Native (contract S2, scan X8): both fences stay, each an owner marker,
+            # and both markers are budgeted inside one 100 ms observation window
+            # (C2, R4) counted from this barrier's first health check.
+            window_end = self._last_health + GUEST_OBSERVATION_WINDOW_MS
+            self._fence(window_end)
             self._verify_health_and_rules()
             if self._drift: self._terminate('EVENT_DRIFT')
             self._check_pending()
             # Health/rule verification is itself fallible and may race every
-            # producer. A second sealed all-source fence is the final external
+            # producer. A second all-source fence is the final external
             # publication guard; no health request follows it.
-            self._sealed_fence()
+            self._fence(window_end)
             self._check_binding()
             self.sequence += 1
             return EventCheckpoint(self.binding, self.generation, self.sequence,
                                    self._source_identity, self._lost,
                                    _EVENT_CHECKPOINT_SEAL)
 
+    def start_cadence(self):
+        """C10-33: from install until STOPPED the native owner runs its own health
+        check concurrently, whenever the last one is _HEALTH_CADENCE_MS old on the
+        event clock, so consecutive checks stay inside the 100 ms interval while
+        no barrier runs (host currents are 2000 ms apart, S13). It also consumes
+        records, so drift or loss latches the owner terminal at once. A thread of
+        this process, never a fork (the receiver's threads are never audited,
+        kernel/auditsc.c:2031-2036). Offline it does nothing."""
+        with self._lock:
+            if not self._native_fence or self._cadence is not None:
+                return
+            if not self._installed or self._terminal is not None or self._cleanup_status is not None:
+                _fail('EVENT_SOURCE_TERMINAL')
+            self._cadence = threading.Thread(target=self._cadence_loop, name='event-health-cadence',
+                                             daemon=True)
+            self._cadence.start()
+
+    def _cadence_loop(self):
+        while not self._cadence_stop.wait(_CADENCE_POLL_S):
+            if not self._cadence_tick():
+                return
+
+    def _cadence_tick(self):
+        """One cadence look: False once the owner is terminal or stopped."""
+        with self._lock:
+            if self._terminal is not None or self._cleanup_status is not None:
+                return False
+            try:
+                now = self._port.current_monotonic_ms()
+                if type(now) is not int or now < 0:
+                    self._terminate('EVENT_SOURCE_TERMINAL')
+                if now - self._last_health < _HEALTH_CADENCE_MS:
+                    return True
+                self._check_binding()
+                try: records = tuple(self._port.poll_records(self.selector))
+                except Exception: self._terminate('EVENT_SOURCE_TERMINAL')
+                self._consume_records(records)
+                if self._drift: self._terminate('EVENT_DRIFT')
+                self._verify_health_and_rules()
+                if self._drift: self._terminate('EVENT_DRIFT')
+                try: self._check_pending()
+                except TopologyError as error:
+                    # A group still inside its 1000 ms bound waits for a barrier.
+                    if self._terminal is not None or str(error) != 'EVENT_PENDING': raise
+                return True
+            except Exception as error:
+                if self._terminal is None:
+                    try: self._terminate(str(error) if isinstance(error, TopologyError)
+                                         else 'EVENT_SOURCE_TERMINAL')
+                    except TopologyError: pass
+                return False
+
+    def _stop_receipt(self):
+        """Scan X5: the composition's cleanup needs runId; S13 needs the
+        generation and the lost counter (None if never observed)."""
+        return {'status': self._cleanup_status, 'runId': self.binding.runId,
+                'generation': self.generation, 'lostCount': self._lost}
+
     def stop_owned(self, remaining_ms):
         if type(remaining_ms) is not int or not 0 <= remaining_ms <= 60000:
             _fail('CLEANUP_UNCERTAIN')
         with self._lock:
             if self._cleanup_status is not None:
-                return {'status': self._cleanup_status, 'runId': self.binding.runId}
+                return self._stop_receipt()
             self._cleanup_status = 'TIMEOUT'
+            self._cadence_stop.set()
+            # Contract S13 (S2-D21 option A): the native owner fences once more,
+            # health and rules then a final marker, inside the 100 ms window and
+            # this caller's cap, and only then records STOPPED, with the generation
+            # unchanged. A failed final fence latches its own code instead, which
+            # the receipt's generation shows. Nothing forks before STOPPED.
+            if self._native_fence and self._installed and self._terminal is None:
+                try:
+                    self._verify_health_and_rules()
+                    if self._drift: self._terminate('EVENT_DRIFT')
+                    self._marker_fence(self._last_health
+                                       + min(GUEST_OBSERVATION_WINDOW_MS, remaining_ms))
+                    self._check_pending()
+                except TopologyError as error:
+                    if self._terminal is None:
+                        try: self._terminate(str(error))
+                        except TopologyError: pass
+            if self._terminal is None:
+                self._terminal = 'STOPPED'
             if self.selector is not None:
                 try: self.selector.close()
                 except Exception: pass
@@ -1533,16 +1827,25 @@ class BootstrapEventOwner:
                                 failed = True
                 except Exception: failed = True
             self._cleanup_status = 'TIMEOUT' if failed else 'STOPPED'
-            return {'status': self._cleanup_status,
-                    'runId': self.binding.runId}
+            receipt, cadence = self._stop_receipt(), self._cadence
+        if cadence is not None and cadence is not threading.current_thread():
+            cadence.join(remaining_ms / 1000)
+        return receipt
 
 
 class LinuxBootstrapEventSource:
-    """Fixed factory; it accepts no caller-selected sources, rules or masks."""
+    """Fixed factory; it accepts no caller-selected sources, rules or masks.
+
+    NATIVE is the offline-sealed literal double or the port NativeEventFactory.bind
+    returned (scan X27); each gets its own seal, and the owner refuses a mix
+    (scan X12). EXPECTED_KILLS are the probe epoch's parent-registered kill
+    expectations (S2-D4 option A)."""
     @staticmethod
-    def install(binding, native, cleanup_budget):
-        owner = BootstrapEventOwner(binding, native, cleanup_budget,
-                                    _OFFLINE_EVENT_NATIVE_SEAL)
+    def install(binding, native, cleanup_budget, *, expected_kills):
+        seal = (_NATIVE_EVENT_OWNER_SEAL if type(native) is _NativeEventNative
+                else _OFFLINE_EVENT_NATIVE_SEAL)
+        owner = BootstrapEventOwner(binding, native, cleanup_budget, seal,
+                                    expected_kills=expected_kills)
         owner._install()
         return owner
 
@@ -3382,13 +3685,16 @@ class BootstrapComposition:
     """One terminal owner for the fixed probe→role→proxy→event→snapshot chain.
 
     `native` is False whenever its fixtures are offline (T8-05). Native fixtures
-    need the sealed NativeKernelPort as both the fixture and the role kernel;
-    offline fixtures the OfflineKernelPort as both. No mixed chain is built.
+    need the sealed NativeKernelPort as both the fixture and the role kernel, and
+    exactly the NativeEventFactory as events; offline fixtures the
+    OfflineKernelPort as both and exactly the offline-sealed event double (scan
+    X12). No mixed chain is built.
     """
     def __init__(self, *, binding, expected, role_config, fixtures, proxy_entry,
                  observations, host_devices, events, cleanup_budget, seal=None):
         native = type(fixtures) is _PROBES.NativeProbeFixtures
         port = _CONFINEMENT.NativeKernelPort if native else _CONFINEMENT.OfflineKernelPort
+        event_type = NativeEventFactory if native else _OfflineEventNative
         if (seal is not _BOOTSTRAP_COMPOSITION_OWNER_SEAL
                 or type(binding) is not _CONFINEMENT.CompositionBinding
                 or type(expected) is not TopologyAuthority
@@ -3402,7 +3708,7 @@ class BootstrapComposition:
                    (binding.runId, binding.manifestDigest,
                     binding.configIdentity, binding.expiresAtMs)
                 or type(observations) is not NativeTopologyBindings
-                or type(events) is not _OfflineEventNative
+                or type(events) is not event_type
                 or type(cleanup_budget) is not CleanupBudget
                 or cleanup_budget.clock is not expected.clock
                 or not callable(getattr(host_devices, 'observe', None))
@@ -3589,6 +3895,35 @@ class BootstrapComposition:
         # complete PROXY inventory, and every later one carries it again.
         self._proxy_authority.observe_current()
 
+    def _install_events(self):
+        """The 'event' acquisition (scan X27). The native factory binds only now,
+        once the original roles wait, every role blocked in an unaudited read on
+        its control pipe (ruling S2-R12), and its port is installed with the probe
+        epoch's parent-registered kill expectations (S2-D4 option A). The native
+        owner then keeps its own health cadence until STOPPED (C10-33)."""
+        events = (self._events.bind(self._roles) if type(self._events) is NativeEventFactory
+                  else self._events)
+        owner = LinuxBootstrapEventSource.install(
+            self.binding, events, self._budget,
+            expected_kills=self._probe_epoch.expected_kill_records)
+        try:
+            owner.start_cadence()
+        except Exception as error:
+            failure = TopologyError(str(error) if isinstance(error, TopologyError)
+                                    else 'EVENT_SOURCE_TERMINAL')
+            failure.cleanup = owner  # the installed owner stays typed cleanup authority
+            raise failure from None
+        return owner
+
+    def event_state(self):
+        """Scan X30: a read-only copy of the event owner's generation and lost
+        counter, or None before the owner exists."""
+        owner = self._event_owner
+        if owner is None:
+            return None
+        with owner._lock:
+            return {'generation': owner.generation, 'lostCount': owner._lost}
+
     def _read_topology(self, token):
         raw = []
         for path in NATIVE_OBSERVATION_PATHS:
@@ -3724,9 +4059,7 @@ class BootstrapComposition:
             self._publish(token, _proxy_authority=proxy_authority, _state='PROXY_READY')
             token, _ = self._acquire('runtime', self._bind_runtime_owners)
             self._checkpoint(token)
-            token, event_owner = self._acquire('event', lambda:
-                LinuxBootstrapEventSource.install(
-                    self.binding, self._events, self._budget))
+            token, event_owner = self._acquire('event', self._install_events)
             if type(event_owner) is not BootstrapEventOwner:
                 _fail('EVENT_SOURCE_TERMINAL')
             self._publish(token, _event_owner=event_owner, _state='WATCHING')

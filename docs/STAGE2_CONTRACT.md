@@ -146,13 +146,14 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
 
     A relevant producer outside the AMEND:166 allowlist (for example `net/core/link_watch.c`) is itself a stop.
   - **F7.** The derivation states the receiver exemption explicitly. The reference review is adversarial: it enumerates every `auditd_test_task` call site and every path by which a record does not reach `skb_queue_tail(&audit_queue)`.
-  - **What the fence proves:** every record whose `skb_queue_tail` preceded the marker's has reached the owner's socket. For route, uevent and inotify, every notification queued before the drain is consumed.
+  - **What the fence proves:** every record whose `skb_queue_tail` preceded the marker's has reached the owner's socket, provided the lost counter is 0. Every health check compares the lost counter with 0, never with its previous value, and any loss is terminal (ruling S2-R13). For route, uevent and inotify, every notification queued before the drain is consumed.
   - **What it does not prove:** that effects already made were recorded.
     - A SYSCALL group is queued only at syscall exit, after its effect (`arch/arm64/kernel/ptrace.c:2217-2221`; `kernel/auditsc.c:2060-2079`), and that delay is unbounded.
     - A non-receiver producer can sleep in backlog wait for up to 60 s (`kernel/audit.c:120-121`, `:1882-1911`) before its record is lost.
     - A group can straddle the marker; the existing pending-group rule handles that (`guest/topology.py:1269-1297`).
     - Reply threads are never a fence (AMEND:164).
-  - **Residual `R-INFLIGHT-PRODUCER`.** Producers between effect and syscall exit, or in backlog wait, are detected at a later barrier or as loss, with **no time bound**, possibly after supervision ends. S13 narrows this; it does not close it.
+  - **Residual `R-INFLIGHT-PRODUCER`.** Producers between effect and syscall exit, producers in backlog wait, and syscalls already in flight when the rule is installed are detected at a later barrier or as loss, with **no time bound**, possibly after supervision ends. S13 narrows this; it does not close it.
+    - **Mitigation for syscalls in flight at rule installation** (ruling S2-R12): the event factory binds only after `ROLES_WAITING` (I7). At that point every role is blocked in an unaudited read on its control pipe, so no role syscall is in flight when the rule is installed.
   - **No fork after install.** The bootstrap forks no process after install until the event owner has recorded `STOPPED`.
     - A forked child is outside the receiver's exempt thread group (`kernel/audit.c:216-224`), so its audited syscalls arrive from an unknown pid, which is terminal (`guest/topology.py:863`).
     - The bootstrap's own threads are never audited (`kernel/auditsc.c:2031-2036`) and are not restricted.
@@ -661,7 +662,10 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
 | S2-R10 | The Task 1 contract check is copied for Task 2 with only its expected Appendix B list updated to the owner-approved residuals; the Task 1 copy stays as its evidence. | Appendix B |
 | S2-R11 | The reference review's conditions C1–C5, C8, C9 and C11 are applied as text changes to v2; C5 also pins `COREDUMP=y` with `EXPERT` unset in the kernel fragment. | S3, S5 |
 | S2-R14 | The `include/linux/coredump.h` and `fs/Kconfig.binfmt` citations stand under S2-R8's scope: they substantiate S2-D4's 1701 record. Producer-classification members stay under AMEND:166 and the owner. | S3 |
+| S2-R12 | Task 2 concern 1: no new residual for a syscall in flight at rule installation. `R-INFLIGHT-PRODUCER` names it, and the install order mitigates it: the event factory binds only after `ROLES_WAITING`, when every role is blocked in an unaudited read. Applied by Task 4. | S2, Appendix B |
+| S2-R13 | Task 2 concern 2: the lost counter is compared with 0, not "unchanged"; this only tightens. Applied by Task 4. | S2 |
 | S2-R15 | The nexthop-object flush is a trust-model limit, not a relevant AMEND:166 producer: it needs CAP_NET_ADMIN, which no role holds, and the bootstrap creates no nexthop objects; `net/ipv4/nexthop.c` is cited under S2-R14's scope. | S3 |
+| S2-R17 | Task 3 concern 2: install keeps the native port's fixed setup sequences 1 and 2; the event owner's own audit-request and marker sequences start above them and never collide, and a test binds it. Applied by Task 4. | S2 |
 
 ## Scope and no-weakening
 
@@ -766,7 +770,7 @@ Every receipt carries exactly these ids, in this order (S12).
 |---|---|---|
 | `R-IP-RECEIVERS-ATTESTED` | The IP receiver rows are attested from the zero-NIC configuration (basis `NO_NETWORK_DEVICE`, count `null`), not observed. | S1 |
 | `R-HELPER-SELF-REPORT` | The HELPER_EXIT positions rest on the sample's own FD4 marker and exit code; gap G9 stays open beyond the kill probe. | S1, S4 |
-| `R-INFLIGHT-PRODUCER` | Producers between effect and syscall exit, or in backlog wait, are detected at a later barrier or as loss, with no time bound. | S2, S13 |
+| `R-INFLIGHT-PRODUCER` | Producers between effect and syscall exit, producers in backlog wait, and syscalls in flight at rule installation are detected at a later barrier or as loss, with no time bound. The install order mitigates the last case (ruling S2-R12). | S2, S13 |
 | `R-UEVENT-PRE-SEQNUM-DROP` | A uevent can be dropped before its SEQNUM is assigned, with no ENOBUFS and no SEQNUM gap: on an allocation or kset `uevent()` failure (`lib/kobject_uevent.c:523-533`, `:555-564`, `:624-627`), or when `add_uevent_var` overflows the fixed 2048-byte, 64-key buffer (`:536-553`). Owner decisions "Residual + device checks (Recommended)" (2026-11-28) and "Extend the residual (Recommended)" (2026-11-29): every current check re-reads the guest device set, so a missed device change is caught at the next check. | S3 |
 | `R-RULE-ENUMERATION-NOT-EXHAUSTIVE` | Under an allocation failure an AUDIT_LIST_RULES enumeration is not exhaustive (`kernel/auditfilter.c:1079-1105`); a matching list cannot certify that no extra rule is installed, and completeness rests on AMEND:152's trust model (only the bootstrap holds CAP_AUDIT_CONTROL). Owner decision 2026-11-29, "Supported, with limit (Recommended)". | S3, S12 |
 | `R-FILTER-DIGEST-INTENDED` | `filter_digest` is the intended program's digest, not a kernel read-back; the kernel's one-filter count is shown. | S12 |

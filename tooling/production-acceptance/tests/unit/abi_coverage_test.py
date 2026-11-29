@@ -470,6 +470,10 @@ R13_LITERALS = {
                          '__u32, __u32 (16 bytes, already a multiple of NLMSG_ALIGNTO 4 at :98)'),
     # Task 18 F3 (P85): kernel behaviour, not a header value. The AUDIT_STATUS_* OR (AUDIT_STATUS_MASK below) is an
     # AUDIT_SET request mask only; the GET reply never carries it.
+    # Stage 2 Task 4 (S2-D4 A): kernel behaviour, not a header value.
+    'NATIVE_COMPAT': (0, 'R13: audit_seccomp prints compat=%d of in_compat_syscall() (linux-6.8/kernel/auditsc.c:'
+                         '3008-3011), which is false for an AArch64 task and always with CONFIG_COMPAT=n '
+                         '(include/linux/compat.h:945-947; contract S5)'),
     'AUDIT_GET_REPLY_MASK': (0, 'R13 (P85): linux-6.8/kernel/audit.c:1236-1251 AUDIT_GET memsets struct audit_status '
                                 '(:1238) and sets enabled, failure, pid, rate_limit, backlog_limit, lost, backlog, '
                                 'feature_bitmap and both wait fields (:1239-1250), never mask, before audit_send_reply '
@@ -645,10 +649,14 @@ COMPARE_SITES = {
         ('Eq', ('AUDIT_LIST_RULES',)),
     ]),
     'event_audit_kinds': ('topology.py', 'BootstrapEventOwner._audit_record', ('kind',), [
-        # Task 18 F4 (P86 a, c and the after-install clause of b): ANOM_ABEND is always terminal, the boot
-        # AUDIT_KERNEL record is accepted once before install completes, and any CONFIG_CHANGE after install is
-        # terminal.
-        ('Eq', ('AUDIT_ANOM_ABEND',)),
+        # Stage 2 Task 4 (S2-D4 A, contract S4): an open AUDIT_SECCOMP record is followed only by its ANOM_ABEND
+        # (adjacency); the owner's AUDIT_FIRST_USER_MSG marker (contract S2); the kill pair, admitted only inside the
+        # install drain (P86(c)'s named exception), every other ANOM_ABEND still terminal.
+        ('NotEq', ('AUDIT_ANOM_ABEND',)),
+        ('Eq', ('AUDIT_FIRST_USER_MSG',)),
+        ('In', ('AUDIT_SECCOMP', 'AUDIT_ANOM_ABEND')),
+        # Task 18 F4 (P86 a and the after-install clause of b): the boot AUDIT_KERNEL record is accepted once before
+        # install completes, and any CONFIG_CHANGE after install is terminal.
         ('Eq', ('AUDIT_KERNEL',)),
         ('Eq', ('AUDIT_CONFIG_CHANGE',)),
         ('Eq', ('AUDIT_EOE',)),
@@ -662,6 +670,10 @@ COMPARE_SITES = {
         # Task 18 F4 (P86(b')): install-group CONFIG_CHANGE bodies and the PROCTITLE count.
         ('Eq', ('AUDIT_CONFIG_CHANGE',)),
         ('Eq', ('AUDIT_PROCTITLE',)),
+    ]),
+    # Stage 2 Task 4: which half of the kill pair a record is.
+    'event_kill_kinds': ('topology.py', 'BootstrapEventOwner._kill_record', ('kind',), [
+        ('Eq', ('AUDIT_SECCOMP',)),
     ]),
     'event_route_kinds': ('topology.py', 'BootstrapEventOwner._record', ('kind',), [
         ('NotIn', ('RTM_NEWLINK', 'RTM_DELLINK', 'RTM_NEWADDR', 'RTM_DELADDR', 'RTM_NEWROUTE', 'RTM_DELROUTE')),
@@ -786,6 +798,39 @@ TOPOLOGY_ABI_CONSTANTS = {
     '_RTF_UP': 'RTF_UP', '_RTF_GATEWAY': 'RTF_GATEWAY', '_RTF_REJECT': 'RTF_REJECT',
     '_RTF_NONEXTHOP': 'RTF_NONEXTHOP', '_RTF_LOCAL': 'RTF_LOCAL',
     '_TCP_ESTABLISHED': 'TCP_ESTABLISHED', '_TCP_LISTEN': 'TCP_LISTEN',
+    # Stage 2 Task 4 (S2-D4 A): the kill pair's sig= (kernel/seccomp.c:1303-1314 kills and dumps with SIGSYS).
+    '_SIGSYS': 'SIGSYS',
+}
+# Stage 2 Task 4 (scan X1; S2-D4 A, contract S2 and S4): every comparison in the kill-pair and marker record checks,
+# in source order, as (left, operator, comparator). The values compared come from the parent-registered expectation,
+# the unset audit id, _SIGSYS and the owner's pending marker; ip= is never compared or kept (scan X27).
+KILL_AND_MARKER_COMPARES = {
+    'BootstrapEventOwner._kill_record': [
+        ('kind', 'Eq', '1326'),
+        ('match', 'Is', 'None'),
+        ('self._kill_open', 'IsNot', 'None'),
+        ("match['arch']", 'Eq', 'record.arch'),
+        ("match['syscall']", 'Eq', 'str(record.syscall)'),
+        ("match['compat']", 'Eq', 'str(record.compat)'),
+        ("match['code']", 'Eq', 'record.code'),
+        ('open_pair', 'Is', 'None'),
+        ("match['pid']", 'NotEq', "open_pair['pid']"),
+    ],
+    'BootstrapEventOwner._kill_task': [
+        ("match['auid']", 'Eq', '_AUDIT_UNSET_ID'),
+        ("match['ses']", 'Eq', '_AUDIT_UNSET_ID'),
+        ("match['uid']", 'Eq', 'str(record.uid)'),
+        ("match['gid']", 'Eq', 'str(record.gid)'),
+        ("match['sig']", 'Eq', 'str(_SIGSYS)'),
+        ("_KILL_COMM.fullmatch(match['comm'])", 'IsNot', 'None'),
+    ],
+    'BootstrapEventOwner._marker_record': [
+        ('match', 'Is', 'None'),
+        ('number', 'Is', 'None'),
+        ("int(match['pid'])", 'NotEq', 'self._port.audit_receiver_pid'),
+        ("int(match['sequence'])", 'NotEq', 'number'),
+        ("match['nonce']", 'NotEq', 'nonce'),
+    ],
 }
 # _KERNEL_DEFAULT_IPV6_ROWS, in order (fib6 null entry, ::1/128 local route): the flag constants whose OR is the
 # printed flags column (field index 7 of each shape).
@@ -797,6 +842,8 @@ KERNEL_IPV6_FLAGS_FIELD = 7
 PROBE_ABI_CONSTANTS = {
     '_EPERM': 'EPERM', '_ENOENT': 'ENOENT', '_ENOEXEC': 'ENOEXEC', '_EACCES': 'EACCES', '_ENOTSOCK': 'ENOTSOCK',
     '_ECONNREFUSED': 'ECONNREFUSED', '_SIGSYS': 'SIGSYS', '_SOL_SOCKET': 'SOL_SOCKET', '_SCM_RIGHTS': 'SCM_RIGHTS',
+    # Stage 2 Task 4 (S2-D4 A): the expected kill record's arch and code (audit_seccomp, kernel/auditsc.c:3008-3011).
+    '_AUDIT_ARCH_AARCH64': 'AUDIT_ARCH_AARCH64', '_SECCOMP_RET_KILL_PROCESS': 'SECCOMP_RET_KILL_PROCESS',
 }
 # The accepted denial errno sets, in order; none holds EBADF (T8-01). _denial_errnos returns exactly these, in order.
 PROBE_DENIAL_SETS = {
@@ -1823,7 +1870,7 @@ class CodeBindingTests(unittest.TestCase):
         for name, symbols in EVENT_MASK_CONSTANTS.items():
             self.assertEqual(self.or_elements(self.module_assign(name)), [self.covered(s) for s in symbols], name)
         # Route kinds, audit kinds and the netlink reply kinds.
-        for site in ('event_route_kinds', 'event_audit_kinds', 'event_health_kinds'):
+        for site in ('event_route_kinds', 'event_audit_kinds', 'event_kill_kinds', 'event_health_kinds'):
             self.check_compare_site(site)
         # Task 18 F3 (P85): the AUDIT_GET reply mask word is the kernel's 0 (AUDIT_GET_REPLY_MASK, cited), bound at its
         # own site and never the AUDIT_SET request mask (the AUDIT_STATUS_MASK OR, 31).
@@ -1863,6 +1910,37 @@ class CodeBindingTests(unittest.TestCase):
         text = arch[0].comparators[0].value
         self.assertEqual(int(text, 16), self.covered('AUDIT_ARCH_AARCH64'))
         self.assertEqual(text, format(self.covered('AUDIT_ARCH_AARCH64'), 'x'))
+
+    def test_topology_kill_pair_and_marker_compares_are_exact(self):
+        """Stage 2 Task 4 (scan X1; S2-D4 A, contract S2 and S4): every comparison in the kill-pair and marker record
+        checks is exactly KILL_AND_MARKER_COMPARES, in source order; their only int literals are the AUDIT_SECCOMP kind
+        (event_kill_kinds) and the checkpoint sequence increment; the only signal is _SIGSYS (TOPOLOGY_ABI_CONSTANTS);
+        ip= is never compared or kept."""
+        for qual, want in KILL_AND_MARKER_COMPARES.items():
+            got = [(ast.unparse(n.left), type(n.ops[0]).__name__, ast.unparse(n.comparators[0]))
+                   for n in self.nodes('topology.py', qual, ast.Compare)]
+            self.assertEqual(got, want, qual)
+        self.check_compare_site('event_kill_kinds')
+        ints = {qual: _int_constants(self.nodes('topology.py', qual, ast.FunctionDef)[0])
+                for qual in KILL_AND_MARKER_COMPARES}
+        self.assertEqual(ints, {'BootstrapEventOwner._kill_record': [self.covered('AUDIT_SECCOMP'), 1],
+                                'BootstrapEventOwner._kill_task': [], 'BootstrapEventOwner._marker_record': [1]})
+        for qual in KILL_AND_MARKER_COMPARES:
+            self.assertNotIn("'ip'", ast.unparse(self.nodes('topology.py', qual, ast.FunctionDef)[0]), qual)
+
+    def test_probe_expected_kill_literals_match_named_symbols(self):
+        """Stage 2 Task 4 (S2-D4 A): the one expectation registration passes the covered AUDIT_ARCH_AARCH64 and
+        SECCOMP_RET_KILL_PROCESS (PROBE_ABI_CONSTANTS) as audit_seccomp prints them (%x, 0x%x) and the R13
+        NATIVE_COMPAT."""
+        values = self.probe_module_values()
+        self.assertEqual(_eval_int(values['_NATIVE_COMPAT']), self.resolve('NATIVE_COMPAT'))
+        calls = [n for n in self.nodes(PROBE_FILE, 'qualify_probe_epoch', ast.Call)
+                 if ast.unparse(n.func) == 'ExpectedKillRecord']
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([ast.unparse(a) for a in calls[0].args[4:]],
+                         ["format(_AUDIT_ARCH_AARCH64, 'x')", '_NATIVE_COMPAT', "'0x%x' % _SECCOMP_RET_KILL_PROCESS"])
+        self.assertEqual(format(self.covered('AUDIT_ARCH_AARCH64'), 'x'), 'c00000b7')
+        self.assertEqual('0x%x' % self.covered('SECCOMP_RET_KILL_PROCESS'), '0x80000000')
 
     def test_topology_install_audit_set_fields_follow_the_status_bits(self):
         """Task 18 F4 (P86(b')): each _AUDIT_SET_CHANGES field, at position i, is the field whose AUDIT_STATUS_* bit

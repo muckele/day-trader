@@ -767,6 +767,230 @@ def kernel_install_records(pid=4242):
             + install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, pid=pid, exit_code=1056))
 
 
+# --- Stage 2 Task 4: the native event owner over the real NativeEventPort -----
+# The port is Task 3's, bound by the real factory over Task 3's injected syscall
+# recorder (event_port_test.Recorder), never libc, a socket or a descriptor. The
+# kernel behind it answers each sendto as Linux 6.8 does and delivers literal
+# kernel-format records. Nothing here is native evidence.
+event_port_fixture = (sys.modules.get('event_port_test')
+                      or load('task4_event_port_fixture', 'tests/unit/event_port_test.py'))
+# Scan X27: natively the bootstrap is PID 1, the registered audit receiver.
+RECEIVER_PID = 1
+# The alternate-entry sample's killSyscall in these vectors (Task 10 ships the real
+# value); a test literal, never a topology.py value.
+KILL_SYSCALL = 1073741996
+SAMPLE_EXE = '"/opt/acceptance/tests/fixtures/alternate-entry"'
+
+
+def alt_entry(**changes):
+    """The parent-registered expectation of the alternate-entry kill (S2-D4 A)."""
+    values = dict(operation='BROWSER.alternate-syscall-entry', uid=10002, gid=10002,
+                  syscall=KILL_SYSCALL, arch='c00000b7', compat=0, code='0x80000000')
+    values.update(changes)
+    return topology._PROBES.ExpectedKillRecord(**values)
+
+
+def kill_task_text(serial, *, pid, uid='10002', gid='10002', auid='4294967295',
+                   ses='4294967295', comm='"5"', exe=SAMPLE_EXE, sig='31'):
+    """audit_log_task (kernel/auditsc.c:2944-2963): "auid=%u uid=%u gid=%u ses=%u",
+    no " subj=" with no LSM (kernel/audit.c:2181-2190), " pid=%d comm=" and the
+    untrusted comm, quoted when it holds no control character (:2094-2136); the
+    helper runs by descriptor, so comm is that number (fs/exec.c:1380, :1553-1557),
+    then " exe=" (:2209-2224). Then the caller's " sig=%ld"."""
+    return ('audit(1.000:%d): auid=%s uid=%s gid=%s ses=%s pid=%d comm=%s exe=%s sig=%s'
+            % (serial, auid, uid, gid, ses, pid, comm, exe, sig))
+
+
+def seccomp_record(serial, *, pid=812, arch='c00000b7', syscall=KILL_SYSCALL, compat='0',
+                   code='0x80000000', ip='0x400080', **task):
+    """AUDIT_SECCOMP (1326) per audit_seccomp (kernel/auditsc.c:3003-3013): the task
+    fields, then " sig=%ld arch=%x syscall=%ld compat=%d ip=0x%lx code=0x%x". A
+    standalone record with its own serial, held until registration (kernel/audit.c:
+    577-606). Unicast framing (P62)."""
+    text = kill_task_text(serial, pid=pid, **task) + ' arch=%s syscall=%s compat=%s ip=%s code=%s' % (
+        arch, syscall, compat, ip, code)
+    return audit_nlmsg(1326, text.encode('ascii'))
+
+
+def abend_record(serial, *, pid=812, res='1', **task):
+    """AUDIT_ANOM_ABEND (1701) per audit_core_dumps (kernel/auditsc.c:2973-2989): the
+    task fields with sig=SIGSYS (kernel/seccomp.c:1303-1314), then " res=1"."""
+    return audit_nlmsg(1701, (kill_task_text(serial, pid=pid, **task) + ' res=%s' % res).encode('ascii'))
+
+
+def kill_pair(pid, serial=700, **changes):
+    return [seccomp_record(serial, pid=pid, **changes), abend_record(serial + 1, pid=pid)]
+
+
+def marker_record(serial, sequence, nonce, *, pid=RECEIVER_PID):
+    """AUDIT_FIRST_USER_MSG (1100) as audit_receive_msg logs the owner's marker
+    (kernel/audit.c:1394-1400): audit_log_common_recv_msg "pid=%d uid=%u " then
+    "auid=%u ses=%u" (:1086-1103, :2164-2170), then " msg='%.*s'" of the
+    NUL-terminated body. NULL context, so a standalone serial (:1105-1109)."""
+    text = ("audit(1.000:%d): pid=%d uid=0 auid=4294967295 ses=4294967295 "
+            "msg='acceptance-marker:v1 seq=%d nonce=%s'" % (serial, pid, sequence, nonce))
+    return audit_nlmsg(1100, text.encode('ascii'))
+
+
+class NativeOS(event_port_fixture.FakeOS):
+    def getpid(self): return RECEIVER_PID
+
+    def close(self, fd):
+        self.rec.order.append('close')
+        return super().close(fd)
+
+    def read(self, fd, count):
+        if not self.rec.inbox.get(fd): self.rec.order.append('drain:INOTIFY')
+        return super().read(fd, count)
+
+
+class NativeKernel(event_port_fixture.Recorder):
+    """Task 3's recorder with a literal Linux 6.8 audit, route, uevent and inotify
+    kernel behind it. ORDER logs, at the syscall seam: 'health' and 'rules' (the
+    AUDIT_GET and AUDIT_LIST_RULES sends), 'marker:<n>' (a marker send), 'wait:<n>'
+    (marker n's record received), 'drain:<source>' (a ROUTE, UEVENT or INOTIFY
+    receive that found nothing) and 'close'.
+
+    scripts maps 'SET', 'RULE' and 'GET' to a list of records delivered with that
+    request, 'REPLY' marking where its acknowledgement or reply goes; each script
+    is used once. Defaults: the held records after AUDIT_SET's acknowledgement
+    (kauditd flushes the hold queue to the new receiver, kernel/audit.c:841-912),
+    the two install groups after AUDIT_ADD_RULE's."""
+    def __init__(self, *, held=None, groups=None, scripts=None, lost=0):
+        super().__init__()
+        self.os = NativeOS(self)
+        self.ms = 1000
+        held = [audit_kernel_record(1)] + kill_pair(812) if held is None else list(held)
+        groups = list(kernel_install_records(RECEIVER_PID) if groups is None else groups)
+        self.scripts = {'SET': ['REPLY'] + held, 'RULE': ['REPLY'] + groups}
+        self.scripts.update(scripts or {})
+        self.lost, self.order, self.sent_markers, self.sequences = lost, [], [], []
+        self.marker_mode, self.marker_delay, self.scheduled = {}, {}, []
+        self.serial = 900
+        self.on_send = self.kernel
+
+    def monotonic(self): return (self.ms + 0.5) / 1000
+
+    def advance(self, milliseconds): self.ms += milliseconds
+
+    def select(self, readable, writable, exceptional, timeout):
+        self.calls.append(event_port_fixture.Call('select', readable[0], timeout=timeout))
+        if not self.inbox.get(readable[0]): self.ms += int(timeout * 1000)
+        return ([readable[0]] if self.inbox.get(readable[0]) else []), [], []
+
+    def audit_fd(self):
+        return next(fd for fd, protocol in self.kinds.items() if protocol == event_port_fixture.cov('NETLINK_AUDIT'))
+
+    def next_serial(self):
+        self.serial += 1
+        return self.serial
+
+    def deliver(self, fd, script, reply):
+        for item in script:
+            self.queue(fd, *(reply if item == 'REPLY' else [item]))
+
+    def kernel(self, rec, sent):
+        cov = event_port_fixture.cov
+        if sent.flags & cov('NLM_F_ACK'):
+            self.sequences.append(('setup', sent.seq))
+            name = 'SET' if sent.type == cov('AUDIT_SET') else 'RULE'
+            self.deliver(sent.fd, self.scripts.pop(name, ['REPLY']), [event_port_fixture.ack(sent.raw)])
+            return
+        self.sequences.append(('owner', sent.seq))
+        if sent.type == cov('AUDIT_GET'):
+            self.order.append('health')
+            status = struct.pack('<11I', 0, 1, 0, RECEIVER_PID, 0, 256, self.lost, 0, 0, 0, 0)
+            self.deliver(sent.fd, self.scripts.pop('GET', ['REPLY']),
+                         [event_port_fixture.nlmsg(cov('AUDIT_GET'), sent.seq, status)])
+        elif sent.type == cov('AUDIT_LIST_RULES'):
+            self.order.append('rules')
+            self.queue(sent.fd, event_port_fixture.nlmsg(cov('AUDIT_LIST_RULES'), sent.seq, coverage_audit_rule(),
+                                                         flags=cov('NLM_F_MULTI')),
+                       event_port_fixture.nlmsg(cov('NLMSG_DONE'), sent.seq, flags=cov('NLM_F_MULTI')))
+        elif sent.type == cov('AUDIT_FIRST_USER_MSG'):
+            body = sent.body.decode('ascii')
+            number, nonce = int(body.split(' seq=')[1].split(' ')[0]), body.split('nonce=')[1].rstrip('\0')
+            self.order.append('marker:%d' % number)
+            self.sent_markers.append(number)
+            mode = self.marker_mode.get(number, 'deliver')
+            if mode == 'deliver':
+                records = [marker_record(self.next_serial(), number, nonce)]
+            elif mode == 'drop':
+                records = []
+            else:
+                records = mode(self, sent, number, nonce)
+            delay = self.marker_delay.get(number)
+            if delay is None:
+                self.queue(sent.fd, *records)
+            else:
+                self.scheduled.append((self.ms + delay, sent.fd, records))
+        else:
+            raise AssertionError('unexpected audit send %d' % sent.type)
+
+    def due(self):
+        for item in sorted(self.scheduled):
+            if item[0] <= self.ms:
+                self.scheduled.remove(item)
+                self.queue(item[1], *item[2])
+
+    def _recvmsg(self, fd, message, flags):
+        queue = self.inbox.get(fd)
+        names = {event_port_fixture.cov('NETLINK_ROUTE'): 'ROUTE',
+                 event_port_fixture.cov('NETLINK_KOBJECT_UEVENT'): 'UEVENT'}
+        if not queue and self.kinds.get(fd) in names:
+            self.order.append('drain:' + names[self.kinds[fd]])
+        elif queue and type(queue[0]) is bytes and queue[0][4:6] == struct.pack('<H', 1100):
+            self.order.append('wait:%s' % queue[0].split(b' seq=')[1].split(b' ')[0].decode('ascii'))
+        return super()._recvmsg(fd, message, flags)
+
+
+def selector_module(kernel):
+    """The port's selectors module for KERNEL: a PollSelector that owns no
+    descriptor; select waits until a registered source holds a record, delivering
+    any record KERNEL scheduled meanwhile, or until TIMEOUT on KERNEL's clock."""
+    class PollSelector:
+        def __init__(self): self.registered, self.closed = [], False
+        def register(self, owner, events): self.registered.append(owner)
+        def close(self): self.closed = True
+        def select(self, timeout=None):
+            kernel.calls.append(event_port_fixture.Call('poll_wait', None, timeout=timeout))
+            end = kernel.ms + int(timeout * 1000)
+            while True:
+                kernel.due()
+                ready = [owner for owner in self.registered if kernel.inbox.get(owner.fileno())]
+                if ready or kernel.ms >= end:
+                    return ready
+                pending = [at for at, _, _ in kernel.scheduled if at <= end]
+                kernel.ms = min(pending) if pending else end
+    return types.SimpleNamespace(PollSelector=PollSelector)
+
+
+def native_owner(kernel=None, *, expected=None, budget=None):
+    """(owner, kernel): the real factory binds the real port over KERNEL after
+    ROLES_WAITING; the native owner installs with EXPECTED (default: the
+    alternate-entry kill)."""
+    kernel = kernel or NativeKernel()
+    port = event_port_fixture.native_kernel(kernel)
+    factory = topology.select_native_bootstrap_event_source(
+        event_port_fixture.composition(2), 'linux', 'aarch64', kernel=port)
+    native = factory.bind(event_port_fixture.role_set(port))
+    budget = budget or topology.CleanupBudget(clock=Clock((100, 10)))
+    with mock.patch.object(topology._EVENT_PORT, 'selectors', selector_module(kernel)):
+        owner = topology.LinuxBootstrapEventSource.install(
+            event_binding(), native, budget,
+            expected_kills=(alt_entry(),) if expected is None else tuple(expected))
+    return owner, kernel
+
+
+def native_install_code(**values):
+    try:
+        native_owner(NativeKernel(**{k: v for k, v in values.items() if k != 'expected'}),
+                     expected=values.get('expected'))
+    except topology.TopologyError as error:
+        return str(error)
+    return None
+
+
 _SELECTOR_KINDS = ('PROXY_STOP_SELECTOR', 'PROXY_CONNECT_SELECTOR')
 
 
@@ -1022,7 +1246,7 @@ class TopologyTests(unittest.TestCase):
         native = native or EventNative()
         budget = topology.CleanupBudget(clock=Clock((100, 10), (100, 10), (100, 10)))
         owner = topology.LinuxBootstrapEventSource.install(
-            event_binding(), topology.qualify_offline_event_native(native), budget)
+            event_binding(), topology.qualify_offline_event_native(native), budget, expected_kills=())
         return owner, native, budget
 
     def test_v1_event_source_installed_before_first_snapshot(self):
@@ -1393,7 +1617,7 @@ class TopologyTests(unittest.TestCase):
                 (100, 10), (100, 10), (100, 10), (100, 10),
                 (100, 10), (100, 10), (100, 10), (100, 10)))
             value = topology.LinuxBootstrapEventSource.install(
-                binding, topology.qualify_offline_event_native(native), budget)
+                binding, topology.qualify_offline_event_native(native), budget, expected_kills=())
             return value, native
 
         def group(native, serial, syscall, pid, ppid, exit_code,
@@ -1502,7 +1726,7 @@ class TopologyTests(unittest.TestCase):
         native.audit_role_pids[root] = 'BROWSER'
         source = topology.LinuxBootstrapEventSource.install(
             binding, topology.qualify_offline_event_native(native),
-            topology.CleanupBudget(clock=Clock((100, 10))))
+            topology.CleanupBudget(clock=Clock((100, 10))), expected_kills=())
         if commit:
             source.commit_browser_transition(source.reserve_browser_transition(
                 binding, 1, browser, runtime_owners['BROWSER'], proxy_authority))
@@ -3735,6 +3959,332 @@ class TopologyTests(unittest.TestCase):
             self.assertTrue(pathlib.Path(path + '.bootstrap-v1.json').is_file())
             self.assertTrue(pathlib.Path(path + '.bootstrap-v1.invalid.json').is_file())
         self.assertEqual(json.loads(proof.handoff)['version'], 1)
+
+
+class NativeEventOwnerTests(unittest.TestCase):
+    """Stage 2 Task 4 (contract S2, S4, S13; S2-D2 B, S2-D4 A, S2-D16 b, S2-D21 A):
+    the BootstrapEventOwner over the real NativeEventPort and NativeKernel above.
+    Records are literal kernel-format byte strings; nothing here is native evidence."""
+
+    def feed_code(self, owner, kernel, records):
+        kernel.queue(kernel.audit_fd(), *records)
+        with self.assertRaises(topology.TopologyError) as caught:
+            owner.barrier()
+        return str(caught.exception)
+
+    def barrier_code(self, response, number=2):
+        owner, kernel = native_owner()
+        kernel.marker_mode[number] = response
+        with self.assertRaises(topology.TopologyError) as caught:
+            owner.barrier()
+        return str(caught.exception), owner, kernel
+
+    # --- S2-D4 option A: the expected kill pair (contract S4) ---------------------
+    def test_x1_same_pid_adjacent_pair_admitted_once_in_drain(self):
+        held = [audit_kernel_record(1)] + kill_pair(812)
+        owner, kernel = native_owner(NativeKernel(held=held), expected=[alt_entry()])
+        self.assertTrue(owner._installed)
+        self.assertEqual(owner.barrier().generation, 1)
+        # exe and ip= are never compared (scan X27): another exe or ip still admits.
+        for name, change in (('exe', dict(exe='"/run/other"')), ('exe (null)', dict(exe='(null)')),
+                             ('ip', dict(ip='0xffff00001234'))):
+            with self.subTest(not_compared=name):
+                held = [audit_kernel_record(1), seccomp_record(700, pid=812, **change), abend_record(701, pid=812)]
+                self.assertIsNone(native_install_code(held=held))
+
+    def test_x1_pair_with_different_pids_terminal(self):
+        held = [audit_kernel_record(1), seccomp_record(700, pid=812), abend_record(701, pid=813)]
+        self.assertEqual(native_install_code(held=held), 'ROLE_ABNORMAL_END')
+
+    def test_x1_non_adjacent_pair_terminal(self):
+        other = seccomp_record(702, pid=900, syscall=KILL_SYSCALL + 1)
+        for name, held in (
+                ('another 1326 between', [audit_kernel_record(1), seccomp_record(700, pid=812), other,
+                                          abend_record(701, pid=812)]),
+                ('the boot record between', [seccomp_record(700, pid=812), audit_kernel_record(1),
+                                             abend_record(701, pid=812)]),
+                ('1701 before 1326', [audit_kernel_record(1), abend_record(701, pid=812),
+                                      seccomp_record(700, pid=812)]),
+                ('1326 alone', [audit_kernel_record(1), seccomp_record(700, pid=812)])):
+            with self.subTest(case=name):
+                self.assertEqual(native_install_code(held=held), 'ROLE_ABNORMAL_END')
+        # Otherwise valid install-group records between the two halves are still not adjacent.
+        groups = list(kernel_install_records(RECEIVER_PID)) + [abend_record(701, pid=812)]
+        with self.subTest(case='install groups between'):
+            self.assertEqual(native_install_code(held=[audit_kernel_record(1), seccomp_record(700, pid=812)],
+                                                 groups=groups), 'ROLE_ABNORMAL_END')
+
+    def test_x1_extra_pair_terminal_and_missing_pair_install_incomplete(self):
+        extra = [audit_kernel_record(1)] + kill_pair(812) + kill_pair(813, serial=710)
+        self.assertEqual(native_install_code(held=extra), 'ROLE_ABNORMAL_END')
+        self.assertEqual(native_install_code(held=[audit_kernel_record(1)]), 'EVENT_INSTALL_INCOMPLETE')
+        # A pair nobody expected is an extra pair.
+        self.assertEqual(native_install_code(held=[audit_kernel_record(1)] + kill_pair(812), expected=[]),
+                         'ROLE_ABNORMAL_END')
+
+    def test_x1_field_mismatch_terminal(self):
+        cases = {
+            'uid': ({'uid': '10003'}, {}), 'uid (1701)': ({}, {'uid': '10003'}),
+            'gid': ({'gid': '0'}, {}), 'gid (1701)': ({}, {'gid': '0'}),
+            'auid': ({'auid': '0'}, {}), 'auid (1701)': ({}, {'auid': '1000'}),
+            'ses': ({'ses': '1'}, {}), 'ses (1701)': ({}, {'ses': '1'}),
+            'sig': ({'sig': '9'}, {}), 'sig (1701)': ({}, {'sig': '11'}),
+            'arch': ({'arch': 'c00000b6'}, {}), 'syscall': ({'syscall': KILL_SYSCALL + 1}, {}),
+            'compat': ({'compat': '1'}, {}), 'code': ({'code': '0x7fff0000'}, {}),
+            'res': ({}, {'res': '0'}),
+            'comm': ({'comm': '"chrome"'}, {}), 'comm (1701)': ({}, {'comm': '"node"'}),
+            'comm in hex': ({'comm': '35202F'}, {}), 'comm empty': ({'comm': '""'}, {}),
+        }
+        for name, (seccomp, abend) in cases.items():
+            held = [audit_kernel_record(1), seccomp_record(700, pid=812, **seccomp),
+                    abend_record(701, pid=812, **abend)]
+            with self.subTest(field=name):
+                self.assertEqual(native_install_code(held=held), 'ROLE_ABNORMAL_END')
+        for name, change in (('expected uid', dict(uid=10001)), ('expected syscall', dict(syscall=7)),
+                             ('expected compat', dict(compat=1))):
+            with self.subTest(expectation=name):
+                self.assertEqual(native_install_code(expected=[alt_entry(**change)]), 'ROLE_ABNORMAL_END')
+
+    def test_x1_kill_record_after_drain_close_terminal(self):
+        owner, kernel = native_owner()
+        self.assertEqual(self.feed_code(owner, kernel, kill_pair(812, serial=720)), 'ROLE_ABNORMAL_END')
+        owner, kernel = native_owner()
+        self.assertEqual(self.feed_code(owner, kernel, [abend_record(730, pid=812)]), 'ROLE_ABNORMAL_END')
+
+    # --- S2-D16 (b), P92: install returns only after marker 1 ---------------------
+    def test_p92_install_returns_only_after_marker_one_arrives(self):
+        owner, kernel = native_owner()
+        self.assertEqual(kernel.sent_markers, [1])
+        self.assertTrue(owner._installed)
+        events = []
+        try: owner.barrier()
+        except topology.TopologyError as error: events.append(str(error))
+        self.assertNotIn('EVENT_PENDING', events)
+        self.assertEqual(events, [])
+        # A late marker 1: install waits for it, inside the window, and only then returns.
+        kernel = NativeKernel(); kernel.marker_delay[1] = 40
+        owner, kernel = native_owner(kernel)
+        self.assertTrue(owner._installed)
+        self.assertTrue([call for call in kernel.calls if call.name == 'poll_wait'])
+        self.assertEqual(kernel.ms, 1040)
+        self.assertEqual(owner.barrier().generation, 1)
+        # Marker 1 missing: terminal, never retried.
+        kernel = NativeKernel(); kernel.marker_mode[1] = 'drop'
+        with self.assertRaisesRegex(topology.TopologyError, '^EVENT_SOURCE_TERMINAL$'):
+            native_owner(kernel)
+        self.assertEqual(kernel.sent_markers, [1])
+        # Marker 1 closes the drain: an install group still missing at it is EVENT_INSTALL_INCOMPLETE.
+        groups = list(kernel_install_records(RECEIVER_PID))
+        kernel = NativeKernel(scripts={'RULE': ['REPLY'] + groups[:6]})
+        kernel.marker_mode[1] = lambda k, sent, number, nonce: [
+            marker_record(k.next_serial(), number, nonce)] + groups[6:]
+        with self.assertRaisesRegex(topology.TopologyError, '^EVENT_INSTALL_INCOMPLETE$'):
+            native_owner(kernel)
+
+    def test_held_and_install_records_interleaved_with_replies_consumed(self):  # C10-25
+        groups = list(kernel_install_records(RECEIVER_PID))
+        boot, (seccomp, abend) = audit_kernel_record(1), kill_pair(812)
+        kernel = NativeKernel(scripts={'SET': [boot, 'REPLY', seccomp], 'RULE': [abend, 'REPLY'] + groups[:3],
+                                       'GET': groups[3:] + ['REPLY']})
+        owner, kernel = native_owner(kernel)
+        self.assertTrue(owner._installed)
+        self.assertEqual(kernel.sent_markers, [1])
+        self.assertEqual(owner.barrier().generation, 1)
+
+    # --- The marker fence (contract S2; S2-D2 B; scan X8, X12) --------------------
+    def test_barrier_sends_marker_then_drains_other_sources(self):
+        owner, kernel = native_owner()
+        kernel.order.clear()
+        self.assertEqual(owner.barrier().generation, 1)
+        def fence(number):
+            return ['health', 'rules', 'marker:%d' % number, 'wait:%d' % number,
+                    'drain:ROUTE', 'drain:UEVENT', 'drain:INOTIFY']
+        self.assertEqual(kernel.order[kernel.order.index('health'):], fence(2) + fence(3))
+        self.assertEqual(kernel.sent_markers, [1, 2, 3])
+        # The native barrier never routes through the offline sealed fence (scan X12).
+        with mock.patch.object(topology.BootstrapEventOwner, '_sealed_fence',
+                               side_effect=AssertionError('offline fence')):
+            self.assertEqual(owner.barrier().generation, 1)
+        self.assertEqual(kernel.sent_markers, [1, 2, 3, 4, 5])
+
+    def test_both_markers_budgeted_inside_one_observation_window(self):
+        kernel = NativeKernel()
+        owner, kernel = native_owner(kernel)
+        kernel.marker_delay.update({2: 60, 3: 30})
+        self.assertEqual(owner.barrier().generation, 1)
+        owner, kernel = native_owner()
+        kernel.marker_delay.update({2: 60, 3: 60})
+        with self.assertRaisesRegex(topology.TopologyError, '^EVENT_SOURCE_TERMINAL$'):
+            owner.barrier()
+        self.assertEqual(kernel.ms, 1100)
+
+    def test_marker_wrong_pid_replayed_skipped_or_wrong_nonce_terminal(self):
+        def respond(**changes):
+            def make(kernel, sent, number, nonce):
+                values = dict(sequence=number, nonce=nonce, pid=RECEIVER_PID)
+                values.update(changes)
+                return [marker_record(kernel.next_serial(), values['sequence'], values['nonce'],
+                                      pid=values['pid'])]
+            return make
+        def text(old, new):
+            def make(kernel, sent, number, nonce):
+                raw = marker_record(kernel.next_serial(), number, nonce)
+                return [audit_nlmsg(1100, raw[16:].replace(old, new))]
+            return make
+        for name, response in (('wrong pid', respond(pid=2)), ('replayed', respond(sequence=1)),
+                               ('skipped', respond(sequence=3)), ('wrong nonce', respond(nonce='b' * 32)),
+                               ('uid 1', text(b' uid=0 ', b' uid=1 ')),
+                               ('set loginuid', text(b'auid=4294967295', b'auid=0')),
+                               ('an LSM field', text(b" msg='", b" subj=x msg='")),
+                               ('another body', text(b'acceptance-marker:v1', b'acceptance-marker:v2'))):
+            with self.subTest(marker=name):
+                code, owner, kernel = self.barrier_code(response)
+                self.assertEqual(code, 'EVENT_SOURCE_TERMINAL')
+
+    def test_marker_error_acknowledgement_terminal(self):
+        def error(kernel, sent, number, nonce):
+            cov = event_port_fixture.cov
+            return [event_port_fixture.nlmsg(cov('NLMSG_ERROR'), sent.seq, struct.pack('<i', -1) + sent.raw,
+                                             pid=RECEIVER_PID)]
+        code, owner, kernel = self.barrier_code(error)
+        self.assertEqual(code, 'EVENT_SOURCE_TERMINAL')
+        # Terminal on arrival, not after waiting out the window for a record that never comes.
+        self.assertEqual(kernel.ms, 1000)
+        self.assertEqual([call for call in kernel.calls if call.name == 'poll_wait'], [])
+        kernel = NativeKernel(); kernel.marker_mode[1] = error
+        with self.assertRaisesRegex(topology.TopologyError, '^EVENT_SOURCE_TERMINAL$'):
+            native_owner(kernel)
+        self.assertEqual(kernel.ms, 1000)
+
+    def test_marker_missing_within_window_terminal_not_retried(self):
+        code, owner, kernel = self.barrier_code('drop')
+        self.assertEqual(code, 'EVENT_SOURCE_TERMINAL')
+        self.assertEqual(kernel.sent_markers.count(2), 1)
+        self.assertEqual(kernel.ms, 1100)  # waited the rest of the 100 ms window, no longer
+        with self.assertRaisesRegex(topology.TopologyError, '^EVENT_SOURCE_TERMINAL$'):
+            owner.barrier()
+        self.assertEqual(kernel.sent_markers, [1, 2])
+
+    def test_lost_counter_compared_with_zero(self):  # ruling S2-R13
+        with self.assertRaisesRegex(topology.TopologyError, '^EVENT_SOURCE_TERMINAL$'):
+            native_owner(NativeKernel(lost=1))
+        owner, kernel = native_owner()
+        kernel.lost = 1
+        with self.assertRaisesRegex(topology.TopologyError, '^EVENT_SOURCE_TERMINAL$'):
+            owner.barrier()
+
+    # --- S13, S2-D21: the fenced stop (scan X5, X21) ------------------------------
+    def test_stop_fences_with_final_marker_then_records_stopped(self):
+        owner, kernel = native_owner()
+        owner.barrier()
+        kernel.order.clear()
+        receipt = owner.stop_owned(2000)
+        self.assertEqual(receipt, {'status': 'STOPPED', 'runId': RUN, 'generation': 1, 'lostCount': 0})
+        self.assertEqual(kernel.sent_markers, [1, 2, 3, 4])
+        self.assertEqual(kernel.sent_markers[-1], 4)
+        closing = kernel.order.index('close')
+        self.assertLess(kernel.order.index('marker:4'), closing)
+        self.assertLess(kernel.order.index('wait:4'), closing)
+        self.assertEqual(owner._terminal, 'STOPPED')
+        self.assertEqual(owner.stop_owned(2000), receipt)
+        self.assertEqual(kernel.sent_markers, [1, 2, 3, 4])
+        with self.assertRaisesRegex(topology.TopologyError, '^EVENT_SOURCE_TERMINAL$'):
+            owner.barrier()
+        # A final marker that never arrives: everything is still closed, and the
+        # receipt's generation records the failed fence.
+        owner, kernel = native_owner()
+        kernel.marker_mode[2] = 'drop'
+        receipt = owner.stop_owned(2000)
+        self.assertEqual(receipt, {'status': 'STOPPED', 'runId': RUN, 'generation': 2, 'lostCount': 0})
+        self.assertEqual(owner._terminal, 'EVENT_SOURCE_TERMINAL')
+
+    # --- Ruling S2-R17: owner sequences start above the port's setup sequences ----
+    def test_owner_audit_sequences_never_reuse_the_setup_sequences(self):
+        owner, kernel = native_owner()
+        owner.barrier()
+        owner.stop_owned(2000)
+        setup = [sequence for kind, sequence in kernel.sequences if kind == 'setup']
+        owned = [sequence for kind, sequence in kernel.sequences if kind == 'owner']
+        self.assertEqual(setup, [1, 2])
+        self.assertTrue(owned)
+        self.assertEqual(set(owned) & {1, 2}, set())
+        self.assertEqual(owned, sorted(set(owned)))
+
+    # --- Scan X12: the native seal --------------------------------------------------
+    def test_owner_accepts_native_port_only_under_the_native_seal(self):
+        port = event_port_fixture.native_kernel(NativeKernel())
+        native = topology.select_native_bootstrap_event_source(
+            event_port_fixture.composition(2), 'linux', 'aarch64', kernel=port).bind(
+                event_port_fixture.role_set(port))
+        offline = topology.qualify_offline_event_native(EventNative())
+        budget = topology.CleanupBudget(clock=Clock((100, 10)))
+        for name, value, seal in (('native under the offline seal', native, topology._OFFLINE_EVENT_NATIVE_SEAL),
+                                  ('offline under the native seal', offline, topology._NATIVE_EVENT_OWNER_SEAL),
+                                  ('native without a seal', native, None)):
+            with self.subTest(case=name), self.assertRaisesRegex(topology.TopologyError, '^AUTHORITY_LOST$'):
+                topology.BootstrapEventOwner(event_binding(), value, budget, seal, expected_kills=())
+        self.assertIs(topology.BootstrapEventOwner(event_binding(), native, budget,
+                      topology._NATIVE_EVENT_OWNER_SEAL, expected_kills=())._native_fence, True)
+        self.assertIs(topology.BootstrapEventOwner(event_binding(), offline, budget,
+                      topology._OFFLINE_EVENT_NATIVE_SEAL, expected_kills=())._native_fence, False)
+        for name, kills in (('a list', [alt_entry()]), ('not a record', (object(),)),
+                            ('a duplicate', (alt_entry(), alt_entry()))):
+            with self.subTest(expected_kills=name), self.assertRaisesRegex(topology.TopologyError,
+                                                                           '^AUTHORITY_LOST$'):
+                topology.BootstrapEventOwner(event_binding(), native, budget, topology._NATIVE_EVENT_OWNER_SEAL,
+                                             expected_kills=kills)
+
+    def test_factory_bind_requires_published_handoffs_and_complete_facts(self):  # Task 3 review m3
+        def drop_fact(roles): roles._facts.pop('PROXY')
+        def drop_handoff(roles):
+            roles._handoffs = types.MappingProxyType(
+                {role: handoff for role, handoff in roles._handoffs.items() if role != 'PROXY'})
+        for name, damage in (('four handoffs, facts incomplete', drop_fact),
+                             ('facts complete, handoffs incomplete', drop_handoff)):
+            port = event_port_fixture.native_kernel(NativeKernel())
+            factory = topology.select_native_bootstrap_event_source(
+                event_port_fixture.composition(2), 'linux', 'aarch64', kernel=port)
+            roles = event_port_fixture.role_set(port)
+            damage(roles)
+            with self.subTest(case=name), self.assertRaisesRegex(topology.TopologyError, '^EVENT_FACTORY_EARLY$'):
+                factory.bind(roles)
+
+    # --- Global constraint: no fork after install (Review Focus 5) --------------------
+    def test_forked_child_exit_group_from_unknown_pid_terminal(self):
+        owner, kernel = native_owner()
+        records = [audit_event(740, 94, pid=4321, ppid=RECEIVER_PID),
+                   audit_nlmsg(1327, b'audit(1.000:740): proctitle=70797468'), audit_eoe(740)]
+        self.assertEqual(self.feed_code(owner, kernel, records), 'EVENT_SOURCE_TERMINAL')
+
+    # --- C10-33: the concurrent health cadence ------------------------------------
+    def wait_for(self, predicate):
+        deadline = time.monotonic() + 5
+        while not predicate() and time.monotonic() < deadline:
+            time.sleep(0.002)
+        return predicate()
+
+    def test_health_cadence_runs_concurrently_until_stopped(self):
+        owner, kernel = native_owner()
+        owner.start_cadence()
+        start = kernel.order.count('health')
+        for step in range(1, 4):
+            kernel.advance(60)
+            self.assertTrue(self.wait_for(lambda: kernel.order.count('health') == start + step), step)
+            self.assertTrue(self.wait_for(lambda: owner._last_health == kernel.ms), step)
+        self.assertEqual(owner.stop_owned(2000), {'status': 'STOPPED', 'runId': RUN, 'generation': 1,
+                                                  'lostCount': 0})
+        self.assertFalse(owner._cadence.is_alive())
+        # A drifting record is latched by the cadence itself, without any barrier.
+        owner, kernel = native_owner()
+        owner.start_cadence()
+        route = next(fd for fd, protocol in kernel.kinds.items()
+                     if protocol == event_port_fixture.cov('NETLINK_ROUTE'))
+        kernel.queue(route, topology._event_nlmsg(16, 0, b'\0' * 16))
+        kernel.advance(60)
+        self.assertTrue(self.wait_for(lambda: owner._terminal is not None))
+        self.assertEqual(owner._terminal, 'EVENT_DRIFT')
+        self.assertTrue(self.wait_for(lambda: not owner._cadence.is_alive()))
+        self.assertEqual(owner.stop_owned(2000)['generation'], 2)
 
 
 # T10-3 named negative vectors (P8, P33). A vector is host-verifiable only when

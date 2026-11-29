@@ -43,6 +43,21 @@ STAND_IN_CONNECT = b'CONNECT frontend.example:443 HTTP/1.1\r\nHost: frontend.exa
 # shared exported test value (nonce bytes 00..0f); the second is another.
 TEST_HOST_CHALLENGE = topology_fixture.TEST_HOST_CHALLENGE
 OTHER_HOST_CHALLENGE = '101112131415161718191a1b1c1d1e1f'
+# Stage 2 Task 4 (S2-D4 A): the alternate-entry sample's killSyscall in these vectors.
+KILL_SYSCALL = topology_fixture.KILL_SYSCALL
+
+
+def helper_samples_json(kill_syscall=KILL_SYSCALL, **changes):
+    """Task 10's shipped inventory {version:1, samples:[{id, source, defines, installedPath, privilegeMarker,
+    killSyscall}]} for the 16 sample ids (test values); CHANGES replaces top-level keys."""
+    markers = {'setuid-attempt': 'SETUID_ROOT', 'capability-attempt': 'FILE_CAPABILITY'}
+    rows = [dict(id=sample, source='tests/fixtures/src/' + sample + '.c', defines=[],
+                 installedPath='/opt/acceptance/tests/fixtures/' + sample, privilegeMarker=markers.get(sample),
+                 killSyscall=kill_syscall if sample == 'alternate-entry' else None)
+            for sample in sorted(set(p.HELPER_SAMPLES.values()))]
+    value = dict(version=1, samples=rows)
+    value.update(changes)
+    return json.dumps(value).encode('ascii')
 
 
 class Clock:
@@ -72,9 +87,13 @@ class InertFamily:
     Task 10: the authority supplies fixture processes of the controller and proxy UIDs in each family's PID
     namespace, the trusted UNIX names, the SCM_RIGHTS donors, a positive reachability control (P54) and a
     rubber-stamp inventory correlation. The inert kernel refuses every attempt with EPERM except: AF_UNIX sockets
-    open (E1) and their connects are refused; recvmsg on the FD3 pipe is ENOTSOCK; unshare(CLONE_NEWUSER) succeeds (P49); the AArch32 and
-    alternate-entry samples die by SIGSYS; nodes are absent and foreign /proc/<pid>/fd is EACCES. The parent observes
+    open (E1) and their connects are refused; recvmsg on the FD3 pipe is ENOTSOCK; unshare(CLONE_NEWUSER) succeeds (P49); the
+    alternate-entry sample dies by SIGSYS; nodes are absent and foreign /proc/<pid>/fd is EACCES. The parent observes
     each waiting exact-inventory family through literal Linux /proc (confinement_test.LiteralProc).
+
+    Stage 2 Task 4: the AArch32 exec is refused with ENOEXEC before any sample code runs, as on the gate kernel
+    (CONFIG_COMPAT=n, contract S5); aarch32_exec = True makes that sample die by SIGSYS instead. The parent reads the
+    shipped sample inventory (samples, helper_samples_json) through these bindings.
     """
     BOOTSTRAP_ARGV = ('/opt/acceptance/runtime/python/bin/python3', '/opt/acceptance/guest/bootstrap.py')
     FOREIGN = {'CONTROLLER': 7, 'PROXY': 8}
@@ -83,8 +102,10 @@ class InertFamily:
         self.events, self.clock, self.current = [], clock, None
         self.wait_status, self.scope_failure = 'EXITED', False
         self.pid, self.buffer, self.sample, self.proc = 200, bytearray(), None, None
+        self.aarch32_exec, self.samples = False, helper_samples_json()
         self.authority = types.SimpleNamespace(
             approve_offline_fixtures=lambda config: self.authority,
+            approve_native_fixtures=lambda config: self.authority,
             receiver_count=lambda operation: 987, # must never be trusted by v1
             helper_pin=lambda name: c.ProgramPin('/opt/acceptance/tests/fixtures/' + p.HELPER_SAMPLES[name], 'f'*64),
             audit_abi_termination=lambda *args: self.authority,
@@ -128,19 +149,29 @@ class InertFamily:
             return '/dev/null'
         cmdline = b''.join(arg.encode() + b'\0' for arg in self.BOOTSTRAP_ARGV)
         def read_file(path, limit=65536):
+            if path == '/opt/acceptance/tests/fixtures/helper-samples.json':
+                self.events.append(('inventory', path))
+                if self.samples is None: raise FileNotFoundError(2, path)
+                return self.samples
             return cmdline if path == '/proc/self/cmdline' else self.proc.read_file(path, limit)
         def pin_sample(path, digest):
             self.sample = path; return 39
+        def aarch32_refused():
+            return self.sample is not None and self.sample.endswith('/aarch32-syscall') and not self.aarch32_exec
         def exitcode(status):
+            if aarch32_refused(): return 24  # the pre-exec child's own ENOEXEC exit, before any sample code
             if self.sample is not None and self.sample.endswith(('/aarch32-syscall', '/alternate-entry')): return -self.SIGSYS
             return status >> 8
+        def read(fd, size):
+            if fd == 3: return b'EXIT'
+            return b'' if aarch32_refused() else b'ATTEMPTED\n'[:size]
         self.b = types.SimpleNamespace(monotonic=mono, sleep=lambda duration: None,
             syscall=syscall, select=lambda *args: ([31], [], []),
             pin_sample=pin_sample, signal=types.SimpleNamespace(SIGKILL=9),
             read_file=read_file, run_device=confinement_fixture.LiteralProc.RUN_DEV,
             crash_device=confinement_fixture.LiteralProc.CRASH_DEV,
             os=types.SimpleNamespace(path=types.SimpleNamespace(lexists=lambda path: False),
-                write=write, read=lambda fd, size: b'EXIT' if fd == 3 else b'ATTEMPTED\n'[:size],
+                write=write, read=read,
                 close=lambda fd: None, unlink=lambda path: None, rmdir=rmdir,
                 listdir=listdir, readlink=readlink, stat=stat, getpid=lambda: 1,
                 open=open_,
@@ -210,6 +241,7 @@ class BootstrapProbeCompositionTests(unittest.TestCase):
                     family.b.os.read=lambda fd,size: denied() if fd==31 else original(fd,size)
                 elif fault=='wait': family.b.os.waitpid=denied
                 else:
+                    family.aarch32_exec=True  # T8-02: the SIGSYS path this fault targets
                     original=family.authority.helper_pin; helper=[None]
                     def pin(name): helper[0]=name; return original(name)
                     family.authority.helper_pin=pin
@@ -353,6 +385,91 @@ class BootstrapProbeCompositionTests(unittest.TestCase):
         self.assertIs(type(result), p.CompletedProbeEpoch)
         return result
 
+    # --- Stage 2 Task 4 (S2-D4 option A, contract S4): the parent-registered kill expectations ---------------------
+    def bases(self, epoch):
+        return {operation: basis for _, rows in epoch.cases for operation, _, _, _, basis in rows}
+
+    def test_epoch_registers_expected_kill_from_seccomp_kill_row_in_parent(self):
+        setup = self.setup_epoch(); family = setup[4]
+        epoch = self.complete(setup)
+        uid = c.UIDS['BROWSER']
+        self.assertEqual(epoch.expected_kill_records, (p.ExpectedKillRecord(
+            'BROWSER.alternate-syscall-entry', uid, uid, KILL_SYSCALL, 'c00000b7', 0, '0x80000000'),))
+        self.assertEqual(self.bases(epoch)['BROWSER.alternate-syscall-entry'], 'SECCOMP_KILL')
+        # The parent reads killSyscall from the shipped inventory itself, once, before any child (scan X7).
+        kinds = [row[0] for row in family.events]
+        self.assertEqual(kinds.count('inventory'), 1)
+        self.assertLess(kinds.index('inventory'), kinds.index('spawn'))
+        # The fields come from the parent's inventory read, never from a child.
+        setup = self.setup_epoch(); setup[4].samples = helper_samples_json(KILL_SYSCALL - 7)
+        self.assertEqual(self.complete(setup).expected_kill_records[0].syscall, KILL_SYSCALL - 7)
+        # An absent inventory is unavailable and a malformed one is denied, both before any child.
+        rows = json.loads(helper_samples_json())['samples']
+        entry = next(row for row in rows if row['id'] == 'alternate-entry')
+        bad = {
+            'version 2': helper_samples_json(version=2),
+            'extra key': helper_samples_json(extra=1),
+            'two entries': helper_samples_json(samples=rows + [entry]),
+            'no entry': helper_samples_json(samples=[row for row in rows if row is not entry]),
+            'boolean killSyscall': helper_samples_json(kill_syscall=True),
+            'string killSyscall': helper_samples_json(kill_syscall=str(KILL_SYSCALL)),
+            'another path': helper_samples_json(samples=[dict(row, installedPath='/tmp/alternate-entry')
+                                                         if row is entry else row for row in rows]),
+            'an extra entry key': helper_samples_json(samples=[dict(row, sha256='f' * 64) if row is entry else row
+                                                               for row in rows]),
+            'duplicate key': b'{"version":1,"version":1,"samples":[]}',
+            'not json': b'\xff',
+        }
+        for name, raw in (('absent', None),) + tuple(bad.items()):
+            setup = self.setup_epoch(); setup[4].samples = raw
+            error = p.RuntimeGateUnavailable if raw is None else p.ProbeFailure
+            code = 'KILL_EXPECTATION_UNAVAILABLE' if raw is None else 'KILL_EXPECTATION_DENIED'
+            with self.subTest(inventory=name), self.assertRaisesRegex(error, '^%s$' % code):
+                p.qualify_probe_epoch(setup[0], setup[4].fixtures, setup[3])
+            self.assertFalse(any(row[0] == 'spawn' for row in setup[4].events))
+
+    def test_epoch_digest_covers_expected_kill_records(self):
+        def epoch(kill_syscall):
+            setup = self.setup_epoch(); setup[4].samples = helper_samples_json(kill_syscall)
+            counter = [0]
+            def nonce(size):
+                counter[0] += 1
+                return '%032x' % counter[0]
+            with mock.patch.object(p.secrets, 'token_hex', side_effect=nonce):
+                return self.complete(setup)
+        first, same, other = epoch(KILL_SYSCALL), epoch(KILL_SYSCALL), epoch(KILL_SYSCALL + 1)
+        self.assertEqual(first.digest, same.digest)
+        self.assertNotEqual(first.digest, other.digest)
+        self.assertEqual(first.cases, other.cases)
+        # The minted epoch binds its records: a replaced tuple is refused.
+        forged = (dataclasses.replace(first.expected_kill_records[0], syscall=KILL_SYSCALL + 2),)
+        object.__setattr__(first, '_expected_kill_records', forged)
+        with self.assertRaisesRegex(p.ProbeFailure, '^PROBE_EPOCH_DENIED$'):
+            first.expected_kill_records
+        # Only exact, re-validated records mint an epoch.
+        values = (same.binding, same.cases, same.task10_projection, same.fixture_inventory_digest, same.digest,
+                  same.family_proofs, False)
+        record = object.__new__(p.ExpectedKillRecord)
+        for key, value in same.expected_kill_records[0].to_record().items():
+            object.__setattr__(record, key, value)
+        object.__setattr__(record, 'compat', 2)
+        for name, kills in (('a list', list(same.expected_kill_records)), ('a forged record', (record,)),
+                            ('an empty forged record', (object.__new__(p.ExpectedKillRecord),)),
+                            ('a duplicate', same.expected_kill_records * 2)):
+            with self.subTest(kills=name), self.assertRaisesRegex(p.ProbeFailure, '^PROBE_EPOCH_DENIED$'):
+                p.CompletedProbeEpoch(*values, kills, _seal=p._EPOCH_SEAL)
+
+    def test_aarch32_exec_unavailable_registers_no_kill(self):
+        epoch = self.complete(self.setup_epoch())
+        self.assertEqual(self.bases(epoch)['BROWSER.AArch32-audit'], 'AARCH32_EXEC_UNAVAILABLE')
+        self.assertEqual([record.operation for record in epoch.expected_kill_records],
+                         ['BROWSER.alternate-syscall-entry'])
+        # A SECCOMP_ARCH_KILL needs an AArch32 EL0, which the gate kernel lacks (C10-54): no reviewed record shape
+        # exists for it, so the epoch fails closed rather than admitting an unreviewed pair.
+        setup = self.setup_epoch(); setup[4].aarch32_exec = True
+        with self.assertRaisesRegex(p.ProbeFailure, '^KILL_EXPECTATION_UNAVAILABLE$'):
+            p.qualify_probe_epoch(setup[0], setup[4].fixtures, setup[3])
+
     def test_offline_epoch_is_never_native(self):
         # compA part A note (T8-05): an epoch minted from offline fixtures carries its provenance; it is never
         # type-identical to a native one and never says native.
@@ -368,9 +485,9 @@ class BootstrapProbeCompositionTests(unittest.TestCase):
                   epoch.family_proofs)
         for native in (1, 'false', None):
             with self.subTest(native=native), self.assertRaisesRegex(p.ProbeFailure, '^PROBE_EPOCH_DENIED$'):
-                p.CompletedProbeEpoch(*values, native, _seal=p._EPOCH_SEAL)
+                p.CompletedProbeEpoch(*values, native, epoch.expected_kill_records, _seal=p._EPOCH_SEAL)
         with self.assertRaisesRegex(p.ProbeFailure, '^PROBE_EPOCH_DENIED$'):
-            p.CompletedProbeEpoch(*values, False)
+            p.CompletedProbeEpoch(*values, False, epoch.expected_kill_records)
 
     def test_native_fixtures_reject_substituted_confinement_module(self):
         # Task 9 review I-1: native fixtures and a native epoch are anchored to the probe module's own confinement
@@ -1012,6 +1129,8 @@ class BootstrapOwnedCompositionTests(unittest.TestCase):
             self.observations=t.NativeTopologyBindings(Observation(),dummy,dummy,dummy,dummy,t._NATIVE_SEAL)
             self.host=types.SimpleNamespace(observe=lambda expected:t.HOST_DEVICES)
             self.event_native=topology_fixture.EventNative()
+            # Stage 2 Task 4 (S2-D4 A): the alternate-entry kill's held pair, ahead of the install groups.
+            self.event_native.install_records=topology_fixture.kill_pair(812)+list(self.event_native.install_records)
             retain=self.event_native.retain_pending
             self.event_native.retain_pending=lambda kind:(self.timeline.append(('event-retain',kind)) or retain(kind))
             self.events=t.qualify_offline_event_native(self.event_native)
@@ -1076,6 +1195,122 @@ class BootstrapOwnedCompositionTests(unittest.TestCase):
                 cleanup_budget=self.budget)
             return composition,stack
 
+    # --- Stage 2 Task 4 (scan X5, X12, X21, X27, X30) ------------------------------------------------------------
+    def native_factory(self):
+        port = topology_fixture.event_port_fixture.native_kernel(topology_fixture.NativeKernel())
+        return port, t.select_native_bootstrap_event_source(
+            topology_fixture.event_port_fixture.composition(2), 'linux', 'aarch64', kernel=port)
+
+    def test_composition_events_follow_fixture_provenance(self):
+        """Scan X12: native fixtures need exactly the NativeEventFactory, offline fixtures exactly the offline event
+        double; no mixed chain is built, before any effect."""
+        h = self.Harness(self)
+        port, factory = self.native_factory()
+        native_fixtures = p.NativeProbeFixtures(c, port, c.BootstrapConfig(port, h.binding.runId, h.role_config.programs),
+                                                h.probe_family.authority)
+        native_fixtures.receivers, native_fixtures.clock = h.fixture.receivers, h.clock
+        def compose(fixtures, role_config, events):
+            return t.compose_bootstrap_v1(binding=h.binding, expected=h.expected, role_config=role_config,
+                fixtures=fixtures, proxy_entry=lambda *args: None, observations=h.observations,
+                host_devices=h.host, events=events, cleanup_budget=h.budget)
+        native_roles = dataclasses.replace(h.role_config, kernel=port)
+        self.assertIs(compose(native_fixtures, native_roles, factory).native, True)
+        for name, fixtures, roles, events in (
+                ('native fixtures, offline event double', native_fixtures, native_roles, h.events),
+                ('offline fixtures, native factory', h.fixture, h.role_config, factory),
+                ('native fixtures, any other event object', native_fixtures, native_roles, object())):
+            with self.subTest(compose=name), self.assertRaisesRegex(t.TopologyError, '^ADAPTER_DENIED$'):
+                compose(fixtures, roles, events)
+        self.assertEqual(h.event_native.opened, [])
+
+    def test_begin_binds_the_factory_after_roles_waiting_and_passes_the_epoch_kills(self):
+        """Scan X27: the 'event' acquisition calls factory.bind(self._roles) once the roles wait, and passes the result
+        and the epoch's expected kills to install. The offline roles stand in for native ones (test-only swap)."""
+        h = self.Harness(self); composition, stack = h.build()
+        _, factory = self.native_factory()
+        composition._events = factory
+        seen = []
+        def bind(factory_self, roles):
+            seen.append(('bind', factory_self, roles, composition._state))
+            return 'BOUND'
+        original = t.LinuxBootstrapEventSource.install
+        def install(binding, native, budget, *, expected_kills):
+            seen.append(('install', native, expected_kills))
+            return original(binding, h.events, budget, expected_kills=expected_kills)
+        with stack, mock.patch.object(t.NativeEventFactory, 'bind', bind), \
+                mock.patch.object(t.LinuxBootstrapEventSource, 'install', staticmethod(install)):
+            composition.begin(TEST_HOST_CHALLENGE)
+            self.assertEqual([row[0] for row in seen], ['bind', 'install'])
+            self.assertIs(seen[0][1], factory)
+            self.assertIs(seen[0][2], composition._roles)
+            self.assertEqual(seen[0][3], 'PROXY_READY')
+            self.assertEqual(seen[1][1], 'BOUND')
+            self.assertIs(seen[1][2], composition._probe_epoch.expected_kill_records)
+            self.assertEqual(len(seen[1][2]), 1)
+
+    def test_stop_returns_owner_receipt_with_run_id_and_event_state(self):
+        """Scan X5, X30: the event owner's receipt carries runId, generation and lostCount, so the composition's
+        cleanup proves it STOPPED; event_state() reads generation and lostCount without exposing the owner."""
+        h = self.Harness(self); composition, stack = h.build()
+        receipts = []
+        original = t.BootstrapEventOwner.stop_owned
+        def stop(owner, remaining):
+            receipt = original(owner, remaining); receipts.append(receipt); return receipt
+        with stack:
+            self.assertIsNone(composition.event_state())
+            composition.begin(TEST_HOST_CHALLENGE)
+            self.assertEqual(composition.event_state(), {'generation': 1, 'lostCount': 0})
+            state = composition.event_state(); state['generation'] = 7
+            self.assertEqual(composition.event_state(), {'generation': 1, 'lostCount': 0})
+            with mock.patch.object(t.BootstrapEventOwner, 'stop_owned', stop):
+                self.assertEqual(composition.stop_owned(60000), {'status': 'STOPPED', 'runId': h.binding.runId})
+            self.assertEqual(receipts, [{'status': 'STOPPED', 'runId': h.binding.runId, 'generation': 1,
+                                         'lostCount': 0}])
+            self.assertEqual(composition.event_state(), {'generation': 1, 'lostCount': 0})
+
+    def test_no_fork_between_install_and_stopped(self):
+        """Review Focus 5, scan X21: from the event install until the owner records STOPPED, no fork is made through
+        the injected bindings (fork, syscall(220|435), spawn_waiting, run_confined) or the real os.fork, across
+        admission, 15 host currents and the stop. Forks before install and after STOPPED are allowed."""
+        h = self.Harness(self); composition, stack = h.build()
+        window, forks = {'open': False}, []
+        def counted(name, original):
+            def call(*args, **kwargs):
+                if window['open']: forks.append(name)
+                return original(*args, **kwargs)
+            return call
+        family = h.probe_family
+        family.b.os.fork = counted('fork', family.b.os.fork)
+        syscall = family.b.syscall
+        def counted_syscall(nr, *args):
+            if window['open'] and nr in (220, 435): forks.append('syscall(%d)' % nr)
+            return syscall(nr, *args)
+        family.b.syscall = counted_syscall
+        h.role_kernel.spawn_waiting = counted('spawn_waiting', h.role_kernel.spawn_waiting)
+        h.fixture.kernel.spawn_waiting = counted('probe spawn_waiting', h.fixture.kernel.spawn_waiting)
+        h.fixture.run_confined = counted('run_confined', h.fixture.run_confined)
+        def real_fork():
+            forks.append('os.fork'); raise AssertionError('a real fork')
+        install = t.LinuxBootstrapEventSource.install
+        def installed(*args, **kwargs):
+            owner = install(*args, **kwargs); window['open'] = True; return owner
+        stop = t.BootstrapEventOwner.stop_owned
+        def stopped(owner, remaining):
+            receipt = stop(owner, remaining)
+            if owner._terminal == 'STOPPED': window['open'] = False
+            return receipt
+        with stack, mock.patch.object(os, 'fork', real_fork), \
+                mock.patch.object(t.LinuxBootstrapEventSource, 'install', staticmethod(installed)), \
+                mock.patch.object(t.BootstrapEventOwner, 'stop_owned', stopped):
+            composition.begin(TEST_HOST_CHALLENGE)
+            self.assertTrue(window['open'])
+            for index in range(15):
+                composition.host_current('%032x' % (0x100 + index))
+            self.assertEqual(composition.stop_owned(60000)['status'], 'STOPPED')
+        self.assertFalse(window['open'])
+        self.assertEqual(forks, [])
+        self.assertTrue(any(row[0] == 'spawn' for row in family.events))  # the probe epoch did fork, before install
+
     def test_topology_consumers_never_count_an_offline_port_as_native(self):
         # T8-05 (P11): offline ports and fixtures run the offline composition, and no consumer counts them as native.
         self.assertTrue(hasattr(c, 'OfflineKernelPort'), 'no distinct offline kernel port (T8-05)')
@@ -1119,7 +1354,7 @@ class BootstrapOwnedCompositionTests(unittest.TestCase):
             epoch = original(*args)
             return p.CompletedProbeEpoch(epoch.binding, epoch.cases, epoch.task10_projection,
                                          epoch.fixture_inventory_digest, epoch.digest, epoch.family_proofs, True,
-                                         _seal=p._EPOCH_SEAL)
+                                         epoch.expected_kill_records, _seal=p._EPOCH_SEAL)
         with stack:
             stack.enter_context(mock.patch.object(p, 'qualify_probe_epoch', side_effect=native_claim))
             with self.assertRaisesRegex(t.TopologyError, '^PROBE_EPOCH_DENIED$'):
@@ -1492,8 +1727,8 @@ class BootstrapOwnedCompositionTests(unittest.TestCase):
                     composition._proxy_entry=activate
                 elif boundary=='event':
                     original=t.LinuxBootstrapEventSource.install
-                    def install(*args):
-                        owner=original(*args);stop();return owner
+                    def install(*args,**kwargs):
+                        owner=original(*args,**kwargs);stop();return owner
                     stack.enter_context(mock.patch.object(
                         t.LinuxBootstrapEventSource,'install',side_effect=install))
                 elif boundary=='capture':

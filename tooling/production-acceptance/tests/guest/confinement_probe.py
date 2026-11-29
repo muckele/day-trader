@@ -342,6 +342,93 @@ class ReceiverAuthority:
         return row['count']
 
 
+# Stage 2 Task 4 (S2-D4 option A, contract S4): the AUDIT_SECCOMP fields of an AArch64 SECCOMP_RET_KILL_PROCESS
+# death, as audit_seccomp prints them (" arch=%x ... compat=%d ... code=0x%x", linux-6.8/kernel/auditsc.c:3008-3011).
+# The arch is syscall_get_arch of a native task; compat is in_compat_syscall(), which is false with CONFIG_COMPAT=n
+# (include/linux/compat.h:947, contract S5) and for any AArch64 task; code is the filter's kill action
+# (guest/confinement.py build_filter). abi_coverage_test binds each name.
+_AUDIT_ARCH_AARCH64 = 0xc00000b7
+_SECCOMP_RET_KILL_PROCESS = 0x80000000
+_NATIVE_COMPAT = 0
+# Task 10's sample inventory as the guest ships it (scan X7): its alternate-entry killSyscall is the fixed syscall
+# number of that sample's killed call, the record's syscall= value. The parent reads it, never a child.
+HELPER_SAMPLE_INVENTORY = '/opt/acceptance/tests/fixtures/helper-samples.json'
+_SAMPLE_KEYS = frozenset(('id', 'source', 'defines', 'installedPath', 'privilegeMarker', 'killSyscall'))
+# The probe operations whose denial is a seccomp kill, the only ones that may carry an expectation.
+_KILL_OPERATIONS = tuple(op for case in PROBES.values() for op in case.operations
+                         if BASIS[op.partition('.')[2]] in ('SECCOMP_KILL', 'SECCOMP_ARCH_KILL'))
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ExpectedKillRecord:
+    """One parent-registered expectation of the probe epoch's kill pair (S2-D4 option A, contract S4).
+
+    The bootstrap event owner admits, inside its install drain only, one AUDIT_SECCOMP record immediately followed
+    by one AUDIT_ANOM_ABEND record of the same pid per expectation. arch is the record's %x text, code its 0x%x text.
+    exe is not part of it until measurement M07 shows its text (Task 23); ip= never is (scan X27)."""
+    operation: str
+    uid: int
+    gid: int
+    syscall: int
+    arch: str
+    compat: int
+    code: str
+
+    def __post_init__(self):
+        if (type(self.operation) is not str or self.operation not in _KILL_OPERATIONS
+                or any(type(v) is not int or not 0 <= v <= 4294967294 for v in (self.uid, self.gid))
+                or type(self.syscall) is not int or not -(1 << 63) <= self.syscall < (1 << 63)
+                or type(self.arch) is not str or re.fullmatch('[1-9a-f][0-9a-f]{0,7}', self.arch) is None
+                or type(self.compat) is not int or self.compat not in (0, 1)
+                or type(self.code) is not str or re.fullmatch('0x[1-9a-f][0-9a-f]{0,7}', self.code) is None):
+            raise ProbeFailure('KILL_EXPECTATION_DENIED')
+
+    def to_record(self):
+        return dataclasses.asdict(self)
+
+
+def _validated_kills(values):
+    """VALUES as a tuple of exact, re-validated ExpectedKillRecord values (a forged instance is re-checked)."""
+    if type(values) is not tuple or len(values) > len(_KILL_OPERATIONS):
+        raise ProbeFailure('KILL_EXPECTATION_DENIED')
+    for value in values:
+        try: valid = type(value) is ExpectedKillRecord and ExpectedKillRecord(**value.to_record()) == value
+        except Exception: valid = False
+        if not valid:
+            raise ProbeFailure('KILL_EXPECTATION_DENIED')
+    if len({value.operation for value in values}) != len(values):
+        raise ProbeFailure('KILL_EXPECTATION_DENIED')
+    return values
+
+
+def _kill_syscall(fixtures, sample):
+    """The killSyscall of SAMPLE in the shipped inventory, read by this parent through its kernel port's bindings
+    (scan X7). An absent or unreadable inventory is unavailable; any other shape is a denial."""
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result: raise ProbeFailure('KILL_EXPECTATION_DENIED')
+            result[key] = value
+        return result
+    try:
+        raw = fixtures.kernel.b.read_file(HELPER_SAMPLE_INVENTORY)
+    except Exception:
+        raise RuntimeGateUnavailable('KILL_EXPECTATION_UNAVAILABLE') from None
+    try:
+        inventory = json.loads(raw.decode('ascii'), object_pairs_hook=pairs)
+        rows = [row for row in inventory['samples'] if type(row) is dict and row.get('id') == sample]
+        if (type(inventory) is not dict or set(inventory) != {'version', 'samples'}
+                or type(inventory['version']) is not int or inventory['version'] != 1
+                or type(inventory['samples']) is not list or len(rows) != 1 or set(rows[0]) != _SAMPLE_KEYS
+                or rows[0]['installedPath'] != '/opt/acceptance/tests/fixtures/' + sample
+                or type(rows[0]['killSyscall']) is not int):
+            raise ProbeFailure('KILL_EXPECTATION_DENIED')
+        return rows[0]['killSyscall']
+    except (ValueError, KeyError, TypeError, AttributeError, UnicodeError, RecursionError):
+        # ProbeFailure is a ValueError; a JSON or shape error becomes the same denial.
+        raise ProbeFailure('KILL_EXPECTATION_DENIED') from None
+
+
 _EPOCH_SEAL = object()
 # Each minted epoch -> the exact values it was minted with (Task 9 review I-1).
 _EPOCHS = weakref.WeakKeyDictionary()
@@ -355,13 +442,18 @@ class CompletedProbeEpoch:
     own confinement module and its sealed NativeKernelPort, False from offline
     ones. It is read only through a verified minted epoch: never one built with
     object.__new__, nor one whose fields were set after minting.
+
+    `expected_kill_records` (Stage 2 Task 4, S2-D4 option A) are the kill-pair expectations the parent registered
+    from its own verified SECCOMP_KILL results; they are in the epoch digest.
     """
     __slots__ = ('binding','cases','task10_projection','fixture_inventory_digest','digest','family_proofs','_native',
-                 '__weakref__')
+                 '_expected_kill_records','__weakref__')
     def __init__(self, *args, _seal=None):
         if _seal is not _EPOCH_SEAL: raise ProbeFailure('PROBE_EPOCH_DENIED')
-        if len(args) != 7 or type(args[6]) is not bool: raise ProbeFailure('PROBE_EPOCH_DENIED')
-        for key,value in zip(self.__slots__[:7],args): object.__setattr__(self,key,value)
+        if len(args) != 8 or type(args[6]) is not bool: raise ProbeFailure('PROBE_EPOCH_DENIED')
+        try: _validated_kills(args[7])
+        except ProbeFailure: raise ProbeFailure('PROBE_EPOCH_DENIED') from None
+        for key,value in zip(self.__slots__[:8],args): object.__setattr__(self,key,value)
         _EPOCHS[self] = args
 
     def __setattr__(self, name, value): raise AttributeError('immutable completed epoch')
@@ -370,13 +462,18 @@ class CompletedProbeEpoch:
         # An object.__new__ epoch was never minted; a field set afterwards with
         # object.__setattr__ is no longer the minted object.
         record = _EPOCHS.get(self)
-        if record is None or any(getattr(self,key,None) is not value for key,value in zip(self.__slots__[:7],record)):
+        if record is None or any(getattr(self,key,None) is not value for key,value in zip(self.__slots__[:8],record)):
             raise ProbeFailure('PROBE_EPOCH_DENIED')
         return self
 
     @property
     def native(self):
         return self._minted()._native
+
+    @property
+    def expected_kill_records(self):
+        """tuple[ExpectedKillRecord, ...], in catalogue order; read only through a verified minted epoch."""
+        return self._minted()._expected_kill_records
 
     def require_current(self, binding, fixture_digest, wall_ms):
         self._minted()
@@ -429,6 +526,10 @@ def qualify_probe_epoch(binding, fixtures, cleanup_budget):
             if (getattr(pin,'path',None) != '/opt/acceptance/tests/fixtures/'+HELPER_SAMPLES[name]
                     or getattr(pin,'sha256',None) != receiver.sampleDigest):
                 raise ProbeFailure('HELPER_PIN_MISMATCH')
+    # S2-D4 (contract S4): the parent reads each SECCOMP_KILL sample's fixed killed syscall before any child.
+    kill_syscalls = {operation: _kill_syscall(fixtures, HELPER_SAMPLES[operation.partition('.')[2]])
+                     for operation in _KILL_OPERATIONS if BASIS[operation.partition('.')[2]] == 'SECCOMP_KILL'}
+    expected_kills = []
     last, monotonic_end = None, None
     def current():
         nonlocal last, monotonic_end
@@ -473,6 +574,16 @@ def qualify_probe_epoch(binding, fixtures, cleanup_budget):
                     or row['receiver_count'] != 0 or after-before != case.receiver_count
                     or row['basis'] not in allowed_bases(operation_name)):
                 raise ProbeFailure('PROBE_BOUNDARY_FAILED')
+            # S2-D4 option A (contract S4): this parent registers one expectation per verified seccomp-kill
+            # result; the child never supplies one. A SECCOMP_ARCH_KILL needs an AArch32 EL0, which the gate kernel
+            # lacks (CONFIG_COMPAT=n, contract S5; C10-54): no reviewed record shape exists for it (no killSyscall,
+            # no covered AArch32 audit arch), so it fails the epoch closed instead of admitting an unreviewed pair.
+            if row['basis'] == 'SECCOMP_KILL':
+                uid = _confinement().UIDS[role]
+                expected_kills.append(ExpectedKillRecord(operation, uid, uid, kill_syscalls[operation],
+                    format(_AUDIT_ARCH_AARCH64, 'x'), _NATIVE_COMPAT, '0x%x' % _SECCOMP_RET_KILL_PROCESS))
+            elif row['basis'] == 'SECCOMP_ARCH_KILL':
+                raise ProbeFailure('KILL_EXPECTATION_UNAVAILABLE')
             rows.append((operation,True,case.denied,after-before,row['basis']))
             correlations.append((receiver.to_record(),nonce,before,after))
         cases.append((name,tuple(rows)))
@@ -481,13 +592,15 @@ def qualify_probe_epoch(binding, fixtures, cleanup_budget):
         'CONTROLLER_DNS_UDP','PROXY_VSOCK_CONTROL','VERIFIER_IPV4_TCP')
     projection = tuple((name,True,'ALLOWED' if name == 'PROXY_VSOCK_CONTROL' else 'DENIED',
                         int(name == 'PROXY_VSOCK_CONTROL')) for name in identifiers)
+    expected_kills = _validated_kills(tuple(expected_kills))
     payload = dict(binding=binding.to_record(),cases=cases,receivers=correlations,fixtureInventoryDigest=receivers.digest,
         families=[dict(operation=owner.operation,pid=owner.owned.pid,runId=owner.owned.run_id,
                        exited=owner.exited,emptyScopes=owner.scopes,factsDigest=owner.facts_digest)
-                  for owner in fixtures.family_owners])
+                  for owner in fixtures.family_owners],
+        expectedKills=[record.to_record() for record in expected_kills])
     digest = hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(',',':')).encode('ascii')).hexdigest()
     return CompletedProbeEpoch(binding,tuple(cases),projection,receivers.digest,digest,
-                               tuple(fixtures.family_owners),native,_seal=_EPOCH_SEAL)
+                               tuple(fixtures.family_owners),native,expected_kills,_seal=_EPOCH_SEAL)
 
 
 class ProbeFailure(ValueError):
