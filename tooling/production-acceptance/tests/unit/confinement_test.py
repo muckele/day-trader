@@ -2762,6 +2762,17 @@ def observe_role_runtime(rows, *, role='CONTROLLER', bound=None):
     return k.inspect_runtime(handoff, lifecycle, owner)
 
 
+def node_unbound_attestation(rows, *, role='CONTROLLER'):
+    """The unbound attestation alone, before any runtime owner is bound (start_roles' and audit's inspect_role):
+    the child holds FD0..4 plus ROWS above FD4. Returns the observed facts after the waiting check."""
+    proc = LiteralProc(role)
+    proc.fds.update(rows)
+    k, owned = proc.port()
+    facts = k.inspect(proc.pid)
+    c._check(c._attestation(facts), proc.launch, waiting=True)
+    return facts
+
+
 def node_wire_record(role, extras):
     """composition_role_runtime()'s ROLE record with EXTRAS, (fd, kind, device, inode, flags) rows, above FD4."""
     record = next(row for row in composition_role_runtime() if row['role'] == role)
@@ -2846,10 +2857,15 @@ class NodeRuntimeProfileTests(unittest.TestCase):
         for role in ('CONTROLLER', 'VERIFIER'):
             with node_test_profile(**{role: NODE_TEST_PROFILE}):
                 self.assertIn(self.admitted(NODE_PROFILED, role=role)['lifecycle'], ('SERVICE', 'WAITING'))
+                self.assertIs(node_unbound_attestation(NODE_PROFILED, role=role)['waiting'], True)
                 for name, rows in NODE_DENIED_TABLES:
                     # Attested and bound as observed: the unbound check refuses the table.
                     with self.subTest(role=role, rows=name):
                         self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$', observe_role_runtime, rows,
+                                               role=role)
+                    # The unbound attestation alone, before any bind re-checks it (start_roles, audit).
+                    with self.subTest(role=role, rows=name, unbound=True):
+                        self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$', node_unbound_attestation, rows,
                                                role=role)
                     # Bound with the profile, drifted by the current check; a new descriptor stays unavailable.
                     code = 'NATIVE_CURRENT_INVENTORY_UNAVAILABLE' if name == 'EXTRA_ROW' else 'FD_DENIED'
