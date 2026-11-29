@@ -4198,6 +4198,61 @@ class NativeEventOwnerTests(unittest.TestCase):
         self.assertEqual(receipt, {'status': 'STOPPED', 'runId': RUN, 'generation': 2, 'lostCount': 0})
         self.assertEqual(owner._terminal, 'EVENT_SOURCE_TERMINAL')
 
+    # --- Fix round 1 (review I1, M2, M4, M6; ruling S2-R19) -------------------------
+    def test_lost_counter_reported_as_observed_at_a_barrier_and_at_the_stop(self):  # review I1
+        owner, kernel = native_owner()
+        kernel.lost = 3
+        with self.assertRaisesRegex(topology.TopologyError, '^EVENT_SOURCE_TERMINAL$'):
+            owner.barrier()
+        self.assertEqual((owner.generation, owner._lost), (2, 3))
+        self.assertEqual(owner.stop_owned(2000), {'status': 'STOPPED', 'runId': RUN, 'generation': 2,
+                                                  'lostCount': 3})
+        owner, kernel = native_owner()
+        kernel.lost = 3
+        self.assertEqual(owner.stop_owned(2000), {'status': 'STOPPED', 'runId': RUN, 'generation': 2,
+                                                  'lostCount': 3})
+        self.assertEqual(kernel.sent_markers, [1])  # the stop's first health check already failed
+
+    def test_loss_after_the_final_marker_fails_the_stop_and_is_reported(self):  # review M6
+        owner, kernel = native_owner()
+        def lose_after(k, sent, number, nonce):
+            k.lost = 3
+            return [marker_record(k.next_serial(), number, nonce)]
+        kernel.marker_mode[2] = lose_after
+        kernel.order.clear()
+        receipt = owner.stop_owned(2000)
+        self.assertEqual(receipt, {'status': 'STOPPED', 'runId': RUN, 'generation': 2, 'lostCount': 3})
+        self.assertEqual(owner._terminal, 'EVENT_SOURCE_TERMINAL')
+        before_close = kernel.order[:kernel.order.index('close')]
+        self.assertEqual([entry for entry in before_close if entry in ('health', 'rules', 'marker:2', 'wait:2')],
+                         ['health', 'rules', 'marker:2', 'wait:2', 'health'])
+        # Without a loss the post-marker check passes and STOPPED is recorded after it.
+        owner, kernel = native_owner()
+        kernel.order.clear()
+        self.assertEqual(owner.stop_owned(2000)['generation'], 1)
+        before_close = kernel.order[:kernel.order.index('close')]
+        self.assertEqual([entry for entry in before_close if entry in ('health', 'rules', 'marker:2', 'wait:2')],
+                         ['health', 'rules', 'marker:2', 'wait:2', 'health', 'rules'])
+
+    def test_stop_fence_never_runs_past_the_callers_cap(self):  # review M4
+        # A fixed real clock, so the clamped allowance is exactly the caller's cap.
+        owner, kernel = native_owner(budget=topology.CleanupBudget(clock=Clock((100, 10)), real_clock=lambda: 5))
+        kernel.marker_delay[2] = 60
+        receipt = owner.stop_owned(30)
+        self.assertEqual(receipt['generation'], 2)
+        self.assertEqual(kernel.ms, 1030)  # the final marker's wait ends at the cap, not at the 100 ms window
+        owner, kernel = native_owner()
+        kernel.order.clear()
+        receipt = owner.stop_owned(0)
+        self.assertEqual((receipt['status'], receipt['generation']), ('TIMEOUT', 2))
+        self.assertEqual(kernel.sent_markers, [1])  # no time: no fence step starts and STOPPED is not recorded
+        self.assertNotIn('health', kernel.order)
+        self.assertNotEqual(owner._terminal, 'STOPPED')
+
+    def test_marker_fence_poll_bound_is_the_ports(self):  # review M2
+        self.assertEqual(topology._POLL_RECORDS, topology._EVENT_PORT._POLL_RECORDS)
+        self.assertEqual(topology._POLL_RECORDS, 256)
+
     # --- Ruling S2-R17: owner sequences start above the port's setup sequences ----
     def test_owner_audit_sequences_never_reuse_the_setup_sequences(self):
         owner, kernel = native_owner()

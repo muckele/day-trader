@@ -414,9 +414,9 @@ _SIGSYS = 31
 # Ruling S2-R17: the native port sends AUDIT_SET and AUDIT_ADD_RULE at its fixed setup sequences 1 and 2; the owner's
 # own audit-request and marker sequences start above them and never collide.
 _PORT_SETUP_SEQUENCES = 2
-# The per-poll record bound _consume_records admits (NativeEventPort._POLL_RECORDS): a native poll that returned
-# fewer records read every source to EAGAIN.
-_POLL_RECORDS = 256
+# The native port's per-poll record bound, which _consume_records admits: a native poll that returned fewer records
+# read every source to EAGAIN. Taken from the port itself (review M2), so the two can never differ.
+_POLL_RECORDS = _EVENT_PORT._POLL_RECORDS
 # C10-33: the native health cadence runs a health check whenever the last one is this old, well inside the 100 ms
 # interval _verify_health_and_rules enforces; its thread looks every _CADENCE_POLL_S of real time.
 _HEALTH_CADENCE_MS = 50
@@ -954,10 +954,12 @@ class BootstrapEventOwner:
         # the AUDIT_STATUS_* OR belongs only to an AUDIT_SET request mask.
         # Ruling S2-R13: the lost counter is compared with 0 at every check, never
         # with its previous value. The marker fence proves delivery only while
-        # nothing was lost (event reference v2, ADMISSION_FENCE).
+        # nothing was lost (event reference v2, ADMISSION_FENCE). Review I1: the
+        # observed value is recorded first, so a loss is reported as seen (stop
+        # receipt, event_state), never as the last accepted 0.
+        self._lost = status[6]
         if status[0] != 0 or status[1:6] != (1, 0, receiver, 0, 256) or status[6] != 0:
             self._terminate('EVENT_SOURCE_TERMINAL')
-        self._lost = status[6]
         rule_sequence = self._next_audit_sequence()
         records = self._audit_exchange(
             'LIST_RULES', rule_sequence, 'AUDIT_RULES_DENIED')
@@ -1769,6 +1771,37 @@ class BootstrapEventOwner:
         return {'status': self._cleanup_status, 'runId': self.binding.runId,
                 'generation': self.generation, 'lostCount': self._lost}
 
+    def _final_fence(self):
+        """Contract S13 (S2-D21 option A): before STOPPED the native owner fences
+        once more: health and rules, a final marker, then (review M6, ruling
+        S2-R19) one more health check, so the lost counter is 0 after the final
+        marker too. Every step starts only before the clamped cleanup end, and the
+        marker wait never passes it nor the 100 ms window; an audit request already
+        sent waits at most its own 100 ms reply bound (R4). A failed step latches
+        its code, which the receipt's generation shows; nothing forks before."""
+        try:
+            allowance = self._budget.remaining()
+            start = self._port.current_monotonic_ms()
+            if type(allowance) is not int or not allowance or type(start) is not int or start < 0:
+                self._terminate('EVENT_SOURCE_TERMINAL')
+            end = start + allowance
+            def before_end():
+                now = self._port.current_monotonic_ms()
+                if type(now) is not int or now >= end:
+                    self._terminate('EVENT_SOURCE_TERMINAL')
+            self._verify_health_and_rules()
+            if self._drift: self._terminate('EVENT_DRIFT')
+            before_end()
+            self._marker_fence(min(self._last_health + GUEST_OBSERVATION_WINDOW_MS, end))
+            self._check_pending()
+            before_end()
+            self._verify_health_and_rules()
+            if self._drift: self._terminate('EVENT_DRIFT')
+        except TopologyError as error:
+            if self._terminal is None:
+                try: self._terminate(str(error))
+                except TopologyError: pass
+
     def stop_owned(self, remaining_ms):
         if type(remaining_ms) is not int or not 0 <= remaining_ms <= 60000:
             _fail('CLEANUP_UNCERTAIN')
@@ -1777,31 +1810,18 @@ class BootstrapEventOwner:
                 return self._stop_receipt()
             self._cleanup_status = 'TIMEOUT'
             self._cadence_stop.set()
-            # Contract S13 (S2-D21 option A): the native owner fences once more,
-            # health and rules then a final marker, inside the 100 ms window and
-            # this caller's cap, and only then records STOPPED, with the generation
-            # unchanged. A failed final fence latches its own code instead, which
-            # the receipt's generation shows. Nothing forks before STOPPED.
+            # A stop is a terminal event: start the one shared end, then clamp
+            # it to this caller's cap, before anything else, the final fence
+            # included (review M4). No direct deadline write (C1).
+            try: self._budget.clamp(remaining_ms)
+            except Exception: self._budget.clamp_end(0)
             if self._native_fence and self._installed and self._terminal is None:
-                try:
-                    self._verify_health_and_rules()
-                    if self._drift: self._terminate('EVENT_DRIFT')
-                    self._marker_fence(self._last_health
-                                       + min(GUEST_OBSERVATION_WINDOW_MS, remaining_ms))
-                    self._check_pending()
-                except TopologyError as error:
-                    if self._terminal is None:
-                        try: self._terminate(str(error))
-                        except TopologyError: pass
+                self._final_fence()
             if self._terminal is None:
                 self._terminal = 'STOPPED'
             if self.selector is not None:
                 try: self.selector.close()
                 except Exception: pass
-            # A stop is a terminal event: start the one shared end, then clamp
-            # it to this caller's cap. No direct deadline write (C1).
-            try: self._budget.clamp(remaining_ms)
-            except Exception: self._budget.clamp_end(0)
             failed = False
             for kind, owner in reversed(self._obligations):
                 try:

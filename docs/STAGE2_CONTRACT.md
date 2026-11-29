@@ -217,6 +217,7 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
     - The record is `ExpectedKillRecord(operation, uid, gid, syscall, arch, compat, code)`, defined in `tests/guest/confinement_probe.py` to avoid an import cycle (S2-R1, scan X27).
     - `CompletedProbeEpoch.expected_kill_records` enters the epoch digest.
     - Q3: the native `audit_abi_termination` checks only the SIGSYS wait status.
+    - A `SECCOMP_ARCH_KILL` result registers no expectation; it fails the epoch closed with `KILL_EXPECTATION_UNAVAILABLE` (ruling S2-R18). No reviewed AArch32 record shape exists, and the branch is unreachable with `CONFIG_COMPAT=n` (S5; recorded as a NONE item in the carried list). This is a tightening of S2-D4 A's text.
   - **Admitted pair.** Inside the install drain only, and per expectation, the event owner admits one 1326 record immediately followed in hold order by one 1701 record, where:
     - both have the same `pid` (no knowledge of the pid is needed);
     - `uid=10002`, `gid=10002`, `auid=4294967295`, `ses=4294967295`;
@@ -661,11 +662,13 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
 | S2-R9 | Task 2 records the owner's two Task 2 stop decisions (the member allowlist extension and `R-UEVENT-PRE-SEQNUM-DROP`) in this contract; owner-approved text, not a Phase 4 amendment. | S3, Appendix B |
 | S2-R10 | The Task 1 contract check is copied for Task 2 with only its expected Appendix B list updated to the owner-approved residuals; the Task 1 copy stays as its evidence. | Appendix B |
 | S2-R11 | The reference review's conditions C1–C5, C8, C9 and C11 are applied as text changes to v2; C5 also pins `COREDUMP=y` with `EXPERT` unset in the kernel fragment. | S3, S5 |
-| S2-R14 | The `include/linux/coredump.h` and `fs/Kconfig.binfmt` citations stand under S2-R8's scope: they substantiate S2-D4's 1701 record. Producer-classification members stay under AMEND:166 and the owner. | S3 |
 | S2-R12 | Task 2 concern 1: no new residual for a syscall in flight at rule installation. `R-INFLIGHT-PRODUCER` names it, and the install order mitigates it: the event factory binds only after `ROLES_WAITING`, when every role is blocked in an unaudited read. Applied by Task 4. | S2, Appendix B |
 | S2-R13 | Task 2 concern 2: the lost counter is compared with 0, not "unchanged"; this only tightens. Applied by Task 4. | S2 |
+| S2-R14 | The `include/linux/coredump.h` and `fs/Kconfig.binfmt` citations stand under S2-R8's scope: they substantiate S2-D4's 1701 record. Producer-classification members stay under AMEND:166 and the owner. | S3 |
 | S2-R15 | The nexthop-object flush is a trust-model limit, not a relevant AMEND:166 producer: it needs CAP_NET_ADMIN, which no role holds, and the bootstrap creates no nexthop objects; `net/ipv4/nexthop.c` is cited under S2-R14's scope. | S3 |
 | S2-R17 | Task 3 concern 2: install keeps the native port's fixed setup sequences 1 and 2; the event owner's own audit-request and marker sequences start above them and never collide, and a test binds it. Applied by Task 4. | S2 |
+| S2-R18 | Task 4 review M1: a `SECCOMP_ARCH_KILL` result fails the probe epoch closed (`KILL_EXPECTATION_UNAVAILABLE`) instead of registering an expectation. No reviewed AArch32 record shape exists (no `killSyscall`; the AArch32 audit arch is not covered), and the branch is unreachable with `CONFIG_COMPAT=n`. A tightening of S2-D4 A's text, to surface at the next owner stop. | S4 |
+| S2-R19 | Task 4 review M2, M4, M6, M8: the marker fence takes its poll bound from the native port; the stop clamps the cleanup end before its final fence, which never runs past the caller's cap; one health check after the final marker requires the lost counter to be 0 before STOPPED (a tightening); this table is in numeric order. | S2, S13 |
 
 ## Scope and no-weakening
 

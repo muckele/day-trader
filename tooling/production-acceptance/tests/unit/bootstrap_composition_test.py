@@ -1267,6 +1267,14 @@ class BootstrapOwnedCompositionTests(unittest.TestCase):
             self.assertEqual(receipts, [{'status': 'STOPPED', 'runId': h.binding.runId, 'generation': 1,
                                          'lostCount': 0}])
             self.assertEqual(composition.event_state(), {'generation': 1, 'lostCount': 0})
+        # Review I1: a kernel-reported loss is reported as observed, never as 0.
+        h = self.Harness(self); composition, stack = h.build()
+        with stack:
+            composition.begin(TEST_HOST_CHALLENGE)
+            h.event_native.lost = 3
+            with self.assertRaises(t.TopologyError):
+                composition.host_current(OTHER_HOST_CHALLENGE)
+            self.assertEqual(composition.event_state(), {'generation': 2, 'lostCount': 3})
 
     def test_no_fork_between_install_and_stopped(self):
         """Review Focus 5, scan X21: from the event install until the owner records STOPPED, no fork is made through
