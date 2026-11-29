@@ -44,7 +44,8 @@ function inheritedReader(fs, fd = 3) {
       const waiter = waiters.shift(); if (waiter) waiter.resolve(frame); else queue.push(frame);
     }
   });
-  stream.on('error', settle); stream.on('end', () => settle());
+  stream.on('error', settle); // A partial frame at EOF is a truncated frame, never a clean STOP (I1).
+  stream.on('end', () => settle(pending.length ? Object.assign(new Error('FRAME_DENIED'), { code: 'FRAME_DENIED' }) : undefined));
   return Object.freeze({
     read() { if (queue.length) return Promise.resolve(queue.shift()); if (terminal) return Promise.reject(terminal); return new Promise((resolve, reject) => waiters.push({ resolve, reject })); },
     drain() { return queue.splice(0); },
@@ -109,5 +110,5 @@ function systemBindings() {
 }
 async function main(args = process.argv.slice(2)) { return inheritedMain(args, systemBindings()); }
 
-module.exports = Object.freeze({ inheritedMain, main });
+module.exports = Object.freeze({ inheritedMain, main, inheritedReader, decodeInit, cleanupBudget });
 if (require.main === module) main().then(code => { process.exitCode = code; }, () => { process.exitCode = 1; });

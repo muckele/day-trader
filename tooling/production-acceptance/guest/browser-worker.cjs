@@ -492,7 +492,7 @@ function inheritedReader(fs,fd=3) {
       const waiter=waiters.shift();if(waiter)waiter.resolve(frame);else queue.push(frame);
     }
   });
-  stream.on('error',settle);stream.on('end',()=>settle());
+  stream.on('error',settle);stream.on('end',()=>settle(pending.length?Object.assign(new Error('FRAME_DENIED'),{code:'FRAME_DENIED'}):undefined));
   return Object.freeze({
     read(){if(queue.length)return Promise.resolve(queue.shift());if(terminal)return Promise.reject(terminal);return new Promise((resolve,reject)=>waiters.push({resolve,reject}));},
     drain(){const frames=queue.splice(0);return frames;},
@@ -862,6 +862,6 @@ async function runBrowserWorker(pipe, config) {
 }
 
 // The native self-check readers are exported for the offline fake-/proc tests and the gated guest test.
-module.exports = Object.freeze({ runBrowserWorker, inheritedMain, main,
+module.exports = Object.freeze({ runBrowserWorker, inheritedMain, main, inheritedReader,
   classifyDescriptor, socketInodeFamilies, procStatus, forbiddenDescriptorCounts, nativeTopology });
 if(require.main===module)main().then(code=>{process.exitCode=code;},()=>{process.exitCode=1;});

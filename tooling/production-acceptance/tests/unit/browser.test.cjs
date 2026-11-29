@@ -714,7 +714,7 @@ test('inherited_entry_uses_only_fd3_fd4_and_malformed_init_never_launches', asyn
   assert.equal(await workerAPI.inheritedMain([], { fs: fsBinding, platform: 'linux', arch: 'arm64', uid: 10002 }), 64);
 });
 
-test('x20_worker_warms_four_concurrent_pool_stats_before_waiting', async () => {
+test('x20_worker_warms_four_concurrent_pool_stats_before_waiting', { timeout: 5000 }, async () => {
   const fake = fakePlaywright(), workerAPI = worker({ chromium: fake.chromium }, receipts, async () => assert.fail('binding must not start'));
   const trace = [], held = [];
   const fsBinding = {
@@ -732,6 +732,22 @@ test('x20_worker_warms_four_concurrent_pool_stats_before_waiting', async () => {
   const failing = []; 
   assert.equal(await workerAPI.inheritedMain(['--inherited'], { fs: { promises: { stat: async () => { throw new Error('EIO'); } }, writeSync(fd) { failing.push(fd); return 1; }, closeSync() {} }, reader, platform: 'linux', arch: 'arm64', uid: 10002 }), 1);
   assert.deepEqual(failing, [], 'a failed warm-up writes no WAITING');
+});
+
+test('worker_inherited_reader_rejects_a_truncated_frame_at_eof', { timeout: 5000 }, async () => {
+  const { Readable } = require('node:stream');
+  const fake = fakePlaywright(), workerAPI = worker({ chromium: fake.chromium }, receipts, async () => assert.fail('binding must not start'));
+  const frameOf = text => { const body = Buffer.from(text, 'ascii'), prefix = Buffer.alloc(4); prefix.writeUInt32BE(body.length); return Buffer.concat([prefix, body]); };
+  const open = chunks => workerAPI.inheritedReader({ createReadStream: () => Readable.from(chunks) });
+  const whole = frameOf('{"a":1}'), prefix = Buffer.alloc(4); prefix.writeUInt32BE(40);
+  let reader = open([whole.subarray(0, 3), whole.subarray(3)]);
+  assert.deepEqual(await reader.read(), whole);
+  await assert.rejects(reader.read(), { code: 'CHANNEL_EOF' });
+  for (const tail of [Buffer.from([0, 0, 0]), Buffer.concat([prefix, Buffer.from('{"a"')])]) {
+    reader = open([whole, tail]);
+    assert.deepEqual(await reader.read(), whole);
+    await assert.rejects(reader.read(), { code: 'FRAME_DENIED' });
+  }
 });
 
 test('valid_inherited_protocol_transports_config_but_denies_at_unavailable_native_fence', async () => {
