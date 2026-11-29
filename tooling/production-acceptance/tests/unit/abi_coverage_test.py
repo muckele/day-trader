@@ -807,6 +807,8 @@ TOPOLOGY_ABI_CONSTANTS = {
     '_TCP_ESTABLISHED': 'TCP_ESTABLISHED', '_TCP_LISTEN': 'TCP_LISTEN',
     # Stage 2 Task 4 (S2-D4 A): the kill pair's sig= (kernel/seccomp.c:1303-1314 kills and dumps with SIGSYS).
     '_SIGSYS': 'SIGSYS',
+    # Stage 2 Task 6 (scan X1, X21): the native observation port's open flags (TOPOLOGY_PORT_STRUCTURAL).
+    '_O_RDONLY': 'O_RDONLY', '_O_CLOEXEC': 'O_CLOEXEC', '_O_NOFOLLOW': 'O_NOFOLLOW',
 }
 # Stage 2 Task 4 (scan X1; S2-D4 A, contract S2 and S4): every comparison in the kill-pair and marker record checks,
 # in source order, as (left, operator, comparator). The values compared come from the parent-registered expectation,
@@ -1130,6 +1132,26 @@ STORAGE_PORT_BODY_INTS = {
     'NativeStoragePort.chmod': [0, 0o7777],  # a mode is the permission bits _metadata bounds (0 to 0o7777)
 }
 
+# Stage 2 Task 6 (contract S6; scan X1, X21): guest/topology.py NativeTopologyObservationPort and
+# NativeGuestDeviceSource. The open flags are TOPOLOGY_ABI_CONSTANTS names; the port's one flag set is exactly their OR.
+TOPOLOGY_PORT_STRUCTURAL = {'_OBSERVATION_FLAGS': '_O_RDONLY | _O_CLOEXEC | _O_NOFOLLOW'}
+TOPOLOGY_PORT_FLAG_SYMBOLS = ('O_RDONLY', 'O_CLOEXEC', 'O_NOFOLLOW')
+# Port policy, not Linux ABI: name -> (value, justification).
+TOPOLOGY_PORT_POLICY_LITERALS = {
+    'NATIVE_OBSERVATION_LIMIT': (65536, 'contract S6: the native topology port reads at most 65536 bytes of one fixed '
+                                        'path, the same bound NativeTopologyBindings._read applies to what it reads'),
+}
+# Every open(...) call in topology.py, in source order per enclosing qualname: (path, flags) unparsed.
+TOPOLOGY_PORT_OPEN_CALLS = {'NativeTopologyObservationPort._read_fixed': [('path', '_OBSERVATION_FLAGS')]}
+# The port's classes and module functions; with no Linux value spelled in them, their bodies hold only these ints.
+TOPOLOGY_PORT_CLASSES = ('_ObservedBytes', 'NativeTopologyObservationPort', 'NativeGuestDeviceSource')
+TOPOLOGY_PORT_FUNCTIONS = ('select_native_topology_port',)
+TOPOLOGY_PORT_BODY_INTS = {
+    '_ObservedBytes.__init__': [0],                    # reading starts at offset 0
+    '_ObservedBytes.read': [0],                        # a read size is a non-negative int
+    'NativeTopologyObservationPort._bounded': [0, 1],  # 0 bytes read so far; one byte past the limit is an overrun
+}
+
 
 def _coverage():
     data = json.loads(COVERAGE_V2.read_bytes())
@@ -1195,7 +1217,9 @@ class CodeBindingTests(unittest.TestCase):
     rule word, _ROUTE_GROUPS, _INOTIFY_MASK, the route, audit and netlink kinds and flags, the status mask, the
     overflow bits and the 'c00000b7' arch text), and CoverageTests checks every id shared with the event reference
     has the same value. Syscall numbers are bound here (ruling R14). Stage 2 Task 5 binds the native storage port's
-    constants, open flags and fchmodat2 site in guest/storage.py (STORAGE_PORT_*).
+    constants, open flags and fchmodat2 site in guest/storage.py (STORAGE_PORT_*). Stage 2 Task 6 binds the native
+    topology port's open flags (TOPOLOGY_ABI_CONSTANTS), its one flag set, its one open call and the ints of the port
+    and device source bodies in guest/topology.py (TOPOLOGY_PORT_*).
 
     Known uncovered ABI surface (ruling R13), deliberately NOT derived here: the capset structs (only divisibility of
     bytearray(24) by _LINUX_CAPABILITY_U32S_3 is checked; the 12-byte element size is not derivable), struct
@@ -2597,6 +2621,62 @@ class CodeBindingTests(unittest.TestCase):
             if ints:
                 found[qual] = ints
         self.assertEqual(found, STORAGE_PORT_BODY_INTS)
+
+    def test_topology_port_flag_set_is_exactly_the_named_symbols(self):
+        """Stage 2 Task 6 (scan X21): the native observation port opens with one flag set, a disjoint OR of exactly
+        O_RDONLY, O_CLOEXEC and O_NOFOLLOW through their TOPOLOGY_ABI_CONSTANTS names; NATIVE_OBSERVATION_LIMIT is a
+        cited policy value, never a coverage symbol."""
+        for name, text in TOPOLOGY_PORT_STRUCTURAL.items():
+            self.assertEqual(ast.unparse(self.module_assign(name)), text, name)
+        names = [n.id for n in ast.walk(self.module_assign('_OBSERVATION_FLAGS')) if isinstance(n, ast.Name)]
+        self.assertLessEqual(set(names), set(TOPOLOGY_ABI_CONSTANTS))
+        symbols = [TOPOLOGY_ABI_CONSTANTS[name] for name in names]
+        self.assertEqual(sorted(symbols), sorted(TOPOLOGY_PORT_FLAG_SYMBOLS))
+        acc = 0
+        for symbol in symbols:
+            self.assertEqual(acc & self.covered(symbol), 0, symbol)  # disjoint flag bits
+            acc |= self.covered(symbol)
+        self.assertEqual(acc, self.covered('O_RDONLY') | self.covered('O_CLOEXEC') | self.covered('O_NOFOLLOW'))
+        for name, (value, reason) in TOPOLOGY_PORT_POLICY_LITERALS.items():
+            with self.subTest(policy=name):
+                self.assertGreater(len(reason), 30, name)
+                self.assertEqual(_eval_int(self.module_assign(name)), value, name)
+                self.assertNotIn(name, self.V)
+
+    def test_topology_port_opens_pass_the_named_flag_set(self):
+        """Every open(...) call in topology.py passes the named flag set (never an int) and no keyword, exactly as
+        TOPOLOGY_PORT_OPEN_CALLS lists: the port's one open of a fixed path."""
+        found = {}
+        for qual, node in self.scoped['topology.py']:
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'open':
+                found.setdefault(qual, []).append(node)
+        got = {}
+        for qual, calls in found.items():
+            rows = []
+            for call in _source_order(calls):
+                self.assertEqual((len(call.args), call.keywords), (2, []), (qual, ast.unparse(call)))
+                self.assertEqual(_int_constants(call), [], (qual, ast.unparse(call)))
+                rows.append((ast.unparse(call.args[0]), ast.unparse(call.args[1])))
+            got[qual] = rows
+        self.assertEqual(got, TOPOLOGY_PORT_OPEN_CALLS)
+
+    def test_topology_port_bodies_hold_only_listed_ints(self):
+        """No Linux value is spelled inside the native topology port or the device source: the int constants of each
+        method of TOPOLOGY_PORT_CLASSES and of each TOPOLOGY_PORT_FUNCTIONS body are exactly TOPOLOGY_PORT_BODY_INTS."""
+        tree = ast.parse((GUEST / 'topology.py').read_text())
+        classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+        module = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+        self.assertLessEqual(set(TOPOLOGY_PORT_CLASSES), set(classes))
+        self.assertLessEqual(set(TOPOLOGY_PORT_FUNCTIONS), set(module))
+        functions = [(cls + '.' + f.name, f) for cls in TOPOLOGY_PORT_CLASSES
+                     for f in classes[cls].body if isinstance(f, ast.FunctionDef)]
+        functions += [(name, module[name]) for name in TOPOLOGY_PORT_FUNCTIONS]
+        found = {}
+        for qual, node in functions:
+            ints = _int_constants(node)
+            if ints:
+                found[qual] = ints
+        self.assertEqual(found, TOPOLOGY_PORT_BODY_INTS)
 
 
 if __name__ == '__main__':

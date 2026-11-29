@@ -1209,10 +1209,14 @@ class BootstrapOwnedCompositionTests(unittest.TestCase):
         native_fixtures = p.NativeProbeFixtures(c, port, c.BootstrapConfig(port, h.binding.runId, h.role_config.programs),
                                                 h.probe_family.authority)
         native_fixtures.receivers, native_fixtures.clock = h.fixture.receivers, h.clock
+        # Stage 2 Task 6: a native chain also needs the native topology port and device source (below).
+        observations, devices = self.native_topology(h, port)
         def compose(fixtures, role_config, events):
+            native = fixtures is native_fixtures
             return t.compose_bootstrap_v1(binding=h.binding, expected=h.expected, role_config=role_config,
-                fixtures=fixtures, proxy_entry=lambda *args: None, observations=h.observations,
-                host_devices=h.host, events=events, cleanup_budget=h.budget)
+                fixtures=fixtures, proxy_entry=lambda *args: None,
+                observations=observations if native else h.observations,
+                host_devices=devices if native else h.host, events=events, cleanup_budget=h.budget)
         native_roles = dataclasses.replace(h.role_config, kernel=port)
         self.assertIs(compose(native_fixtures, native_roles, factory).native, True)
         for name, fixtures, roles, events in (
@@ -1222,6 +1226,81 @@ class BootstrapOwnedCompositionTests(unittest.TestCase):
             with self.subTest(compose=name), self.assertRaisesRegex(t.TopologyError, '^ADAPTER_DENIED$'):
                 compose(fixtures, roles, events)
         self.assertEqual(h.event_native.opened, [])
+
+    # --- Stage 2 Task 6 (contract S3 R-UEVENT-PRE-SEQNUM-DROP, S6; scan X13) -------------------------------------
+    @staticmethod
+    def native_topology(h, kernel):
+        """The native observation bindings and device source of one selection over KERNEL (Task 6)."""
+        port = t.select_native_topology_port('linux', 'aarch64', kernel=kernel)
+        sources = h.observations
+        return (t.select_native_topology(port, sources.role_source, port.devices, sources.probe_source,
+                                         sources.proxy_source, 'linux', 'aarch64'), port.devices)
+
+    def test_composition_topology_follows_fixture_provenance(self):
+        """Native fixtures need exactly the NativeTopologyObservationPort behind the observations and the
+        NativeGuestDeviceSource as host_devices, both over the composition's own NativeKernelPort; offline fixtures
+        neither. No mixed chain is built, before any effect."""
+        h = self.Harness(self)
+        port, factory = self.native_factory()
+        other, _ = self.native_factory()
+        native_fixtures = p.NativeProbeFixtures(c, port, c.BootstrapConfig(port, h.binding.runId, h.role_config.programs),
+                                                h.probe_family.authority)
+        native_fixtures.receivers, native_fixtures.clock = h.fixture.receivers, h.clock
+        native_roles = dataclasses.replace(h.role_config, kernel=port)
+        observations, devices = self.native_topology(h, port)
+        other_observations, other_devices = self.native_topology(h, other)
+        def compose(fixtures, roles, events, observations, host_devices):
+            return t.compose_bootstrap_v1(binding=h.binding, expected=h.expected, role_config=roles,
+                fixtures=fixtures, proxy_entry=lambda *args: None, observations=observations,
+                host_devices=host_devices, events=events, cleanup_budget=h.budget)
+        self.assertIs(compose(native_fixtures, native_roles, factory, observations, devices).native, True)
+        self.assertIs(compose(h.fixture, h.role_config, h.events, h.observations, h.host).native, False)
+        for name, fixtures, roles, events, chosen, host in (
+                ('native, a device double', native_fixtures, native_roles, factory, observations, h.host),
+                ('native, an observation port double', native_fixtures, native_roles, factory, h.observations, devices),
+                ('native, a device source over another kernel', native_fixtures, native_roles, factory,
+                 observations, other_devices),
+                ('native, an observation port over another kernel', native_fixtures, native_roles, factory,
+                 other_observations, devices),
+                ('offline, the native device source', h.fixture, h.role_config, h.events, h.observations, devices),
+                ('offline, the native observation port', h.fixture, h.role_config, h.events, observations, h.host)):
+            with self.subTest(compose=name), self.assertRaisesRegex(t.TopologyError, '^ADAPTER_DENIED$'):
+                compose(fixtures, roles, events, chosen, host)
+        self.assertEqual(h.event_native.opened, [])
+
+    def test_every_current_check_reobserves_the_guest_device_set(self):
+        """R-UEVENT-PRE-SEQNUM-DROP's mitigation (contract S3; owner decisions 2026-11-28/29): the admission and every
+        host and guest current check call the composition's device source afresh with its expected authority. A
+        virtio device that appears with no uevent at all (the event stream saw nothing) is caught by the next check,
+        which ends the composition DEVICE_DENIED. The source is Task 6's NativeGuestDeviceSource over a sysfs
+        recorder, reached from this offline chain through a counting delegate (offline chains refuse the native type
+        itself, test_composition_topology_follows_fixture_provenance)."""
+        h = self.Harness(self); composition, stack = h.build()
+        sysfs = topology_fixture.SysfsKernel()
+        source = t.select_native_topology_port(
+            'linux', 'aarch64', kernel=topology_fixture.event_port_fixture.native_kernel(sysfs)).devices
+        calls = []
+        def observe(expected):
+            calls.append(expected)
+            return source.observe(expected)
+        h.host.observe = observe
+        checks = [lambda: composition.begin(TEST_HOST_CHALLENGE)]
+        checks += [lambda index=index: composition.host_current('%032x' % (0x200 + index)) for index in range(15)]
+        checks += [composition.require_current]
+        with stack:
+            for number, check in enumerate(checks, 1):
+                check()
+                self.assertEqual((number, len(calls)), (number, number))
+                self.assertEqual(sysfs.listed.count(topology_fixture.SYS_VIRTIO), number)
+            self.assertTrue(all(value is h.expected for value in calls))
+            sysfs.virtio_drivers += ('virtio_net',)  # no event is queued for it
+            with self.assertRaisesRegex(t.TopologyError, '^DEVICE_DENIED$'):
+                composition.host_current('%032x' % 0x300)
+            self.assertEqual(len(calls), len(checks) + 1)
+            self.assertTrue(composition._terminal)
+            with self.assertRaisesRegex(t.TopologyError, '^TOPOLOGY_FAILED$'):
+                composition.require_current()
+            self.assertEqual(len(calls), len(checks) + 1)
 
     def test_begin_binds_the_factory_after_roles_waiting_and_passes_the_epoch_kills(self):
         """Scan X27: the 'event' acquisition calls factory.bind(self._roles) once the roles wait, and passes the result

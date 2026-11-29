@@ -12,6 +12,7 @@ import os
 import pathlib
 import re
 import secrets
+import stat as _statmod
 import sys
 import threading
 import struct
@@ -3494,13 +3495,220 @@ def select_native_topology(observation_port, role_source, host_device_source,
                                   probe_source, proxy_source, _NATIVE_SEAL)
 
 
-def select_native_topology_port(platform_name, machine):
-    """The gated native port of tests/guest/topology_test.py (T10-8).
+# --- Stage 2 Task 6: the native topology observation port and guest device source -----------------------------------
+# Contract S6 (S2-D6; scan X13, X21). Linux 6.8 AArch64 open flags (coverage v2): abi_coverage_test binds each name
+# (TOPOLOGY_ABI_CONSTANTS) and the one flag set (TOPOLOGY_PORT_STRUCTURAL). O_NOFOLLOW refuses a symlink as the last
+# path component (ELOOP: fs/open.c:1307-1308, fs/namei.c:3247-3248); an earlier component may still be one, as
+# /proc/net is the symlink self/net (fs/proc/proc_net.c:414).
+_O_RDONLY = 0  # include/uapi/asm-generic/fcntl.h:20
+_O_CLOEXEC = 524288  # include/uapi/asm-generic/fcntl.h:63
+_O_NOFOLLOW = 32768  # arch/arm64/include/uapi/asm/fcntl.h:24 (the arm64 value, not asm-generic's)
+_OBSERVATION_FLAGS = _O_RDONLY | _O_CLOEXEC | _O_NOFOLLOW
+NATIVE_OBSERVATION_LIMIT = 65536
+_NATIVE_TOPOLOGY_PORT_SEAL = object()
+# The guest device set (the guest half of T10-14). /sys/class/net holds one link per netdev name (drivers/base/
+# core.c:3398; net/core/net-sysfs.c:1969, :2042). The loopback device always exists (drivers/net/loopback.c:214) and
+# is the only one allowed: any other entry is a NIC. A virtio device is virtio<index> (drivers/virtio/virtio.c:444),
+# linked under /sys/bus/virtio/devices (drivers/base/bus.c:497).
+_SYS_NET = '/sys/class/net'
+_SYS_VIRTIO = '/sys/bus/virtio/devices'
+_NETDEVS = ('lo',)
+_VIRTIO_DEVICE = re.compile('virtio(0|[1-9][0-9]{0,9})')
+# A bound device's 'driver' link (drivers/base/dd.c:446-447) names /sys/bus/<bus>/drivers/<driver> (drivers/base/
+# bus.c:1376, :882, :666-667). readlink prints it relative to the link's directory: one '../' per level up to the
+# sysfs root, then the target's path from there (fs/kernfs/symlink.c:63-106).
+_DRIVER_LINK = re.compile(r'(?:\.\./)+bus/([0-9a-z_]+)/drivers/([0-9A-Za-z_.-]+)')
+# The Phase 1 pin (scan X13): each expected virtio device driver, named by its KBUILD_MODNAME (scripts/Makefile.lib:
+# 109-127 maps '-' to '_'), and the HOST_DEVICES label it attests: drivers/block/virtio_blk.c:1653 (Makefile:27),
+# drivers/char/hw_random/virtio-rng.c:247 (Makefile:22), drivers/char/virtio_console.c:2175 (Makefile:10) and
+# net/vmw_vsock/virtio_transport.c:860 (Makefile:5, :18). Task 23 may only tighten it, from measurement M20.
+VIRTIO_DEVICE_LABELS = (
+    ('virtio_blk', 'VIRTIO_BLOCK_READ_ONLY'), ('virtio_rng', 'VIRTIO_ENTROPY'),
+    ('virtio_console', 'VIRTIO_SERIAL_PRIVATE_PIPE'), ('vmw_vsock_virtio_transport', 'VIRTIO_VSOCK_CID2_PORT4050'),
+)
+EXPECTED_VIRTIO_DRIVERS = tuple(sorted(driver for driver, _ in VIRTIO_DEVICE_LABELS))
+# The transport driver set: the (bus, driver) each virtio device's parent, its transport device, may be bound to
+# (drivers/virtio/virtio_pci_common.c:567, virtio_mmio.c:626): virtio-pci on the pci bus (virtio_pci_common.c:670;
+# drivers/pci/pci-driver.c:1679) or virtio-mmio on the platform bus (virtio_mmio.c:852; drivers/base/platform.c:1484).
+# The kernel fragment builds both (S2-D6); M20 shows which one the host uses, and Task 23 removes the other. readlink
+# follows every earlier path component but not the last (fs/stat.c:493-499; fs/namei.c:1849), and '..' steps up from
+# the directory a followed link reached (fs/namei.c:1918-1950), so '<device>/../driver' is the transport's link.
+TRANSPORT_DRIVERS = (('pci', 'virtio-pci'), ('platform', 'virtio-mmio'))
 
-    No native topology port exists before separate Stage 2 approval, on any
-    platform. This is a test error for that file: never a skip, never a pass.
+
+class _ObservedBytes:
+    """The bytes one open_owned call read, served to NativeTopologyBindings._read. The descriptor was closed
+    before open_owned returned, so close and cleanup release nothing."""
+    __slots__ = ('_data', '_offset')
+
+    def __init__(self, data):
+        self._data, self._offset = data, 0
+
+    def read(self, limit):
+        if type(limit) is not int or limit < 0:
+            _fail('OBSERVATION_DENIED')
+        chunk = self._data[self._offset:self._offset + limit]
+        self._offset += len(chunk)
+        return chunk
+
+    def close(self):
+        return None
+
+    def cleanup(self):
+        return None
+
+
+class NativeGuestDeviceSource:
+    """The guest half of T10-14 (Stage 2 Task 6; contract S3, S6; scan X13). It is reached only as
+    NativeTopologyObservationPort.devices, over the sealed NativeKernelPort, and has no subclasses.
+
+    observe(expected) re-reads the guest device set from sysfs on every call and keeps nothing between calls. The
+    composition calls it at its admission and at every current check (R-UEVENT-PRE-SEQNUM-DROP's mitigation, contract
+    S3), so a device change the event stream missed is caught at the next check. It requires:
+    - /sys/class/net to list exactly the loopback device: any other entry is a NIC;
+    - /sys/bus/virtio/devices to list only virtio<index> devices, each bound to a virtio-bus driver, the drivers
+      being exactly EXPECTED_VIRTIO_DRIVERS, once each: an extra, unbound, duplicate or missing device fails;
+    - each device's parent, its transport device, to be bound to a TRANSPORT_DRIVERS driver on that driver's bus.
+    It then maps the drivers to their HOST_DEVICES labels. LINUX_BOOT names the host's boot loader, which has no guest
+    device: the guest reports it only beside an exact device set, and the host half attests the loader. Any failure
+    is DEVICE_DENIED, raised outside any handler.
     """
-    raise RuntimeGateUnavailable('NATIVE_TOPOLOGY_PORT_UNAVAILABLE')
+    __slots__ = ('_kernel',)
+
+    def __init_subclass__(cls, **kwargs):
+        raise TypeError('NativeGuestDeviceSource is final')
+
+    def __init__(self, kernel, *, seal=None):
+        if seal is not _NATIVE_TOPOLOGY_PORT_SEAL or type(kernel) is not _CONFINEMENT.NativeKernelPort:
+            _fail('ADAPTER_DENIED')
+        self._kernel = kernel
+
+    def observe(self, expected):
+        if type(expected) is not TopologyAuthority or expected.host_devices != HOST_DEVICES:
+            _fail('DEVICE_DENIED')
+        labels = None
+        try:
+            labels = self._labels()
+        except Exception:
+            labels = None
+        if labels != HOST_DEVICES:
+            _fail('DEVICE_DENIED')
+        return HOST_DEVICES
+
+    def _labels(self):
+        """The observed HOST_DEVICES labels in order, or None when the device set is not exactly the pinned one."""
+        os_api = self._kernel.b.os
+        if sorted(os_api.listdir(_SYS_NET)) != list(_NETDEVS):
+            return None
+        drivers, transports = [], set()
+        for name in sorted(os_api.listdir(_SYS_VIRTIO)):
+            if type(name) is not str or _VIRTIO_DEVICE.fullmatch(name) is None:
+                return None
+            device = _SYS_VIRTIO + '/' + name
+            driver, transport = self._link(os_api, device + '/driver'), self._link(os_api, device + '/../driver')
+            if driver is None or transport is None:
+                return None
+            drivers.append(driver)
+            transports.add(transport)
+        if (sorted(drivers) != [('virtio', driver) for driver in EXPECTED_VIRTIO_DRIVERS]
+                or not transports <= set(TRANSPORT_DRIVERS)):
+            return None
+        labels = dict(VIRTIO_DEVICE_LABELS)
+        observed = {'LINUX_BOOT'} | {labels[driver] for _, driver in drivers}
+        return tuple(label for label in HOST_DEVICES if label in observed)
+
+    @staticmethod
+    def _link(os_api, path):
+        """(bus, driver) of the driver link at PATH, or None when it is not exactly that shape."""
+        target = os_api.readlink(path)
+        match = _DRIVER_LINK.fullmatch(target) if type(target) is str else None
+        return None if match is None else match.groups()
+
+
+class NativeTopologyObservationPort:
+    """The native observation port (Stage 2 Task 6; contract S6). select_native_topology_port builds it over the
+    sealed NativeKernelPort; it has no subclasses.
+
+    open_owned(path) opens only a NATIVE_OBSERVATION_PATHS entry, refusing anything else before any call, with exactly
+    O_RDONLY|O_CLOEXEC|O_NOFOLLOW (the Linux values). A caller's flags argument is never used, so no caller adds or
+    drops a flag: NativeTopologyBindings._read keeps passing the host's O_RDONLY|O_CLOEXEC. The opened node must be a
+    regular file (procfs files are, fs/proc/generic.c:545-546). It reads at most NATIVE_OBSERVATION_LIMIT bytes, asking
+    for at most one byte more, and closes the descriptor before it returns the bytes. Any open, type, read, size or
+    close failure is OBSERVATION_DENIED.
+
+    devices is the NativeGuestDeviceSource over the same kernel port.
+    """
+    __slots__ = ('_kernel', '_devices')
+
+    def __init_subclass__(cls, **kwargs):
+        raise TypeError('NativeTopologyObservationPort is final')
+
+    def __init__(self, kernel, *, seal=None):
+        if seal is not _NATIVE_TOPOLOGY_PORT_SEAL or type(kernel) is not _CONFINEMENT.NativeKernelPort:
+            _fail('ADAPTER_DENIED')
+        self._kernel = kernel
+        self._devices = NativeGuestDeviceSource(kernel, seal=seal)
+
+    @property
+    def devices(self):
+        return self._devices
+
+    def open_owned(self, path, flags=None):
+        if type(path) is not str or path not in NATIVE_OBSERVATION_PATHS:
+            _fail('OBSERVATION_DENIED')
+        data = self._read_fixed(path)
+        if data is None:
+            _fail('OBSERVATION_DENIED')
+        return _ObservedBytes(data)
+
+    def _read_fixed(self, path):
+        """PATH's bytes, or None on any failure. An opened descriptor is always closed here."""
+        os_api = self._kernel.b.os
+        try:
+            fd = os_api.open(path, _OBSERVATION_FLAGS)
+        except Exception:
+            return None
+        data = None
+        try:
+            data = self._bounded(os_api, fd)
+        except Exception:
+            data = None
+        finally:
+            try:
+                os_api.close(fd)
+            except Exception:
+                data = None
+        return data
+
+    @staticmethod
+    def _bounded(os_api, fd):
+        """A regular file's bytes up to NATIVE_OBSERVATION_LIMIT, or None (one byte more is an overrun)."""
+        if not _statmod.S_ISREG(os_api.fstat(fd).st_mode):
+            return None
+        chunks, size = [], 0
+        while size <= NATIVE_OBSERVATION_LIMIT:
+            chunk = os_api.read(fd, NATIVE_OBSERVATION_LIMIT + 1 - size)
+            if type(chunk) is not bytes:
+                return None
+            if not chunk:
+                return b''.join(chunks)
+            size += len(chunk)
+            chunks.append(chunk)
+        return None
+
+
+def select_native_topology_port(platform_name, machine, *, kernel):
+    """The reviewed native topology constructor boundary (Stage 2 Task 6; contract S6).
+
+    The pinned guest platform and the sealed NativeKernelPort (exact type, never an offline port) come first. Anything
+    else stays RuntimeGateUnavailable('NATIVE_TOPOLOGY_PORT_UNAVAILABLE'), which is the error of the gated
+    tests/guest/topology_test.py (T10-8): never a skip, never a pass. It returns the NativeTopologyObservationPort over
+    that kernel, whose devices is the NativeGuestDeviceSource, and opens or reads nothing.
+    """
+    if (platform_name != 'linux' or machine != 'aarch64'
+            or type(kernel) is not _CONFINEMENT.NativeKernelPort):
+        raise RuntimeGateUnavailable('NATIVE_TOPOLOGY_PORT_UNAVAILABLE')
+    return NativeTopologyObservationPort(kernel, seal=_NATIVE_TOPOLOGY_PORT_SEAL)
 
 
 _COMPOSITION_SEAL = object()
@@ -3708,14 +3916,29 @@ class BootstrapComposition:
     need the sealed NativeKernelPort as both the fixture and the role kernel, and
     exactly the NativeEventFactory as events; offline fixtures the
     OfflineKernelPort as both and exactly the offline-sealed event double (scan
-    X12). No mixed chain is built.
+    X12). Native fixtures also need the NativeTopologyObservationPort behind the
+    observations and the NativeGuestDeviceSource as host_devices, both over the
+    role kernel itself, so every current check re-reads the real guest device set
+    (Stage 2 Task 6; contract S3 R-UEVENT-PRE-SEQNUM-DROP); offline fixtures
+    neither. No mixed chain is built.
     """
     def __init__(self, *, binding, expected, role_config, fixtures, proxy_entry,
                  observations, host_devices, events, cleanup_budget, seal=None):
         native = type(fixtures) is _PROBES.NativeProbeFixtures
         port = _CONFINEMENT.NativeKernelPort if native else _CONFINEMENT.OfflineKernelPort
         event_type = NativeEventFactory if native else _OfflineEventNative
+        observation_port = getattr(observations, 'observation_port', None)
+        role_kernel = getattr(role_config, 'kernel', None)
+        if native:
+            topology_chain = (type(observation_port) is NativeTopologyObservationPort
+                              and observation_port._kernel is role_kernel
+                              and type(host_devices) is NativeGuestDeviceSource
+                              and host_devices._kernel is role_kernel)
+        else:
+            topology_chain = (type(observation_port) is not NativeTopologyObservationPort
+                              and type(host_devices) is not NativeGuestDeviceSource)
         if (seal is not _BOOTSTRAP_COMPOSITION_OWNER_SEAL
+                or not topology_chain
                 or type(binding) is not _CONFINEMENT.CompositionBinding
                 or type(expected) is not TopologyAuthority
                 or type(role_config) is not _CONFINEMENT.BootstrapConfig

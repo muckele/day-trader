@@ -4342,6 +4342,295 @@ class NativeEventOwnerTests(unittest.TestCase):
         self.assertEqual(owner.stop_owned(2000)['generation'], 2)
 
 
+# --- Stage 2 Task 6: the native topology observation port and guest device source -
+# Both run over Task 3's NativeKernelPort forging (event_port_test.native_kernel)
+# with SysfsKernel behind LinuxBindings.os: the literal kernel-format /proc text of
+# kernel_proc() for the fixed paths, and Linux 6.8 sysfs as the guest sees it,
+# written from the retained archive. A virtio device is named virtio<N>
+# (drivers/virtio/virtio.c:444) and linked under /sys/bus/virtio/devices
+# (drivers/base/bus.c:497). Its 'driver' link (drivers/base/dd.c:446-447) names
+# /sys/bus/<bus>/drivers/<driver> (bus.c:666-667, :882, :1376), printed relative
+# with one '../' per level up to the sysfs root (fs/kernfs/symlink.c:63-106). The
+# transport device is the virtio device's parent (drivers/virtio/
+# virtio_pci_common.c:567, virtio_mmio.c:626), so '<device>/../driver' is the
+# transport's link. /sys/class/net holds one link per netdev name (drivers/base/
+# core.c:3398; net/core/net-sysfs.c:1969, :2042), and 'lo' always exists
+# (drivers/net/loopback.c:214). Values are test literals, never topology.py
+# constants. Nothing here is native evidence.
+FIXED_OBSERVATION_PATHS = (
+    '/proc/net/dev', '/proc/net/route', '/proc/net/ipv6_route', '/etc/resolv.conf',
+    '/proc/net/tcp', '/proc/net/tcp6', '/proc/net/udp', '/proc/net/udp6', '/proc/net/unix')
+# The four virtio device drivers of the Phase 1 pin (scan X13), each its KBUILD_MODNAME
+# (scripts/Makefile.lib:109-127 maps '-' to '_'): drivers/block/virtio_blk.c:1653 with
+# Makefile:27; drivers/char/virtio_console.c:2175 with Makefile:10; drivers/char/
+# hw_random/virtio-rng.c:247 with Makefile:22; net/vmw_vsock/virtio_transport.c:860
+# with Makefile:5, :18.
+EXPECTED_DRIVERS = ('virtio_blk', 'virtio_console', 'virtio_rng', 'vmw_vsock_virtio_transport')
+SYS_NET, SYS_VIRTIO = '/sys/class/net', '/sys/bus/virtio/devices'
+S_IFREG_0444, S_IFIFO_0444 = 0o100444, 0o010444  # fs/proc/generic.c:545-546 gives proc files S_IFREG
+
+
+class SysfsOS:
+    """LinuxBindings.os for the native topology port and the device source. Every
+    call is recorded; open takes exactly (path, flags) and only a fixed /proc path."""
+    def __init__(self, rec): self.rec = rec
+
+    def open(self, path, flags, *rest, **keywords):
+        rec = self.rec
+        rec.opens.append((path, flags))
+        if rest or keywords: raise AssertionError('open takes exactly (path, flags)')
+        if path in rec.open_errors: raise rec.open_errors[path]
+        data = b'7' * rec.size[path] if path in rec.size else rec.proc[path]
+        fd = rec.allocate()
+        rec.files[fd] = [path, data, 0]
+        return fd
+
+    def fstat(self, fd):
+        return types.SimpleNamespace(st_mode=self.rec.modes.get(self.rec.files[fd][0], S_IFREG_0444))
+
+    def read(self, fd, count):
+        rec, entry = self.rec, self.rec.files[fd]
+        rec.reads.append((entry[0], count))
+        if entry[0] in rec.read_errors: raise rec.read_errors[entry[0]]
+        chunk = entry[1][entry[2]:entry[2] + min(count, rec.chunk)]
+        entry[2] += len(chunk)
+        return chunk
+
+    def close(self, fd):
+        path = self.rec.files.pop(fd)[0]
+        self.rec.closed.append(path)
+        if path in self.rec.close_errors: raise self.rec.close_errors[path]
+
+    def listdir(self, path):
+        self.rec.listed.append(path)
+        if path == SYS_NET: return list(self.rec.nics)
+        if path == SYS_VIRTIO: return list(self.rec.virtio_entries())
+        raise FileNotFoundError(2, 'No such file or directory', path)
+
+    def readlink(self, path):
+        rec = self.rec
+        rec.readlinks.append(path)
+        if path in rec.links:
+            if isinstance(rec.links[path], BaseException): raise rec.links[path]
+            return rec.links[path]
+        name, _, rest = path[len(SYS_VIRTIO + '/'):].partition('/')
+        drivers = dict(zip(rec.virtio_entries(), rec.virtio_drivers))
+        if path.startswith(SYS_VIRTIO + '/') and name in drivers:
+            # /sys/devices/pci0000:00/0000:00:0N.0/virtioN: four levels below the root.
+            if rest == 'driver' and drivers[name] is not None:
+                return '../../../../bus/virtio/drivers/' + drivers[name]
+            if rest == '../driver':
+                return '../../../bus/%s/drivers/%s' % rec.transport
+        raise FileNotFoundError(2, 'No such file or directory', path)
+
+
+class SysfsKernel(event_port_fixture.Recorder):
+    """Task 3's recorder with SysfsOS as its os. virtio_drivers names one device per
+    entry, in index order (None: a device with no driver bound); transport is the
+    (bus, driver) of every device's parent; links overrides single readlink answers."""
+    def __init__(self):
+        super().__init__()
+        self.os = SysfsOS(self)
+        # A readable unlisted file, so a bypassed allowlist would open and read it.
+        self.proc, self.size, self.modes = dict(kernel_proc(), **{'/proc/self/environ': b'TOKEN=1\0'}), {}, {}
+        self.open_errors, self.read_errors, self.close_errors = {}, {}, {}
+        self.opens, self.reads, self.closed, self.files = [], [], [], {}
+        self.chunk = 65537
+        self.nics, self.virtio_drivers, self.extra_entries = ('lo',), EXPECTED_DRIVERS, ()
+        self.transport, self.links = ('pci', 'virtio-pci'), {}
+        self.listed, self.readlinks = [], []
+
+    def virtio_entries(self):
+        return tuple('virtio%d' % index for index in range(len(self.virtio_drivers))) + tuple(self.extra_entries)
+
+
+def native_topology(rec=None):
+    """The selected native port over a forged NativeKernelPort whose os is REC's."""
+    rec = SysfsKernel() if rec is None else rec
+    kernel = event_port_fixture.native_kernel(rec)
+    return topology.select_native_topology_port('linux', 'aarch64', kernel=kernel), rec, kernel
+
+
+class NativeTopologyPortTests(unittest.TestCase):
+    """Stage 2 Task 6 (contract S6; S2-D6; scan X13, X21): NativeTopologyObservationPort,
+    NativeGuestDeviceSource and select_native_topology_port over SysfsKernel."""
+
+    def need_native(self):
+        """RED guard: the Task 6 interface is an assertion here, never an import error."""
+        for name in ('NativeTopologyObservationPort', 'NativeGuestDeviceSource'):
+            self.assertTrue(hasattr(topology, name), 'Stage 2 Task 6 native topology port absent: ' + name)
+        self.assertIn('kernel', inspect.signature(topology.select_native_topology_port).parameters)
+
+    def observation_flags(self):
+        values = coverage_values()
+        return (coverage_value('O_RDONLY', values) | coverage_value('O_CLOEXEC', values)
+                | coverage_value('O_NOFOLLOW', values))
+
+    def read_all(self, owner):
+        chunks = []
+        while True:
+            chunk = owner.read(4096)
+            if not chunk: return b''.join(chunks)
+            chunks.append(chunk)
+
+    def test_native_observation_port_opens_only_fixed_paths_nofollow(self):
+        self.need_native()
+        port, rec, _ = native_topology()
+        self.assertRaisesRegex(topology.TopologyError, 'OBSERVATION_DENIED', port.open_owned, '/proc/self/environ')
+        for path in ('/proc/self/net/tcp', '/proc/net/../self/environ', '/proc/net/tcp/', '/proc/net//tcp',
+                     'proc/net/tcp', '/proc/net/TCP', b'/proc/net/tcp', None, ('/proc/net/tcp',)):
+            with self.subTest(path=path):
+                self.assertRaisesRegex(topology.TopologyError, '^OBSERVATION_DENIED$', port.open_owned, path)
+        self.assertEqual((rec.opens, rec.listed, rec.readlinks), ([], [], []))  # refused before any call
+        self.assertEqual(topology.NATIVE_OBSERVATION_PATHS, FIXED_OBSERVATION_PATHS)
+        # Scan X21: every fixed path opens with exactly O_RDONLY|O_CLOEXEC|O_NOFOLLOW, the
+        # Linux 6.8 AArch64 values; a caller's flags argument never adds or drops one.
+        for path in FIXED_OBSERVATION_PATHS:
+            with self.subTest(path=path):
+                self.assertEqual(self.read_all(port.open_owned(path)), rec.proc[path])
+                self.assertEqual(self.read_all(port.open_owned(path, 0)), rec.proc[path])
+        self.assertEqual(self.observation_flags(), 557056)  # 0 | 0o2000000 | 0o100000
+        self.assertEqual(rec.opens, [(path, self.observation_flags())
+                                     for path in FIXED_OBSERVATION_PATHS for _ in range(2)])
+        self.assertEqual(rec.closed, [path for path in FIXED_OBSERVATION_PATHS for _ in range(2)])
+        self.assertEqual(rec.files, {})  # each descriptor is closed before open_owned returns
+
+    def test_native_observation_read_over_65536_denied(self):
+        self.need_native()
+        port, rec, _ = native_topology()
+        rec.size['/proc/net/tcp'] = 65537; self.assertRaisesRegex(topology.TopologyError, 'OBSERVATION_DENIED', port.open_owned, '/proc/net/tcp')
+        self.assertEqual(sum(count for path, count in rec.reads), 65537)  # it never asks for more
+        rec.size['/proc/net/tcp'] = 65536
+        self.assertEqual(self.read_all(port.open_owned('/proc/net/tcp')), b'7' * 65536)
+        # Short reads add up the same way: 65537 bytes in 4096-byte chunks are refused too.
+        rec.chunk, rec.size['/proc/net/udp'] = 4096, 65537
+        self.assertRaisesRegex(topology.TopologyError, '^OBSERVATION_DENIED$', port.open_owned, '/proc/net/udp')
+        self.assertEqual(rec.closed, ['/proc/net/tcp'] * 2 + ['/proc/net/udp'])
+        self.assertEqual(rec.files, {})
+
+    def test_native_observation_failures_deny_and_close(self):
+        self.need_native()
+        cases = (
+            ('a symlink (ELOOP under O_NOFOLLOW, fs/namei.c:3247-3248)', 'open_errors', OSError(40, 'ELOOP'), False),
+            ('a missing file', 'open_errors', FileNotFoundError(2, 'ENOENT'), False),
+            ('not a regular file', 'modes', S_IFIFO_0444, True),
+            ('a read error', 'read_errors', OSError(5, 'EIO'), True),
+            ('a close error', 'close_errors', OSError(5, 'EIO'), True),
+        )
+        for name, table, value, opened in cases:
+            with self.subTest(case=name):
+                port, rec, _ = native_topology()
+                getattr(rec, table)['/etc/resolv.conf'] = value
+                self.assertRaisesRegex(topology.TopologyError, '^OBSERVATION_DENIED$',
+                                       port.open_owned, '/etc/resolv.conf')
+                self.assertEqual(rec.closed, ['/etc/resolv.conf'] if opened else [])
+                self.assertEqual(rec.files, {})
+
+    def test_native_observation_port_feeds_the_shared_reader(self):
+        """NativeTopologyBindings._read keeps its call shape (its host flags are never used)
+        and reads the port's bytes; the owner's close and cleanup release nothing more."""
+        self.need_native()
+        port, rec, _ = native_topology()
+        sources = SnapshotSources()
+        bindings = topology.select_native_topology(port, sources.roles, port.devices, sources.probes,
+                                                   sources.proxy, 'linux', 'aarch64')
+        for path in FIXED_OBSERVATION_PATHS:
+            self.assertEqual(bindings._read(path), rec.proc[path])
+        self.assertEqual([flags for _, flags in rec.opens], [self.observation_flags()] * 9)
+        self.assertEqual(bindings._unresolved, [])
+        owner = port.open_owned('/proc/net/dev')
+        self.assertIsNone(owner.close()); self.assertIsNone(owner.cleanup())
+        self.assertEqual(len(rec.closed), 10)
+        rec.size['/proc/net/unix'] = 65537
+        with self.assertRaisesRegex(topology.TopologyError, '^OBSERVATION_DENIED$'):
+            bindings._read('/proc/net/unix')
+
+    def test_guest_device_source_maps_drivers_to_host_devices(self):
+        self.need_native()
+        port, rec, _ = native_topology()
+        source = port.devices
+        self.assertIs(type(source), topology.NativeGuestDeviceSource)
+        self.assertEqual(source.observe(authority()), DEVICES)
+        self.assertEqual(rec.listed, [SYS_NET, SYS_VIRTIO])
+        self.assertEqual(rec.readlinks, [SYS_VIRTIO + '/virtio%d/%s' % (index, link)
+                                         for index in range(4) for link in ('driver', '../driver')])
+        self.assertEqual(rec.opens, [])
+        # The device order is not the label order; virtio-mmio is the other Phase 1 transport.
+        rec.virtio_drivers = tuple(reversed(EXPECTED_DRIVERS))
+        rec.transport = ('platform', 'virtio-mmio')
+        self.assertEqual(source.observe(authority()), DEVICES)
+
+    def test_guest_device_source_extra_virtio_device_denied(self):
+        self.need_native()
+        port, rec, _ = native_topology()
+        source = port.devices
+        rec.virtio_drivers = EXPECTED_DRIVERS + ('virtio_net',); self.assertRaisesRegex(topology.TopologyError, 'DEVICE_DENIED', source.observe, authority())
+        for name, drivers in (('a second block device', EXPECTED_DRIVERS + ('virtio_blk',)),
+                              ('a balloon', EXPECTED_DRIVERS + ('virtio_balloon',)),
+                              ('a device with no driver bound', EXPECTED_DRIVERS + (None,)),
+                              ('the rproc serial driver', EXPECTED_DRIVERS + ('virtio_rproc_serial',)),
+                              ('a missing entropy device', EXPECTED_DRIVERS[:2] + EXPECTED_DRIVERS[3:]),
+                              ('no virtio device', ())):
+            with self.subTest(case=name):
+                rec.virtio_drivers = drivers
+                self.assertRaisesRegex(topology.TopologyError, '^DEVICE_DENIED$', source.observe, authority())
+
+    def test_guest_device_source_any_nic_or_malformed_entry_denied(self):
+        self.need_native()
+        for name, change in (
+                ('a NIC', lambda rec: setattr(rec, 'nics', ('eth0', 'lo'))),
+                ('a NIC instead of lo', lambda rec: setattr(rec, 'nics', ('eth0',))),
+                ('no loopback', lambda rec: setattr(rec, 'nics', ())),
+                ('a non-virtio bus entry', lambda rec: setattr(rec, 'extra_entries', ('virtio4x',))),
+                ('a dot entry', lambda rec: setattr(rec, 'extra_entries', ('..',))),
+                ('a transport outside the set', lambda rec: setattr(rec, 'transport', ('pci', 'e1000'))),
+                ('virtio-pci on the platform bus', lambda rec: setattr(rec, 'transport', ('platform', 'virtio-pci'))),
+                ('a device driver on another bus', lambda rec: rec.links.update(
+                    {SYS_VIRTIO + '/virtio0/driver': '../../../../bus/pci/drivers/virtio_blk'})),
+                ('an absolute link', lambda rec: rec.links.update(
+                    {SYS_VIRTIO + '/virtio0/driver': '/sys/bus/virtio/drivers/virtio_blk'})),
+                ('a link with no ../ prefix', lambda rec: rec.links.update(
+                    {SYS_VIRTIO + '/virtio0/driver': 'bus/virtio/drivers/virtio_blk'})),
+                ('a link with a trailing component', lambda rec: rec.links.update(
+                    {SYS_VIRTIO + '/virtio0/driver': '../../../../bus/virtio/drivers/virtio_blk/x'})),
+                ('an unreadable transport link', lambda rec: rec.links.update(
+                    {SYS_VIRTIO + '/virtio2/../driver': PermissionError(13, 'EACCES')}))):
+            with self.subTest(case=name):
+                port, rec, _ = native_topology()
+                change(rec)
+                self.assertRaisesRegex(topology.TopologyError, '^DEVICE_DENIED$', port.devices.observe, authority())
+        port, rec, _ = native_topology()
+        for expected in (None, object(), dataclasses.replace(authority(), host_devices=DEVICES[:4])):
+            with self.subTest(expected=expected):
+                self.assertRaisesRegex(topology.TopologyError, '^DEVICE_DENIED$', port.devices.observe, expected)
+        self.assertEqual((rec.listed, rec.readlinks), ([], []))
+
+    def test_select_native_topology_port_requires_native_kernel(self):
+        self.need_native()
+        offline_kernel = event_port_fixture.offline_kernel()
+        self.assertRaisesRegex(topology.RuntimeGateUnavailable, 'NATIVE_TOPOLOGY_PORT_UNAVAILABLE', topology.select_native_topology_port, 'linux', 'aarch64', kernel=offline_kernel)
+        rec = SysfsKernel()
+        kernel = event_port_fixture.native_kernel(rec)
+        for platform_name, machine, value in (('linux', 'aarch64', None), ('linux', 'aarch64', rec),
+                                              ('linux', 'aarch64', kernel.b), ('darwin', 'arm64', kernel),
+                                              ('linux', 'x86_64', kernel)):
+            with self.subTest(platform=platform_name, machine=machine, kernel=type(value).__name__):
+                self.assertRaisesRegex(topology.RuntimeGateUnavailable, '^NATIVE_TOPOLOGY_PORT_UNAVAILABLE$',
+                                       topology.select_native_topology_port, platform_name, machine, kernel=value)
+        port = topology.select_native_topology_port('linux', 'aarch64', kernel=kernel)
+        self.assertIs(type(port), topology.NativeTopologyObservationPort)
+        self.assertIs(type(port.devices), topology.NativeGuestDeviceSource)
+        self.assertIs(port._kernel, kernel); self.assertIs(port.devices._kernel, kernel)
+        # Neither is built outside the selector, over an offline kernel or as a subclass.
+        for cls in (topology.NativeTopologyObservationPort, topology.NativeGuestDeviceSource):
+            with self.subTest(cls=cls.__name__):
+                self.assertRaisesRegex(topology.TopologyError, '^ADAPTER_DENIED$', cls, kernel)
+                self.assertRaisesRegex(topology.TopologyError, '^ADAPTER_DENIED$', cls, kernel, seal=object())
+                with self.assertRaises(TypeError):
+                    type('Sub', (cls,), {})
+        self.assertEqual((rec.opens, rec.listed, rec.readlinks), ([], [], []))
+
+
 # T10-3 named negative vectors (P8, P33). A vector is host-verifiable only when
 # the Swift verifier inspects the field it changes; observation_skew compares
 # guest clock values and is guest-only (E2).
@@ -4737,11 +5026,14 @@ class NamedTopologyPredicateTests(unittest.TestCase):
 
     def test_guest_topology_test_is_gated_native_test(self):
         # T10-8: tests/guest/topology_test.py has no native default; without a
-        # native port every test errors (never passes, never skips).
+        # native port every test errors (never passes, never skips). Stage 2 Task 6:
+        # the selector needs the sealed NativeKernelPort, which only the trusted
+        # bootstrap embedding configures there.
         for platform_name, machine in (('linux', 'aarch64'), ('darwin', 'arm64')):
-            with self.subTest(platform=platform_name), self.assertRaisesRegex(
-                    topology.RuntimeGateUnavailable, '^NATIVE_TOPOLOGY_PORT_UNAVAILABLE$'):
-                topology.select_native_topology_port(platform_name, machine)
+            for kernel in (None, event_port_fixture.offline_kernel()):
+                with self.subTest(platform=platform_name, kernel=type(kernel).__name__), self.assertRaisesRegex(
+                        topology.RuntimeGateUnavailable, '^NATIVE_TOPOLOGY_PORT_UNAVAILABLE$'):
+                    topology.select_native_topology_port(platform_name, machine, kernel=kernel)
         guest = load('task04_guest_topology_test', 'tests/guest/topology_test.py')
         suite = unittest.defaultTestLoader.loadTestsFromModule(guest)
         result = unittest.TestResult()
