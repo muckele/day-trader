@@ -16,6 +16,7 @@ import sys
 import threading
 import struct
 import time
+from types import MappingProxyType
 import weakref
 
 
@@ -224,6 +225,8 @@ def _fixed_dependency(target, name):
 
 _CONFINEMENT = _dependency('confinement.py', '_acceptance_topology_confinement')
 _PROXY = _dependency('proxy.py', '_acceptance_topology_proxy')
+# Stage 2 Task 3: the native event port, reached only through NativeEventFactory.bind.
+_EVENT_PORT = _dependency('event_port.py', '_acceptance_topology_event_port')
 _PROBES = _fixed_dependency(pathlib.Path(__file__).resolve().parents[1] /
     'tests/guest/confinement_probe.py', '_acceptance_topology_confinement_probe')
 RuntimeGateUnavailable = _PROBES.RuntimeGateUnavailable
@@ -295,10 +298,9 @@ _KERNEL_DEFAULT_IPV6_ROWS = (
      _RTF_UP | _RTF_NONEXTHOP | _RTF_LOCAL, 'lo'),
 )
 
-# Reviewed Linux 6.8 event constants. Native selection remains unavailable
-# below because Task 2 could not establish exhaustive rule enumeration or a
-# combined delivery fence. These values only drive bounded literal parsing and
-# inert contract tests; they do not qualify the host running this module.
+# Reviewed Linux 6.8 event constants. They drive bounded literal parsing; they
+# do not qualify the host running this module. Native selection stays closed for
+# a v1 composition (below) and opens only for v2 over the sealed NativeKernelPort.
 _EVENT_SOURCES = ('AUDIT', 'ROUTE', 'UEVENT', 'INOTIFY')
 _EVENT_IDS = ('DEVICE', 'NIC', 'ROUTE', 'DNS', 'LISTENER', 'UNIX', 'ROLE',
               'OVERFLOW', 'SOURCE_DIED')
@@ -307,10 +309,30 @@ _EVENT_ENOBUFS = 2
 _ROUTE_GROUPS = 1 | 16 | 64 | 256 | 1024
 _INOTIFY_MASK = (2 | 4 | 8 | 64 | 128 | 256 | 512 | 1024 | 2048 |
                  8192 | 16384 | 32768 | 33554432 | 268435456)
-_NATIVE_EVENT_SEMANTICS_UNAVAILABLE = (
-    'AUDIT_RULE_ENUMERATION', 'AUDIT_DELIVERY', 'ROUTE_DELIVERY',
-    'COMBINED_EFFECT_FENCE',
-)
+# The reviewed semantics whose UNAVAILABLE status keeps the native event source
+# closed, per composition version (contract S3 carry; owner decision C7). v1,
+# unchanged: AUDIT_RULE_ENUMERATION, AUDIT_DELIVERY, ROUTE_DELIVERY and
+# COMBINED_EFFECT_FENCE, whose v1 claim returns NATIVE_EVENT_BARRIER_UNAVAILABLE.
+# v2: none. AUDIT_RULE_ENUMERATION is SUPPORTED with its completeness limit
+# (residual R-RULE-ENUMERATION-NOT-EXHAUSTIVE); AUDIT_DELIVERY and ROUTE_DELIVERY
+# are re-derived SUPPORTED; COMBINED_EFFECT_FENCE stays UNAVAILABLE, but its v2
+# claim covers only the worker's final effect (NATIVE_EFFECT_FENCE_UNAVAILABLE,
+# Stage 4), the event barrier being ADMISSION_FENCE. event_port_test binds each
+# tuple to its reviewed reference file.
+_NATIVE_EVENT_SEMANTICS_UNAVAILABLE = {
+    1: ('AUDIT_RULE_ENUMERATION', 'AUDIT_DELIVERY', 'ROUTE_DELIVERY',
+        'COMBINED_EFFECT_FENCE'),
+    2: (),
+}
+# The manifest's policy.bootstrapComposition record (contract S3): its keys and
+# each version's event source name. No reference digest is spelled here (scan
+# X38): the host-verified manifest binds the digest to the version through the
+# schema's matching positions, which assemble.py and the Swift decoder enforce.
+_COMPOSITION_RECORD_KEYS = frozenset((
+    'version', 'eventSource', 'referenceDigest', 'frameBytes', 'cleanupMs',
+    'eventQueueCount', 'eventQueueBytes'))
+_COMPOSITION_EVENT_SOURCES = {1: 'LINUX_AUDIT_ROUTE_UEVENT_INOTIFY_V1',
+                              2: 'LINUX_AUDIT_ROUTE_UEVENT_INOTIFY_V2'}
 # E-1b (P45; task-8b brief "E-1b rule"): the only Chromium namespace-sandbox
 # calls admitted without an event, from a BROWSER-family pid other than the
 # transition root once the transition is ACTIVE: chroot, and unshare whose a0
@@ -400,7 +422,29 @@ def _install_config_bodies(pid):
                 name, pid if new is None else new, old, _AUDIT_UNSET_SESSION)
                 for name, new, old in changes),
             1: ('%s op=add_rule key=(null) list=%d res=1' % (_AUDIT_UNSET_SESSION, listnr),)}
+
+
+def _audit_set_request(pid):
+    """P86(b'), P88: the install's AUDIT_SET body, a struct audit_status (the
+    reviewed reference's audit_status layout, the same '<11I' the health check
+    parses): the _AUDIT_SET_MASK request mask, then each field's new value from
+    _AUDIT_SET_CHANGES, the owner's own PID for audit_pid, and zero for the lost,
+    backlog, feature and wait words, which AUDIT_SET ignores (kernel/audit.c:
+    1254-1340 reads only the masked fields)."""
+    new = {name: pid if value is None else value
+           for name, value, _ in _AUDIT_SET_CHANGES}
+    return struct.pack('<11I', _AUDIT_SET_MASK, new['audit_enabled'],
+                       new['audit_failure'], new['audit_pid'],
+                       new['audit_rate_limit'], new['audit_backlog_limit'],
+                       0, 0, 0, 0, 0)
+
+
 _OFFLINE_EVENT_NATIVE_SEAL = object()
+# Stage 2 Task 3: the native event chain's own seals (scan X12). Only
+# select_native_bootstrap_event_source makes a NativeEventFactory, and only its
+# bind makes a _NativeEventNative.
+_NATIVE_EVENT_FACTORY_SEAL = object()
+_NATIVE_EVENT_SEAL = object()
 _EVENT_CHECKPOINT_SEAL = object()
 
 
@@ -501,14 +545,16 @@ def qualify_offline_fence_records(records, supported):
     return _OfflineFenceRecords(records, supported, _OFFLINE_EVENT_NATIVE_SEAL)
 
 
-def qualify_offline_event_native(native):
-    """Seal a literal-record double; never native qualification."""
+def _event_native_members(native):
+    """True when NATIVE carries exactly the members the event owner requires:
+    the fifteen port methods, the receiver pid, the four role pids, the
+    PollSelector kind and the retained Chromium identity."""
     methods = ('retain_pending', 'open_audit', 'open_route', 'open_uevent',
                'open_inotify', 'open_wakeup_pipe', 'poll_selector',
                'add_inotify_watch', 'install_audit_rule', 'audit_request',
                'poll_records', 'delivery_barrier',
                'close_owned', 'cleanup_pending', 'current_monotonic_ms')
-    if (any(not callable(getattr(native, name, None)) for name in methods)
+    return not (any(not callable(getattr(native, name, None)) for name in methods)
             or type(getattr(native, 'audit_receiver_pid', None)) is not int
             or not 1 <= native.audit_receiver_pid <= 2**32 - 1
             or type(getattr(native, 'audit_role_pids', None)) is not dict
@@ -518,7 +564,13 @@ def qualify_offline_event_native(native):
                    or type(role) is not str
                    for pid, role in native.audit_role_pids.items())
             or getattr(native, 'selector_kind', None) != 'selectors.PollSelector'
-            or not _browser_executable(getattr(native, 'browser_executable', None))):
+            or not _browser_executable(getattr(native, 'browser_executable', None)))
+
+
+def qualify_offline_event_native(native):
+    """Seal a literal-record double; never native qualification. A native event
+    port is never offline-sealed (scan X12)."""
+    if type(native) is _EVENT_PORT.NativeEventPort or not _event_native_members(native):
         _fail('ADAPTER_DENIED')
     return _OfflineEventNative(native, _OFFLINE_EVENT_NATIVE_SEAL)
 
@@ -533,14 +585,115 @@ def _browser_executable(value):
             and 1 <= value[2] <= 2**64 - 1)
 
 
-def select_native_bootstrap_event_source(reference, platform_name, machine):
-    """Reviewed native constructor boundary: Task 2 remains unavailable."""
-    if platform_name != 'linux' or machine != 'aarch64':
+@dataclass(frozen=True)
+class _NativeEventNative:
+    """A bound native event port; only NativeEventFactory.bind makes one."""
+    native: object = field(repr=False)
+    _seal: object = field(repr=False)
+
+    def __post_init__(self):
+        if (self._seal is not _NATIVE_EVENT_SEAL
+                or type(self.native) is not _EVENT_PORT.NativeEventPort):
+            _fail('ADAPTER_DENIED')
+
+
+class NativeEventFactory:
+    """The late-binding native event factory (contract S2; review I7).
+
+    Built only by select_native_bootstrap_event_source, over the sealed
+    NativeKernelPort. bind may be called once, and only once the original role
+    set is waiting (the composition's ROLES_WAITING: bind_original_roles has
+    published the four attested handoffs); ruling S2-R12 relies on that order.
+    Any first call spends the one use. It builds the NativeEventPort over the kernel port's own
+    LinuxBindings, with the four role pids, this process as the audit receiver
+    and the Chromium identity from the kernel port's SHA-256 pins (C10-36).
+    """
+    __slots__ = ('_kernel', '_used')
+
+    def __init_subclass__(cls, **kwargs):
+        raise TypeError('NativeEventFactory is final')
+
+    def __init__(self, kernel, *, seal=None):
+        if (seal is not _NATIVE_EVENT_FACTORY_SEAL
+                or type(kernel) is not _CONFINEMENT.NativeKernelPort):
+            _fail('ADAPTER_DENIED')
+        self._kernel, self._used = kernel, False
+
+    def bind(self, roles):
+        if self._used:
+            _fail('EVENT_FACTORY_REUSED')
+        self._used = True
+        if (type(roles) is not _CONFINEMENT.OriginalRoleSet
+                or roles._config.kernel is not self._kernel):
+            _fail('ADAPTER_DENIED')
+        handoffs, facts = roles._handoffs, roles._facts
+        if (type(handoffs) is not MappingProxyType
+                or set(handoffs) != set(_CONFINEMENT.UIDS)
+                or set(facts) != set(_CONFINEMENT.UIDS)):
+            _fail('EVENT_FACTORY_EARLY')
+        if roles._terminal:
+            _fail('AUTHORITY_LOST')
+        pids = {}
+        for role, handoff in handoffs.items():
+            pid = getattr(getattr(handoff, 'attestation', None), 'pid', None)
+            if (type(handoff) is not _CONFINEMENT.RoleHandoff
+                    or handoff._kernel is not self._kernel
+                    or handoff.launch.role != role
+                    or _CONFINEMENT._ownership_facts(handoff._owned) != facts[role]
+                    or type(pid) is not int or not 1 <= pid <= 2**31 - 1):
+                _fail('ADAPTER_DENIED')
+            pids[pid] = role
+        if len(pids) != len(_CONFINEMENT.UIDS):
+            _fail('ADAPTER_DENIED')
+        bindings = self._kernel.b
+        try:
+            receiver = bindings.os.getpid()
+            port = _EVENT_PORT.NativeEventPort(
+                bindings, memory=_CONFINEMENT.NativeMemory, error=TopologyError,
+                chrome=_CONFINEMENT.CHROME, programs=roles._config.programs,
+                receiver_pid=receiver, role_pids=pids, route_groups=_ROUTE_GROUPS,
+                audit_set=_audit_set_request(receiver), seal=_EVENT_PORT._PORT_SEAL)
+        except TopologyError:
+            raise
+        except Exception:
+            _fail('EVENT_SETUP_DENIED')
+        if not _event_native_members(port) or port.audit_receiver_pid in pids:
+            _fail('ADAPTER_DENIED')
+        return _NativeEventNative(port, _NATIVE_EVENT_SEAL)
+
+
+def _composition_version(reference):
+    """The version of the manifest's bootstrapComposition record, as INIT carries
+    it from the host-verified manifest (scan X38); anything else is
+    ADAPTER_DENIED."""
+    if (type(reference) is not dict or set(reference) != _COMPOSITION_RECORD_KEYS
+            or type(reference['version']) is not int
+            or reference['version'] not in _COMPOSITION_EVENT_SOURCES
+            or reference['eventSource']
+                != _COMPOSITION_EVENT_SOURCES[reference['version']]
+            or type(reference['referenceDigest']) is not str
+            or _DIGEST.fullmatch(reference['referenceDigest']) is None):
         _fail('ADAPTER_DENIED')
-    # AUDIT_RULE_ENUMERATION, AUDIT_DELIVERY, ROUTE_DELIVERY and the
-    # COMBINED_EFFECT_FENCE are source-reviewed UNAVAILABLE. No local runtime,
-    # empty queue or successful PollSelector construction can upgrade them.
-    _fail('NATIVE_EVENT_BARRIER_UNAVAILABLE')
+    return reference['version']
+
+
+def select_native_bootstrap_event_source(reference, platform_name, machine, *, kernel):
+    """Reviewed native constructor boundary (contract S2, S3).
+
+    REFERENCE is the manifest's policy.bootstrapComposition record. The pinned
+    guest platform and the sealed NativeKernelPort (exact type, never an offline
+    port) come first. A v1 record keeps the native source closed with
+    NATIVE_EVENT_BARRIER_UNAVAILABLE, as its reference requires; no local runtime,
+    empty queue or successful PollSelector construction can upgrade it. A v2 record
+    returns the one-use NativeEventFactory.
+    """
+    if (platform_name != 'linux' or machine != 'aarch64'
+            or type(kernel) is not _CONFINEMENT.NativeKernelPort):
+        _fail('ADAPTER_DENIED')
+    version = _composition_version(reference)
+    if _NATIVE_EVENT_SEMANTICS_UNAVAILABLE[version]:
+        _fail('NATIVE_EVENT_BARRIER_UNAVAILABLE')
+    return NativeEventFactory(kernel, seal=_NATIVE_EVENT_FACTORY_SEAL)
 
 
 class BootstrapEventOwner:

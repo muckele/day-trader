@@ -33,6 +33,20 @@
       "conditions": [
         "#ifndef _LINUX_SOCKET_H"
       ],
+      "declaration": "#define AF_NETLINK\t16",
+      "firstLine": 206,
+      "id": "AF_NETLINK",
+      "lastLine": 206,
+      "memberPath": "linux-6.8/include/linux/socket.h",
+      "memberSHA256": "4afa211fad3850a13fbb7ab4130fcd162e3ac4d3593f7b6c5b6232a498841dc2",
+      "signed": true,
+      "value": 16,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _LINUX_SOCKET_H"
+      ],
       "declaration": "#define AF_PACKET\t17\t/* Packet family\t\t*/",
       "firstLine": 208,
       "id": "AF_PACKET",
@@ -69,6 +83,20 @@
       "memberSHA256": "4afa211fad3850a13fbb7ab4130fcd162e3ac4d3593f7b6c5b6232a498841dc2",
       "signed": true,
       "value": 40,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_AUDIT_H_"
+      ],
+      "declaration": "#define AUDIT_ADD_RULE\t\t1011\t/* Add syscall filtering rule */",
+      "firstLine": 65,
+      "id": "AUDIT_ADD_RULE",
+      "lastLine": 65,
+      "memberPath": "linux-6.8/include/uapi/linux/audit.h",
+      "memberSHA256": "db86160b09c1ef7c1ac2dd59a9d6b5d19a8494739dd8d78fc0464e8bc8ad8f55",
+      "signed": true,
+      "value": 1011,
       "width": 32
     },
     {
@@ -335,6 +363,20 @@
       "memberSHA256": "db86160b09c1ef7c1ac2dd59a9d6b5d19a8494739dd8d78fc0464e8bc8ad8f55",
       "signed": true,
       "value": 1326,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_AUDIT_H_"
+      ],
+      "declaration": "#define AUDIT_SET\t\t1001\t/* Set status (enable/disable/auditd) */",
+      "firstLine": 55,
+      "id": "AUDIT_SET",
+      "lastLine": 55,
+      "memberPath": "linux-6.8/include/uapi/linux/audit.h",
+      "memberSHA256": "db86160b09c1ef7c1ac2dd59a9d6b5d19a8494739dd8d78fc0464e8bc8ad8f55",
+      "signed": true,
+      "value": 1001,
       "width": 32
     },
     {
@@ -678,6 +720,20 @@
       "conditions": [
         "#ifndef _ASM_GENERIC_ERRNO_BASE_H"
       ],
+      "declaration": "#define\tEAGAIN\t\t11\t/* Try again */",
+      "firstLine": 15,
+      "id": "EAGAIN",
+      "lastLine": 15,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/errno-base.h",
+      "memberSHA256": "2c148e92b8318deeb767fabd60822113e575ee664ff09a1873aed8f7a495793c",
+      "signed": true,
+      "value": 11,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _ASM_GENERIC_ERRNO_BASE_H"
+      ],
       "declaration": "#define\tEBADF\t\t 9\t/* Bad file number */",
       "firstLine": 13,
       "id": "EBADF",
@@ -742,6 +798,20 @@
       "memberSHA256": "fb7b5a504015f3a9074c641e7371b250d867d751d90e4a22a8ac17fced3d50af",
       "signed": true,
       "value": 101,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _ASM_GENERIC_ERRNO_H"
+      ],
+      "declaration": "#define\tENOBUFS\t\t105\t/* No buffer space available */",
+      "firstLine": 88,
+      "id": "ENOBUFS",
+      "lastLine": 88,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/errno.h",
+      "memberSHA256": "fb7b5a504015f3a9074c641e7371b250d867d751d90e4a22a8ac17fced3d50af",
+      "signed": true,
+      "value": 105,
       "width": 32
     },
     {
@@ -855,6 +925,20 @@
       "memberSHA256": "f54df66782a118525ebb64fd1d8cd679fc74a10dc4dcf3729ebf352e1c552e67",
       "signed": true,
       "value": 4,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_INOTIFY_H"
+      ],
+      "declaration": "#define IN_CLOEXEC O_CLOEXEC",
+      "firstLine": 72,
+      "id": "IN_CLOEXEC",
+      "lastLine": 72,
+      "memberPath": "linux-6.8/include/uapi/linux/inotify.h",
+      "memberSHA256": "f54df66782a118525ebb64fd1d8cd679fc74a10dc4dcf3729ebf352e1c552e67",
+      "signed": true,
+      "value": 524288,
       "width": 32
     },
     {
@@ -1015,6 +1099,20 @@
       "conditions": [
         "#ifndef _UAPI_LINUX_INOTIFY_H"
       ],
+      "declaration": "#define IN_NONBLOCK O_NONBLOCK",
+      "firstLine": 73,
+      "id": "IN_NONBLOCK",
+      "lastLine": 73,
+      "memberPath": "linux-6.8/include/uapi/linux/inotify.h",
+      "memberSHA256": "f54df66782a118525ebb64fd1d8cd679fc74a10dc4dcf3729ebf352e1c552e67",
+      "signed": true,
+      "value": 2048,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_INOTIFY_H"
+      ],
       "declaration": "#define IN_Q_OVERFLOW\t\t0x00004000\t/* Event queued overflowed */",
       "firstLine": 45,
       "id": "IN_Q_OVERFLOW",
@@ -1095,6 +1193,34 @@
       "memberSHA256": "4afa211fad3850a13fbb7ab4130fcd162e3ac4d3593f7b6c5b6232a498841dc2",
       "signed": false,
       "value": 1073741824,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _LINUX_SOCKET_H"
+      ],
+      "declaration": "#define MSG_DONTWAIT\t0x40\t/* Nonblocking io\t\t */",
+      "firstLine": 310,
+      "id": "MSG_DONTWAIT",
+      "lastLine": 310,
+      "memberPath": "linux-6.8/include/linux/socket.h",
+      "memberSHA256": "4afa211fad3850a13fbb7ab4130fcd162e3ac4d3593f7b6c5b6232a498841dc2",
+      "signed": false,
+      "value": 64,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _LINUX_SOCKET_H"
+      ],
+      "declaration": "#define MSG_TRUNC\t0x20",
+      "firstLine": 309,
+      "id": "MSG_TRUNC",
+      "lastLine": 309,
+      "memberPath": "linux-6.8/include/linux/socket.h",
+      "memberSHA256": "4afa211fad3850a13fbb7ab4130fcd162e3ac4d3593f7b6c5b6232a498841dc2",
+      "signed": false,
+      "value": 32,
       "width": 32
     },
     {
@@ -1227,6 +1353,62 @@
       "conditions": [
         "#ifndef _UAPI__LINUX_NETLINK_H"
       ],
+      "declaration": "#define NETLINK_ADD_MEMBERSHIP\t\t1",
+      "firstLine": 163,
+      "id": "NETLINK_ADD_MEMBERSHIP",
+      "lastLine": 163,
+      "memberPath": "linux-6.8/include/uapi/linux/netlink.h",
+      "memberSHA256": "f2b9dec9eb74c84239d345a9bb3aceb187caeab761579b7b58e6834a5ec64070",
+      "signed": true,
+      "value": 1,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI__LINUX_NETLINK_H"
+      ],
+      "declaration": "#define NETLINK_AUDIT\t\t9\t/* auditing */",
+      "firstLine": 18,
+      "id": "NETLINK_AUDIT",
+      "lastLine": 18,
+      "memberPath": "linux-6.8/include/uapi/linux/netlink.h",
+      "memberSHA256": "f2b9dec9eb74c84239d345a9bb3aceb187caeab761579b7b58e6834a5ec64070",
+      "signed": true,
+      "value": 9,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI__LINUX_NETLINK_H"
+      ],
+      "declaration": "#define NETLINK_KOBJECT_UEVENT\t15\t/* Kernel messages to userspace */",
+      "firstLine": 24,
+      "id": "NETLINK_KOBJECT_UEVENT",
+      "lastLine": 24,
+      "memberPath": "linux-6.8/include/uapi/linux/netlink.h",
+      "memberSHA256": "f2b9dec9eb74c84239d345a9bb3aceb187caeab761579b7b58e6834a5ec64070",
+      "signed": true,
+      "value": 15,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI__LINUX_NETLINK_H"
+      ],
+      "declaration": "#define NETLINK_ROUTE\t\t0\t/* Routing/device hook\t\t\t\t*/",
+      "firstLine": 9,
+      "id": "NETLINK_ROUTE",
+      "lastLine": 9,
+      "memberPath": "linux-6.8/include/uapi/linux/netlink.h",
+      "memberSHA256": "f2b9dec9eb74c84239d345a9bb3aceb187caeab761579b7b58e6834a5ec64070",
+      "signed": true,
+      "value": 0,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI__LINUX_NETLINK_H"
+      ],
       "declaration": "#define NLMSG_DONE\t\t0x3\t/* End of a dump\t*/",
       "firstLine": 114,
       "id": "NLMSG_DONE",
@@ -1269,6 +1451,20 @@
       "conditions": [
         "#ifndef _UAPI__LINUX_NETLINK_H"
       ],
+      "declaration": "#define NLM_F_CAPPED\t0x100\t/* request was capped */",
+      "firstLine": 86,
+      "id": "NLM_F_CAPPED",
+      "lastLine": 86,
+      "memberPath": "linux-6.8/include/uapi/linux/netlink.h",
+      "memberSHA256": "f2b9dec9eb74c84239d345a9bb3aceb187caeab761579b7b58e6834a5ec64070",
+      "signed": true,
+      "value": 256,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI__LINUX_NETLINK_H"
+      ],
       "declaration": "#define NLM_F_DUMP_INTR\t\t0x10\t/* Dump was inconsistent due to sequence change */",
       "firstLine": 66,
       "id": "NLM_F_DUMP_INTR",
@@ -1291,6 +1487,20 @@
       "memberSHA256": "f2b9dec9eb74c84239d345a9bb3aceb187caeab761579b7b58e6834a5ec64070",
       "signed": true,
       "value": 2,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI__LINUX_NETLINK_H"
+      ],
+      "declaration": "#define NLM_F_REQUEST\t\t0x01\t/* It is request message. \t*/",
+      "firstLine": 62,
+      "id": "NLM_F_REQUEST",
+      "lastLine": 62,
+      "memberPath": "linux-6.8/include/uapi/linux/netlink.h",
+      "memberSHA256": "f2b9dec9eb74c84239d345a9bb3aceb187caeab761579b7b58e6834a5ec64070",
+      "signed": true,
+      "value": 1,
       "width": 32
     },
     {
@@ -2025,6 +2235,20 @@
     },
     {
       "conditions": [
+        "#ifndef _LINUX_SOCKET_H"
+      ],
+      "declaration": "#define SOL_NETLINK\t270",
+      "firstLine": 369,
+      "id": "SOL_NETLINK",
+      "lastLine": 369,
+      "memberPath": "linux-6.8/include/linux/socket.h",
+      "memberSHA256": "4afa211fad3850a13fbb7ab4130fcd162e3ac4d3593f7b6c5b6232a498841dc2",
+      "signed": true,
+      "value": 270,
+      "width": 32
+    },
+    {
+      "conditions": [
         "#ifndef __ASM_GENERIC_SOCKET_H"
       ],
       "declaration": "#define SOL_SOCKET\t1",
@@ -2281,6 +2505,42 @@
       "memberSHA256": "2807c5c2e1ad8128b37438f81cf9776b52fb664b48d93e2ea8edb06846eda90d",
       "signed": true,
       "value": 25,
+      "width": 32
+    },
+    {
+      "conditions": [],
+      "declaration": "#define __NR_getsockopt 209",
+      "firstLine": 544,
+      "id": "__NR_getsockopt",
+      "lastLine": 544,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/unistd.h",
+      "memberSHA256": "2807c5c2e1ad8128b37438f81cf9776b52fb664b48d93e2ea8edb06846eda90d",
+      "signed": true,
+      "value": 209,
+      "width": 32
+    },
+    {
+      "conditions": [],
+      "declaration": "#define __NR_inotify_add_watch 27",
+      "firstLine": 91,
+      "id": "__NR_inotify_add_watch",
+      "lastLine": 91,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/unistd.h",
+      "memberSHA256": "2807c5c2e1ad8128b37438f81cf9776b52fb664b48d93e2ea8edb06846eda90d",
+      "signed": true,
+      "value": 27,
+      "width": 32
+    },
+    {
+      "conditions": [],
+      "declaration": "#define __NR_inotify_init1 26",
+      "firstLine": 89,
+      "id": "__NR_inotify_init1",
+      "lastLine": 89,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/unistd.h",
+      "memberSHA256": "2807c5c2e1ad8128b37438f81cf9776b52fb664b48d93e2ea8edb06846eda90d",
+      "signed": true,
+      "value": 26,
       "width": 32
     },
     {
@@ -2581,6 +2841,18 @@
       "memberSHA256": "2807c5c2e1ad8128b37438f81cf9776b52fb664b48d93e2ea8edb06846eda90d",
       "signed": true,
       "value": 145,
+      "width": 32
+    },
+    {
+      "conditions": [],
+      "declaration": "#define __NR_setsockopt 208",
+      "firstLine": 542,
+      "id": "__NR_setsockopt",
+      "lastLine": 542,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/unistd.h",
+      "memberSHA256": "2807c5c2e1ad8128b37438f81cf9776b52fb664b48d93e2ea8edb06846eda90d",
+      "signed": true,
+      "value": 208,
       "width": 32
     },
     {

@@ -210,4 +210,24 @@ ORACLES = {
     'AUDIT_SECCOMP': 1326,  # linux-6.8/include/uapi/linux/audit.h:111 #define AUDIT_SECCOMP 1326 (inside #ifndef _UAPI_LINUX_AUDIT_H_; no arm64 override)
     'SO_RCVBUF': 8,  # linux-6.8/include/uapi/asm-generic/socket.h:18 #define SO_RCVBUF 8 (inside #ifndef __ASM_GENERIC_SOCKET_H; arm64 has no uapi/asm/socket.h, generic via mandatory-y)
     'SO_RCVBUFFORCE': 33,  # linux-6.8/include/uapi/asm-generic/socket.h:20 #define SO_RCVBUFFORCE 33 (inside #ifndef __ASM_GENERIC_SOCKET_H; arm64 has no uapi/asm/socket.h, generic via mandatory-y)
+    'AF_NETLINK': 16,  # linux-6.8/include/linux/socket.h:206 #define AF_NETLINK 16 (inside #ifndef _LINUX_SOCKET_H; no arm64 override)
+    'SOL_NETLINK': 270,  # linux-6.8/include/linux/socket.h:369 #define SOL_NETLINK 270 (no arm64 override)
+    'MSG_TRUNC': 32,  # linux-6.8/include/linux/socket.h:309 #define MSG_TRUNC 0x20 (= 32)
+    'MSG_DONTWAIT': 64,  # linux-6.8/include/linux/socket.h:310 #define MSG_DONTWAIT 0x40 (= 64)
+    'NETLINK_ROUTE': 0,  # linux-6.8/include/uapi/linux/netlink.h:9 #define NETLINK_ROUTE 0
+    'NETLINK_AUDIT': 9,  # linux-6.8/include/uapi/linux/netlink.h:18 #define NETLINK_AUDIT 9
+    'NETLINK_KOBJECT_UEVENT': 15,  # linux-6.8/include/uapi/linux/netlink.h:24 #define NETLINK_KOBJECT_UEVENT 15
+    'NLM_F_REQUEST': 1,  # linux-6.8/include/uapi/linux/netlink.h:62 #define NLM_F_REQUEST 0x01 (= 1)
+    'NLM_F_CAPPED': 256,  # linux-6.8/include/uapi/linux/netlink.h:86 #define NLM_F_CAPPED 0x100 (= 256)
+    'NETLINK_ADD_MEMBERSHIP': 1,  # linux-6.8/include/uapi/linux/netlink.h:163 #define NETLINK_ADD_MEMBERSHIP 1 (outside the #ifndef __KERNEL__ block at :168)
+    'AUDIT_SET': 1001,  # linux-6.8/include/uapi/linux/audit.h:55 #define AUDIT_SET 1001
+    'AUDIT_ADD_RULE': 1011,  # linux-6.8/include/uapi/linux/audit.h:65 #define AUDIT_ADD_RULE 1011
+    'IN_CLOEXEC': 524288,  # linux-6.8/include/uapi/linux/inotify.h:72 #define IN_CLOEXEC O_CLOEXEC; inotify.h:12 includes linux/fcntl.h; O_CLOEXEC = octal 02000000 at asm-generic/fcntl.h:63 (#ifndef O_CLOEXEC; arm64 asm/fcntl.h:23-26 overrides only O_DIRECTORY/O_NOFOLLOW/O_DIRECT/O_LARGEFILE, includes asm-generic/fcntl.h at :28) = 0x80000
+    'IN_NONBLOCK': 2048,  # linux-6.8/include/uapi/linux/inotify.h:73 #define IN_NONBLOCK O_NONBLOCK; O_NONBLOCK = octal 00004000 at asm-generic/fcntl.h:39 (#ifndef O_NONBLOCK; no arm64 override) = 0x800
+    'EAGAIN': 11,  # linux-6.8/include/uapi/asm-generic/errno-base.h:15 #define EAGAIN 11 (no arm64 override)
+    'ENOBUFS': 105,  # linux-6.8/include/uapi/asm-generic/errno.h:88 #define ENOBUFS 105 (no arm64 override)
+    '__NR_inotify_init1': 26,  # linux-6.8/include/uapi/asm-generic/unistd.h:89 #define __NR_inotify_init1 26 (arm64 uapi/asm/unistd.h:25 includes asm-generic/unistd.h; outside conditionals)
+    '__NR_inotify_add_watch': 27,  # linux-6.8/include/uapi/asm-generic/unistd.h:91 #define __NR_inotify_add_watch 27
+    '__NR_setsockopt': 208,  # linux-6.8/include/uapi/asm-generic/unistd.h:542 #define __NR_setsockopt 208
+    '__NR_getsockopt': 209,  # linux-6.8/include/uapi/asm-generic/unistd.h:544 #define __NR_getsockopt 209
 }

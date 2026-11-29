@@ -1995,6 +1995,198 @@
       "memberPath": "linux-6.8/include/uapi/asm-generic/socket.h",
       "signed": true,
       "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _LINUX_SOCKET_H"
+      ],
+      "id": "AF_NETLINK",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/linux/socket.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _LINUX_SOCKET_H"
+      ],
+      "id": "SOL_NETLINK",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/linux/socket.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _LINUX_SOCKET_H"
+      ],
+      "id": "MSG_TRUNC",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/linux/socket.h",
+      "signed": false,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _LINUX_SOCKET_H"
+      ],
+      "id": "MSG_DONTWAIT",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/linux/socket.h",
+      "signed": false,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI__LINUX_NETLINK_H"
+      ],
+      "id": "NETLINK_ROUTE",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/netlink.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI__LINUX_NETLINK_H"
+      ],
+      "id": "NETLINK_AUDIT",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/netlink.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI__LINUX_NETLINK_H"
+      ],
+      "id": "NETLINK_KOBJECT_UEVENT",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/netlink.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI__LINUX_NETLINK_H"
+      ],
+      "id": "NLM_F_REQUEST",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/netlink.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI__LINUX_NETLINK_H"
+      ],
+      "id": "NLM_F_CAPPED",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/netlink.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI__LINUX_NETLINK_H"
+      ],
+      "id": "NETLINK_ADD_MEMBERSHIP",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/netlink.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_AUDIT_H_"
+      ],
+      "id": "AUDIT_SET",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/audit.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_AUDIT_H_"
+      ],
+      "id": "AUDIT_ADD_RULE",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/audit.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_INOTIFY_H"
+      ],
+      "id": "IN_CLOEXEC",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/inotify.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_INOTIFY_H"
+      ],
+      "id": "IN_NONBLOCK",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/inotify.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _ASM_GENERIC_ERRNO_BASE_H"
+      ],
+      "id": "EAGAIN",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/errno-base.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _ASM_GENERIC_ERRNO_H"
+      ],
+      "id": "ENOBUFS",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/errno.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [],
+      "id": "__NR_inotify_init1",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/unistd.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [],
+      "id": "__NR_inotify_add_watch",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/unistd.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [],
+      "id": "__NR_setsockopt",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/unistd.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [],
+      "id": "__NR_getsockopt",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/unistd.h",
+      "signed": true,
+      "width": 32
     }
   ],
   "version": 1

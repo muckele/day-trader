@@ -30,7 +30,7 @@ ARCHIVE = Path('/Users/Matt/day-trader-references/m4-linux-aarch64-offline-repai
 ARCHIVE_SHA = 'c969dea4e8bb6be991bbf7c010ba0e0a5643a3a8d8fb0a2aaa053406f1e965f3'
 INVENTORY = ROOT / 'appliance/abi-inventory.json'
 COVERAGE_V2 = ROOT / 'appliance/abi-coverage-v2.json'
-COVERAGE_V2_SHA = '677dc034e886dc286c927b7a55dff2b3d13884928ba4d4cafff27f186f9bef1f'
+COVERAGE_V2_SHA = '28e455c19f8599d23cdbe9d0851e41385cb72d153b79d33e02efabb2a7d475b9'
 EVENT_REFERENCE = ROOT / 'appliance/bootstrap-event-reference.json'
 EVENT_REFERENCE_SHA = 'a2e1be5762976e07f270c6646ce5e4d94c48efcc2c78dacaf29ed3e32471be7d'
 # Stage 2 Task 2: the event reference v2 (contract S3), one of its five digest pins.
@@ -266,6 +266,8 @@ GUEST = ROOT / 'guest'
 # Task 10 (Option A I1): the guest probe catalogue is swept with the guest modules' syscall and flag tables.
 PROBE_FILE = 'confinement_probe.py'
 PROBE_PATH = ROOT / 'tests/guest' / PROBE_FILE
+# Stage 2 Task 3 (scan X1): the native event port joins GUEST_MODULES, with one SITE_ARGS row per syscall site.
+EVENT_PORT_FILE = 'event_port.py'
 _conf_spec = importlib.util.spec_from_file_location('abi_coverage_confinement', GUEST / 'confinement.py')
 confinement = importlib.util.module_from_spec(_conf_spec)
 sys.modules[_conf_spec.name] = confinement
@@ -341,11 +343,15 @@ RETIRED_BROWSER_FILTER_DIGESTS = frozenset({
 # syscall symbol -> files whose native syscall(...) call sites invoke it (R6). Direct call sites only: the rest of the
 # BPF deny list appears in the filter but is not called. Task 10 adds the probe catalogue's attempts (PROBE_FILE).
 SYSCALL_SITES = {
+    '__NR_bind': frozenset({EVENT_PORT_FILE}),
     '__NR_capset': frozenset({'confinement.py', PROBE_FILE}),
     '__NR_chroot': frozenset({PROBE_FILE}),
     '__NR_close_range': frozenset({'confinement.py', PROBE_FILE}),
     '__NR_connect': frozenset({PROBE_FILE}),
     '__NR_fcntl': frozenset({'confinement.py'}),
+    '__NR_getsockopt': frozenset({EVENT_PORT_FILE}),
+    '__NR_inotify_add_watch': frozenset({EVENT_PORT_FILE}),
+    '__NR_inotify_init1': frozenset({EVENT_PORT_FILE}),
     '__NR_io_uring_enter': frozenset({PROBE_FILE}),
     '__NR_io_uring_register': frozenset({PROBE_FILE}),
     '__NR_io_uring_setup': frozenset({PROBE_FILE}),
@@ -357,13 +363,14 @@ SYSCALL_SITES = {
     '__NR_process_vm_readv': frozenset({PROBE_FILE}),
     '__NR_process_vm_writev': frozenset({PROBE_FILE}),
     '__NR_ptrace': frozenset({PROBE_FILE}),
-    '__NR_recvmsg': frozenset({PROBE_FILE}),
+    '__NR_recvmsg': frozenset({PROBE_FILE, EVENT_PORT_FILE}),
     '__NR_seccomp': frozenset({'confinement.py', PROBE_FILE}),
-    '__NR_sendto': frozenset({PROBE_FILE}),
+    '__NR_sendto': frozenset({PROBE_FILE, EVENT_PORT_FILE}),
     '__NR_setgroups': frozenset({'confinement.py'}),
+    '__NR_setsockopt': frozenset({EVENT_PORT_FILE}),
     '__NR_setresgid': frozenset({'confinement.py'}),
     '__NR_setresuid': frozenset({'confinement.py', PROBE_FILE}),
-    '__NR_socket': frozenset({PROBE_FILE}),
+    '__NR_socket': frozenset({PROBE_FILE, EVENT_PORT_FILE}),
     '__NR_socketpair': frozenset({PROBE_FILE}),
     '__NR_umount2': frozenset({'confinement.py'}),
     '__NR_unshare': frozenset({'confinement.py', PROBE_FILE}),
@@ -580,12 +587,23 @@ SITE_ARGS = {
                                                     {0: ('CLOSE_RANGE_PAST_RETAINED',)}),
     (PROBE_FILE, 'NativeProbeContext.bootstrap_rejection.FaultPort.install_seccomp', 0): ('__NR_seccomp', {
         0: _s('SECCOMP_SET_MODE_FILTER'), 1: _s('SECCOMP_FILTER_FLAG_TSYNC')}, {2: ('SOCK_FPROG_BYTES',)}),
+    # guest/event_port.py (Stage 2 Task 3, scan X1): every site passes named module constants only (no int literal
+    # argument, no nested int constant); EVENT_PORT_SITE_ARGUMENTS pins each site's argument list and
+    # EVENT_PORT_CONSTANTS binds each name.
+    (EVENT_PORT_FILE, 'NativeEventPort._netlink', 0): ('__NR_socket', {}),
+    (EVENT_PORT_FILE, 'NativeEventPort._netlink', 1): ('__NR_bind', {}),
+    (EVENT_PORT_FILE, 'NativeEventPort._setsockopt', 0): ('__NR_setsockopt', {}),
+    (EVENT_PORT_FILE, 'NativeEventPort._getsockopt', 0): ('__NR_getsockopt', {}),
+    (EVENT_PORT_FILE, 'NativeEventPort.open_inotify', 0): ('__NR_inotify_init1', {}),
+    (EVENT_PORT_FILE, 'NativeEventPort.add_inotify_watch', 0): ('__NR_inotify_add_watch', {}),
+    (EVENT_PORT_FILE, 'NativeEventPort._send', 0): ('__NR_sendto', {}),
+    (EVENT_PORT_FILE, 'NativeEventPort._receive', 0): ('__NR_recvmsg', {}),
 }
 # SYSCALL_SITES is derived from the per-site table (nr symbol -> files); the test also checks it against the AST.
 
 # Ruling R14: the rest of the guest Python modules. Every table below is exact: the code sites it describes must be
 # exactly the ones the test finds, located by file, enclosing qualname and ordinal, never by line number.
-GUEST_MODULES = ('confinement.py', 'intake.py', 'protocol.py', 'proxy.py', 'storage.py', 'topology.py')
+GUEST_MODULES = ('confinement.py', 'event_port.py', 'intake.py', 'protocol.py', 'proxy.py', 'storage.py', 'topology.py')
 
 # Syscalls the audit rule watches, in the order of topology.py _fixed_audit_rule and of the _audit_record check.
 AUDITED_SYSCALLS = tuple('__NR_' + n for n in (
@@ -887,6 +905,133 @@ PROBE_PACK_VALUES = {
     ('_ProbeFixturesCore.run_confined', 0): ('_FRAME_LENGTH', {}),
 }
 
+# --- Stage 2 Task 3: guest/event_port.py (scan X1) -------------------------------------------------------------------
+# Every module-level name of the native event port, exactly. ABI constants: the coverage v2 symbols whose OR, in
+# source order, is the literal.
+EVENT_PORT_ABI_CONSTANTS = {
+    '_AF_NETLINK': ('AF_NETLINK',), '_NETLINK_ROUTE': ('NETLINK_ROUTE',), '_NETLINK_AUDIT': ('NETLINK_AUDIT',),
+    '_NETLINK_KOBJECT_UEVENT': ('NETLINK_KOBJECT_UEVENT',),
+    '_SOCKET_TYPE': ('SOCK_RAW', 'SOCK_CLOEXEC', 'SOCK_NONBLOCK'),
+    '_SOL_SOCKET': ('SOL_SOCKET',), '_SO_RCVBUF': ('SO_RCVBUF',), '_SO_RCVBUFFORCE': ('SO_RCVBUFFORCE',),
+    '_SOL_NETLINK': ('SOL_NETLINK',), '_NETLINK_ADD_MEMBERSHIP': ('NETLINK_ADD_MEMBERSHIP',),
+    '_MSG_TRUNC': ('MSG_TRUNC',), '_MSG_DONTWAIT': ('MSG_DONTWAIT',),
+    '_NLM_F_REQUEST': ('NLM_F_REQUEST',), '_NLM_F_ACK': ('NLM_F_ACK',), '_NLM_F_CAPPED': ('NLM_F_CAPPED',),
+    '_NLMSG_ERROR': ('NLMSG_ERROR',), '_NLMSG_DONE': ('NLMSG_DONE',),
+    '_AUDIT_GET': ('AUDIT_GET',), '_AUDIT_SET': ('AUDIT_SET',), '_AUDIT_ADD_RULE': ('AUDIT_ADD_RULE',),
+    '_AUDIT_LIST_RULES': ('AUDIT_LIST_RULES',), '_AUDIT_FIRST_USER_MSG': ('AUDIT_FIRST_USER_MSG',),
+    '_INOTIFY_FLAGS': ('IN_CLOEXEC', 'IN_NONBLOCK'), '_PIPE_FLAGS': ('O_CLOEXEC', 'O_NONBLOCK'),
+    '_EAGAIN': ('EAGAIN',),
+}
+# R13 layout literals (LP64 AArch64): module constant -> (literal, bytes for a struct format or None for an offset,
+# justification). test_event_port_layout_literals_are_justified checks each struct against the reviewed event
+# reference's layout record (sockaddr_nl, nlmsghdr, nlmsgerr, inotify_event) or the probe's LAYOUT_LITERALS.
+EVENT_PORT_LAYOUT_LITERALS = {
+    '_SOCKADDR_NL': ('<HHII', 12, 'linux-6.8/include/uapi/linux/netlink.h:37-42 struct sockaddr_nl '
+                                  '{__kernel_sa_family_t nl_family; unsigned short nl_pad; __u32 nl_pid; __u32 '
+                                  'nl_groups;}'),
+    '_NLMSGHDR': ('<IHHII', 16, 'linux-6.8/include/uapi/linux/netlink.h:52-58 struct nlmsghdr {__u32 nlmsg_len; '
+                                '__u16 nlmsg_type; __u16 nlmsg_flags; __u32 nlmsg_seq; __u32 nlmsg_pid;}'),
+    '_NLMSGERR': ('<i16s', 20, 'linux-6.8/include/uapi/linux/netlink.h:119-122 struct nlmsgerr {int error; struct '
+                               'nlmsghdr msg;}; the 16-byte msg is the acknowledged request\'s header'),
+    '_INOTIFY_EVENT': ('<iIII', 16, 'linux-6.8/include/uapi/linux/inotify.h:21-26 struct inotify_event {__s32 wd; '
+                                    '__u32 mask; __u32 cookie; __u32 len; char name[];}: the fixed part before name'),
+    '_IOVEC': LAYOUT_LITERALS['_IOVEC'],
+    '_USER_MSGHDR': LAYOUT_LITERALS['_USER_MSGHDR'],
+    '_SOCKOPT_INT': ('<i', 4, 'linux-6.8/include/uapi/asm-generic/socket.h:9 setsockopt(2) and getsockopt(2) take an '
+                              'int optval for SOL_SOCKET SO_RCVBUFFORCE and SO_RCVBUF and SOL_NETLINK '
+                              'NETLINK_ADD_MEMBERSHIP (net/core/sock.c, net/netlink/af_netlink.c:1670-1672), and '
+                              'getsockopt(2) an int optlen'),
+    '_MSG_NAME': (0, None, 'linux-6.8/include/linux/socket.h:83 offsetof(struct user_msghdr, msg_name): its first '
+                           'member'),
+    '_MSG_IOV': LAYOUT_LITERALS['_MSG_IOV'],
+    '_IOV_BASE': (0, None, 'linux-6.8/include/uapi/linux/uio.h:19 offsetof(struct iovec, iov_base): its first '
+                           'member'),
+}
+# Sizes computed from the layout literals, never spelled.
+EVENT_PORT_LAYOUT_SIZES = {
+    '_SOCKADDR_NL_BYTES': '_SOCKADDR_NL', '_NLMSGHDR_BYTES': '_NLMSGHDR', '_NLMSGERR_BYTES': '_NLMSGERR',
+    '_INOTIFY_EVENT_BYTES': '_INOTIFY_EVENT', '_SOCKOPT_BYTES': '_SOCKOPT_INT',
+}
+# Kernel behaviour (R13, cited) and port policy: name -> (value, justification).
+EVENT_PORT_POLICY_LITERALS = {
+    '_KERNEL_PORT_ID': (0, 'R13: the kernel netlink port is 0: a sendto destination nl_pid 0 is the kernel '
+                           '(net/netlink/af_netlink.c:1856) and recvmsg names every kernel record\'s sender '
+                           'NETLINK_CB(skb).portid (:1971), 0 for kernel sockets'),
+    '_UEVENT_GROUP': (1, 'R13: lib/kobject_uevent.c:331, :372, :717 broadcast every uevent to netlink group 1; '
+                         'uevent_net_init gives the kernel socket one group (cfg .groups = 1, :761)'),
+    '_GROUP_BITS': (32, 'R13: sockaddr_nl nl_groups is a __u32 (netlink.h:41; net/netlink/af_netlink.c:1047-1048); '
+                        'bit b is netlink group b + 1 (:1051, :1652)'),
+    '_U32_MAX': (4294967295, 'R13: nlmsghdr nlmsg_seq is a __u32 (include/uapi/linux/netlink.h:56)'),
+    '_NL_PAD': (0, 'R13: sockaddr_nl nl_pad is zero (include/uapi/linux/netlink.h:39)'),
+    '_NO_GROUPS': (0, 'a sockaddr_nl naming no multicast group: the kernel destination, and a bind that joins none'),
+    '_ASYNC_SEQUENCE': (0, 'R13: an asynchronous audit record carries nlmsg_seq 0 (kernel/audit.c:1799 '
+                           'audit_buffer_alloc nlmsg_put(ab->skb, 0, 0, type, 0, 0)); the owner reads sequence 0 the '
+                           'same way'),
+    '_NULL': (0, 'a pointer slot the NativeMemory pointer map relocates at the call, or an absent buffer'),
+    '_ONE_IOVEC': (1, 'each recvmsg(2) passes exactly one iovec'),
+    '_NO_FLAGS': (0, 'sendto(2) flags and a record\'s flags word: none (the port fails instead of flagging)'),
+    '_UNSET_PORT_ID': (0, 'a request\'s nlmsg_pid: the kernel takes the sender from the socket (af_netlink.c:1887)'),
+    '_CLOSED': (-1, 'a closed owner\'s descriptor number, which BootstrapEventOwner.stop_owned checks'),
+    '_RCVBUF_REQUEST': (2097152, 'contract S2 F3: the SO_RCVBUFFORCE request on the audit socket'),
+    '_RCVBUF_EFFECTIVE': (4194304, 'contract S2 F3: the request doubled by the kernel (net/core/sock.c:957-975, '
+                                   ':1267-1276), read back once through SO_RCVBUF'),
+    '_RECEIVE_BYTES': (65536, 'one datagram buffer: BootstrapEventOwner._record admits records of at most 65536 bytes, '
+                              'and a larger datagram is MSG_TRUNC'),
+    '_REPLY_WAIT_MS': (100, 'R4: _verify_health_and_rules admits replies observed within 100 ms of its request'),
+    '_POLL_RECORDS': (256, 'BootstrapEventOwner._consume_records admits at most 256 records per poll'),
+    '_EXCHANGE_RECORDS': (273, 'BootstrapEventOwner._audit_exchange admits at most 273 records per request'),
+    '_MS_PER_SECOND': (1000, 'milliseconds per second for the monotonic clock and select(2) timeouts'),
+}
+# The remaining module names, each exactly this expression.
+EVENT_PORT_STRUCTURAL = {
+    '_MARKER': "b'acceptance-marker:v1 seq=%d nonce=%s\\x00'",
+    '_NONCE': "re.compile('[0-9a-f]{32}')",
+    '_REQUESTS': "{'HEALTH': _AUDIT_GET, 'LIST_RULES': _AUDIT_LIST_RULES}",
+    '_SOURCES': "('AUDIT', 'ROUTE', 'UEVENT', 'INOTIFY')",
+    '_PENDING_KINDS': "_SOURCES + ('WAKEUP',)",
+    '_ZERO_ADDRESS': 'struct.pack(_SOCKADDR_NL, _AF_NETLINK, _NL_PAD, _KERNEL_PORT_ID, _NO_GROUPS)',
+    '_PORT_SEAL': 'object()',
+}
+EVENT_PORT_IMPORTS = ('re', 'selectors', 'struct')
+# Each syscall site's argument list after the number, exactly (unparsed), in SITE_ARGS order.
+EVENT_PORT_SITE_ARGUMENTS = {
+    (EVENT_PORT_FILE, 'NativeEventPort._netlink', 0): ('_AF_NETLINK', '_SOCKET_TYPE', 'protocol'),
+    (EVENT_PORT_FILE, 'NativeEventPort._netlink', 1): ('fd', '_ZERO_ADDRESS', 'len(_ZERO_ADDRESS)'),
+    (EVENT_PORT_FILE, 'NativeEventPort._setsockopt', 0): ('fd', 'level', 'name', 'struct.pack(_SOCKOPT_INT, value)',
+                                                          '_SOCKOPT_BYTES'),
+    (EVENT_PORT_FILE, 'NativeEventPort._getsockopt', 0): ('fd', 'level', 'name', 'value', 'length'),
+    (EVENT_PORT_FILE, 'NativeEventPort.open_inotify', 0): ('_INOTIFY_FLAGS',),
+    (EVENT_PORT_FILE, 'NativeEventPort.add_inotify_watch', 0): ('owner.fileno()', "path.encode('ascii')", 'mask'),
+    (EVENT_PORT_FILE, 'NativeEventPort._send', 0): ('fd', 'message', 'len(message)', '_NO_FLAGS', '_ZERO_ADDRESS',
+                                                    'len(_ZERO_ADDRESS)'),
+    (EVENT_PORT_FILE, 'NativeEventPort._receive', 0): ('fd', 'message', '_MSG_DONTWAIT'),
+}
+# Every call of the private socket-option helpers: (qualname, callee) -> the (level, name) argument pairs in source
+# order. With the site arguments above this is the whole setsockopt/getsockopt allowlist (contract S2 F4): never
+# NETLINK_NO_ENOBUFS, SO_ATTACH_FILTER or SO_ATTACH_BPF.
+EVENT_PORT_SOCKOPT_CALLS = {
+    ('NativeEventPort._join', '_setsockopt'): [('_SOL_NETLINK', '_NETLINK_ADD_MEMBERSHIP')],
+    ('NativeEventPort.open_audit', '_setsockopt'): [('_SOL_SOCKET', '_SO_RCVBUFFORCE')],
+    ('NativeEventPort.open_audit', '_getsockopt'): [('_SOL_SOCKET', '_SO_RCVBUF')],
+}
+# Every errno comparison: qualname -> [(left, operator, comparator)] in source order.
+EVENT_PORT_ERRNO_COMPARES = {
+    'NativeEventPort._receive': [('error.errno', 'Eq', '_EAGAIN')],
+    'NativeEventPort._read_inotify': [('error.errno', 'Eq', '_EAGAIN')],
+}
+# The int constants inside each function body, in source order, exactly; every other value is a bound module name.
+EVENT_PORT_BODY_INTS = {
+    'NativeEventPort.__init__': [0],                    # the setup sequence counter's start
+    'NativeEventPort.open_route': [1, 1],               # mask bit b -> group b + 1, and the bit test
+    'NativeEventPort.add_inotify_watch': [0],           # a watch mask is non-zero
+    'NativeEventPort._setup_request': [1, 0],           # the next setup sequence; acknowledgement error 0 is success
+    'NativeEventPort._receive': [0],                    # a datagram is non-empty
+    'NativeEventPort._read_inotify': [0],               # the first event's offset
+    'NativeEventPort.audit_request': [0],               # the owner's sequence is non-zero
+    'NativeEventPort._wait': [0],                       # no time left
+    'NativeEventPort.send_audit_marker': [0, 0],        # marker and netlink sequences are non-zero
+}
+
 
 def _coverage():
     data = json.loads(COVERAGE_V2.read_bytes())
@@ -970,7 +1115,8 @@ class CodeBindingTests(unittest.TestCase):
         V = cls.V
         cls.nr_by_value = {v: k for k, v in V.items() if k.startswith('__NR_')}
         assert len(cls.nr_by_value) == sum(1 for k in V if k.startswith('__NR_'))
-        cls.trees = {name: ast.parse((GUEST / name).read_text()) for name in ('confinement.py', 'topology.py')}
+        cls.trees = {name: ast.parse((GUEST / name).read_text())
+                     for name in ('confinement.py', 'topology.py', EVENT_PORT_FILE)}
         cls.trees[PROBE_FILE] = ast.parse(PROBE_PATH.read_text())
         cls.scoped = {name: _scoped_nodes(ast.parse((GUEST / name).read_text())) for name in GUEST_MODULES}
         cls.scoped[PROBE_FILE] = _scoped_nodes(cls.trees[PROBE_FILE])
@@ -2043,6 +2189,175 @@ class CodeBindingTests(unittest.TestCase):
                 self.assertEqual(set(literal), set(named))
                 for index, name in named.items():
                     self.assertEqual(literal[index], self.resolve_at((PROBE_FILE,) + key, name), (key, index, name))
+
+
+    # --- Stage 2 Task 3: guest/event_port.py (scan X1) ---------------------------------------------------------------
+    def event_port_module_values(self):
+        """name -> value node of every module-level assignment in event_port.py; a name bound twice fails."""
+        found = {}
+        for node in self.nodes(EVENT_PORT_FILE, '<module>', ast.Assign):
+            self.assertEqual(len(node.targets), 1, ast.unparse(node))
+            self.assertIsInstance(node.targets[0], ast.Name, ast.unparse(node))
+            self.assertNotIn(node.targets[0].id, found, node.targets[0].id)
+            found[node.targets[0].id] = node.value
+        return found
+
+    def test_event_port_syscall_sites_use_covered_numbers_and_named_arguments(self):
+        """Each syscall(...) site of guest/event_port.py is a SITE_ARGS row with a covered literal number, no int
+        literal argument, no nested int constant and exactly its EVENT_PORT_SITE_ARGUMENTS list; every name it
+        passes is a bound module constant or a parameter."""
+        found = {key: call for key, (call, _) in self.site_table().items() if key[0] == EVENT_PORT_FILE}
+        rows = {key for key in SITE_ARGS if key[0] == EVENT_PORT_FILE}
+        self.assertEqual(set(found), rows)
+        self.assertEqual(set(EVENT_PORT_SITE_ARGUMENTS), rows)
+        opaque = [ast.unparse(call.func) for call in _syscall_calls(self.trees[EVENT_PORT_FILE])
+                  if not (call.args and isinstance(call.args[0], ast.Constant) and type(call.args[0].value) is int)]
+        self.assertEqual(opaque, [])
+        for key, call in found.items():
+            with self.subTest(site=key):
+                self.assertEqual(SITE_ARGS[key][1:], ({},))
+                self.assertEqual(tuple(ast.unparse(arg) for arg in call.args[1:]), EVENT_PORT_SITE_ARGUMENTS[key])
+                self.assertEqual([_int_constants(arg) for arg in call.args[1:]], [[]] * (len(call.args) - 1))
+        self.assertEqual({sym for (fname, *_), (sym, *_) in SITE_ARGS.items() if fname == EVENT_PORT_FILE},
+                         {'__NR_socket', '__NR_bind', '__NR_setsockopt', '__NR_getsockopt', '__NR_inotify_init1',
+                          '__NR_inotify_add_watch', '__NR_sendto', '__NR_recvmsg'})
+        # P88/C10-19 and F2-F4: exactly one sendto and one recvmsg site; the socket options pass only the allowlist.
+        self.assertEqual(sorted(sym for (fname, *_), (sym, *_) in SITE_ARGS.items()
+                                if fname == EVENT_PORT_FILE and sym in ('__NR_sendto', '__NR_recvmsg')),
+                         ['__NR_recvmsg', '__NR_sendto'])
+        calls = {}
+        for qual, node in self.scoped[EVENT_PORT_FILE]:
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in ('_setsockopt', '_getsockopt')):
+                calls.setdefault((qual, node.func.attr), []).append(node)
+        got = {key: [(ast.unparse(c.args[1]), ast.unparse(c.args[2])) for c in _source_order(nodes)]
+               for key, nodes in calls.items()}
+        self.assertEqual(got, EVENT_PORT_SOCKOPT_CALLS)
+
+    def test_event_port_constants_match_named_symbols(self):
+        """Every module-level name of event_port.py is exactly one table entry: a coverage v2 OR (in source order), an
+        R13 layout literal or its computed size, a cited R13 or policy value, or a fixed structural expression.
+        The policy bounds equal the owner's own bounds in topology.py."""
+        values = self.event_port_module_values()
+        tables = (EVENT_PORT_ABI_CONSTANTS, EVENT_PORT_LAYOUT_LITERALS, EVENT_PORT_LAYOUT_SIZES,
+                  EVENT_PORT_POLICY_LITERALS, EVENT_PORT_STRUCTURAL)
+        names = [name for table in tables for name in table]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(set(values), set(names))
+        for name, symbols in EVENT_PORT_ABI_CONSTANTS.items():
+            with self.subTest(constant=name):
+                self.assertEqual(self.or_elements(values[name]), [self.covered(s) for s in symbols], name)
+        for name, layout in EVENT_PORT_LAYOUT_SIZES.items():
+            self.assertEqual(ast.unparse(values[name]), 'struct.calcsize(%s)' % layout, name)
+        for name, (value, reason) in EVENT_PORT_POLICY_LITERALS.items():
+            with self.subTest(policy=name):
+                self.assertIs(type(value), int)
+                self.assertGreater(len(reason), 30, name)
+                self.assertEqual(_eval_int(values[name]), value, name)
+                self.assertNotIn(name, self.V)
+        for name, text in EVENT_PORT_STRUCTURAL.items():
+            self.assertEqual(ast.unparse(values[name]), text, name)
+        imports = [alias.name for node in self.nodes(EVENT_PORT_FILE, '<module>', (ast.Import, ast.ImportFrom))
+                   for alias in node.names]
+        self.assertEqual(tuple(imports), EVENT_PORT_IMPORTS)
+        # The policy bounds are the owner's (topology.py): records per poll and per exchange, bytes per record, the
+        # R4 reply window; the F3 effective size is the request doubled (net/core/sock.c:957-975).
+        owner_bounds = {
+            '_POLL_RECORDS': ('BootstrapEventOwner._consume_records', 'len(records)'),
+            '_EXCHANGE_RECORDS': ('BootstrapEventOwner._audit_exchange', 'len(records)'),
+            '_RECEIVE_BYTES': ('BootstrapEventOwner._record', 'len(raw)'),
+        }
+        for name, (qual, left) in owner_bounds.items():
+            compares = [n for n in self.nodes('topology.py', qual, ast.Compare)
+                        if any(ast.unparse(part) == left for part in [n.left] + n.comparators)]
+            self.assertIn(EVENT_PORT_POLICY_LITERALS[name][0],
+                          [_eval_int(c) for n in compares for c in [n.left] + n.comparators], name)
+        window = [_eval_int(n.right) for n in self.nodes('topology.py', 'BootstrapEventOwner._verify_health_and_rules',
+                                                          ast.BinOp) if ast.unparse(n.left) == 'now']
+        self.assertIn(EVENT_PORT_POLICY_LITERALS['_REPLY_WAIT_MS'][0], window)
+        self.assertEqual(EVENT_PORT_POLICY_LITERALS['_RCVBUF_EFFECTIVE'][0],
+                         2 * EVENT_PORT_POLICY_LITERALS['_RCVBUF_REQUEST'][0])
+        self.assertEqual(EVENT_PORT_POLICY_LITERALS['_U32_MAX'][0], 2 ** 32 - 1)
+
+    def test_event_port_layout_literals_are_justified(self):
+        """R13 layouts of event_port.py: each struct format is its EVENT_PORT_LAYOUT_LITERALS literal, cited from the
+        pinned archive and equal, field by field, to the reviewed event reference v2's layout record or to the
+        probe's LAYOUT_LITERALS; the offsets follow from the formats; every struct call names a layout constant and
+        passes no int literal; the nl_groups width gives _GROUP_BITS."""
+        values = self.event_port_module_values()
+        for name, (literal, size, reason) in EVENT_PORT_LAYOUT_LITERALS.items():
+            with self.subTest(layout=name):
+                self.assertIsInstance(values[name], ast.Constant)
+                self.assertEqual(values[name].value, literal)
+                self.assertRegex(reason, r'linux-6\.8/[A-Za-z0-9_/.-]+\.h:\d+')
+                if type(literal) is str:
+                    self.assertEqual(struct.calcsize(literal), size, name)
+                else:
+                    self.assertIsNone(size, name)
+        reference = {r['id']: r['value'] for r in json.loads(EVENT_REFERENCE_V2.read_bytes())['records']}
+
+        def fields(fmt):
+            """(offset, size) of each field of a padding-free little-endian struct format."""
+            out, offset = [], 0
+            for count, code in re.findall(r'(\d*)([a-zA-Z])', fmt[1:]):
+                size = struct.calcsize('<' + count + code)
+                if code in 'sx':
+                    out.append((offset, size))
+                else:
+                    out += [(offset + i * struct.calcsize('<' + code), struct.calcsize('<' + code))
+                            for i in range(int(count or 1))]
+                offset += size
+            return out
+        for name, record in (('_SOCKADDR_NL', 'sockaddr_nl'), ('_NLMSGHDR', 'nlmsghdr'), ('_NLMSGERR', 'nlmsgerr'),
+                             ('_INOTIFY_EVENT', 'inotify_event')):
+            with self.subTest(record=record):
+                layout = [(f['offset'], f['size']) for f in reference[record] if f['size']]
+                self.assertEqual(fields(EVENT_PORT_LAYOUT_LITERALS[name][0]), layout, name)
+        names = [f['name'] for f in reference['inotify_event']]
+        self.assertEqual(names[-1], 'name')
+        self.assertEqual(reference['inotify_event'][-1]['offset'], struct.calcsize(EVENT_PORT_LAYOUT_LITERALS['_INOTIFY_EVENT'][0]))
+        groups = next(f for f in reference['sockaddr_nl'] if f['name'] == 'nl_groups')
+        self.assertEqual(EVENT_PORT_POLICY_LITERALS['_GROUP_BITS'][0], 8 * groups['size'])
+        for name in ('_IOVEC', '_USER_MSGHDR', '_MSG_IOV'):
+            self.assertEqual(EVENT_PORT_LAYOUT_LITERALS[name], LAYOUT_LITERALS[name], name)
+        self.assertEqual(EVENT_PORT_LAYOUT_LITERALS['_MSG_NAME'][0], 0)
+        self.assertEqual(EVENT_PORT_LAYOUT_LITERALS['_MSG_IOV'][0], struct.calcsize('<Qi4x'))
+        self.assertEqual(EVENT_PORT_LAYOUT_LITERALS['_IOV_BASE'][0], 0)
+        nlmsgerr = {f['name']: f for f in reference['nlmsgerr']}
+        self.assertEqual(nlmsgerr['msg']['size'], struct.calcsize(EVENT_PORT_LAYOUT_LITERALS['_NLMSGHDR'][0]))
+        formats = {name for name, (literal, *_) in EVENT_PORT_LAYOUT_LITERALS.items() if type(literal) is str}
+        struct_calls = [node for qual, node in self.scoped[EVENT_PORT_FILE] if isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == 'struct']
+        self.assertGreater(len(struct_calls), 10)
+        for call in struct_calls:
+            with self.subTest(struct_call=ast.unparse(call)):
+                self.assertIsInstance(call.args[0], ast.Name)
+                self.assertIn(call.args[0].id, formats)
+                self.assertEqual([_eval_int(a) for a in call.args[1:] if _eval_int(a) is not None], [])
+
+    def test_event_port_function_bodies_hold_only_listed_ints(self):
+        """No Linux value is spelled inside an event_port.py function: each body's int constants are exactly its
+        EVENT_PORT_BODY_INTS entry (in source order), apart from each syscall site's number, which SITE_ARGS binds; and
+        the only errno comparisons name _EAGAIN."""
+        found = {}
+        for qual, node in self.scoped[EVENT_PORT_FILE]:
+            if isinstance(node, ast.FunctionDef):
+                inner = [n for n in ast.walk(node) if n is not node and isinstance(n, ast.FunctionDef)]
+                self.assertEqual(inner, [], qual)
+                numbers = {id(call.args[0]) for call in _syscall_calls(node) if call.args}
+                ints = [n.value for n in _source_order(n for n in ast.walk(node) if isinstance(n, ast.Constant)
+                                                       and type(n.value) is int and id(n) not in numbers)]
+                if ints:
+                    found[qual if qual.endswith(node.name) else qual + '.' + node.name] = ints
+        self.assertEqual(found, EVENT_PORT_BODY_INTS)
+        compares = {}
+        for qual, node in self.scoped[EVENT_PORT_FILE]:
+            if isinstance(node, ast.Compare) and 'errno' in ast.unparse(node):
+                self.assertEqual(len(node.ops), 1, ast.unparse(node))
+                compares.setdefault(qual, []).append(
+                    (ast.unparse(node.left), type(node.ops[0]).__name__, ast.unparse(node.comparators[0])))
+        self.assertEqual(compares, EVENT_PORT_ERRNO_COMPARES)
 
 
 if __name__ == '__main__':
