@@ -1056,6 +1056,15 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
         #expect(pythonTable.map { $0.1 } == swiftTable.map { $0.rows })
         #expect(swiftTable.map { $0.role } == ["CONTROLLER","BROWSER","VERIFIER"])
         #expect(swiftTable.allSatisfy { $0.rows.isEmpty })
+        // S2-R25 (M1): the compiled table is well formed: every row's fd above 4 and at most 4095, in strictly
+        // ascending order, of a Node kind, with non-negative flags. The Python export passes the same check
+        // (confinement_test node_profile_table_problems), and the two are equal above.
+        for entry in swiftTable {
+            let fds = entry.rows.map { $0.fd }
+            #expect(fds == fds.sorted() && Set(fds).count == fds.count, "\(entry.role)")
+            #expect(entry.rows.allSatisfy { $0.fd > 4 && $0.fd <= 4095 && $0.flags >= 0
+                && BootstrapHandoff.nodeRuntimeKinds.contains($0.kind) }, "\(entry.role)")
+        }
     }
     @Test func v1_node_rows_for_unknown_kind_or_wrong_role_denied() throws {
         let rows = runtimeRows()
@@ -1093,6 +1102,44 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
         #expect(throws:VMFailure.admissionUnavailable) {
             try BootstrapHandoff.validateRoleRuntimeV1(listenerRows,originals:listenerRows,generation:1,
                                                        nodeProfiles:nodeProfiles("CONTROLLER",listener)) }
+        // S2-R25 (M1): above FD4 a Node role holds only Node kinds, whatever its table says (the guest twin's rule).
+        for (index,role) in ["CONTROLLER","BROWSER","VERIFIER"].enumerated() {
+            for extra in [(5,"NULL","9","905",2),(5,"COMMAND","9","905",0),(5,"RESULT","9","905",1)] {
+                let changed = nodeRuntimeRows(index,[extra])
+                #expect(throws:VMFailure.admissionUnavailable, "\(role) \(extra.1)") {
+                    try BootstrapHandoff.validateRoleRuntimeV1(changed,originals:changed,generation:1,
+                                                               nodeProfiles:nodeProfiles(role,[extra])) }
+            }
+        }
+    }
+    @Test func v1_node_profile_one_anon_inode_and_one_end_per_pipe_inode() throws {
+        // S2-R25 (a): every anonymous-inode Node row is Linux 6.8's one singleton anon inode. (b): a pipe inode
+        // carries at most one read row and one write row. Pairing a read row with a write row on one inode is
+        // Task 23's decision from M12 (S2-R25 (c)), so two distinct pipes stay admitted here.
+        for (index,role) in ["CONTROLLER","BROWSER","VERIFIER"].enumerated() {
+            let anon:[(Int,String,String,String,Int)] = [(5,"NODE_EPOLL","14","1",0o2000002),
+                (6,"NODE_EVENTFD","14","1",0o2004002),(7,"NODE_TIMERFD","14","1",0o2004002)]
+            let same = nodeRuntimeRows(index,anon), profiles = nodeProfiles(role,anon)
+            #expect(throws:Never.self, "\(role)") {
+                try BootstrapHandoff.validateRoleRuntimeV1(same,originals:same,generation:1,nodeProfiles:profiles) }
+            var otherInode = anon; otherInode[1].3 = "2"
+            var otherDevice = anon; otherDevice[2].2 = "15"
+            for (name,rows) in [("another inode",otherInode),("another device",otherDevice)] {
+                let changed = nodeRuntimeRows(index,rows)
+                #expect(throws:VMFailure.admissionUnavailable, "\(role) \(name)") {
+                    try BootstrapHandoff.validateRoleRuntimeV1(changed,originals:changed,generation:1,nodeProfiles:profiles) }
+            }
+            for (kind,flags) in [("NODE_PIPE_READ",0o2004000),("NODE_PIPE_WRITE",0o2004001)] {
+                let twoPipes = [(7,kind,"13","70",flags),(8,kind,"13","71",flags)], admitted = nodeRuntimeRows(index,twoPipes)
+                #expect(throws:Never.self, "\(role) \(kind) two pipes") {
+                    try BootstrapHandoff.validateRoleRuntimeV1(admitted,originals:admitted,generation:1,
+                                                               nodeProfiles:nodeProfiles(role,twoPipes)) }
+                let onePipe = [(7,kind,"13","70",flags),(8,kind,"13","70",flags)], changed = nodeRuntimeRows(index,onePipe)
+                #expect(throws:VMFailure.admissionUnavailable, "\(role) \(kind) twice on one pipe") {
+                    try BootstrapHandoff.validateRoleRuntimeV1(changed,originals:changed,generation:1,
+                                                               nodeProfiles:nodeProfiles(role,onePipe)) }
+            }
+        }
     }
     @Test func v1_node_profile_rows_exact_in_order_flags_count_and_identity_class() throws {
         let base = Self.nodeTestRows

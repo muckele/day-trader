@@ -1484,7 +1484,11 @@ def _native_observe(b,pid,launch,digest,pins,waiting,local=False,current_fds=Non
         profile=_node_profile(launch.role)
         expected.update(str(fd) for fd,_,_ in profile)
         if listed!=expected: _fail('FD_DENIED')
-        _require_node_profile(launch.role,[(fd,)+_node_runtime_row(b,base,fd)[:2] for fd,_,_ in profile])
+        observed=[(fd,)+_node_runtime_row(b,base,fd) for fd,_,_ in profile]
+        _require_node_profile(launch.role,[row[:3] for row in observed])
+        # S2-R25 (M2): before any bind, a profile pipe row is never the inherited COMMAND or RESULT pipe itself.
+        inherited=(b.os.readlink(base+'/fd/3'),b.os.readlink(base+'/fd/4')) if observed else ()
+        if any(row[1] in _NODE_PIPE_KINDS and row[5] in inherited for row in observed): _fail('FD_DENIED')
     for fd in (0,1,2):
         if b.os.readlink(base+'/fd/'+str(fd))!='/dev/null': _fail('FD_DENIED')
     links=[b.os.readlink(base+'/fd/'+str(fd)) for fd in (3,4)]
@@ -1572,6 +1576,8 @@ _SHARED_IDENTITY_CLASSES=MappingProxyType(dict(
     {kind:'SELECTOR' for kind in _SELECTOR_KINDS},
     NODE_EPOLL='ANON_INODE',NODE_EVENTFD='ANON_INODE',NODE_SIGNALFD='ANON_INODE',NODE_TIMERFD='ANON_INODE',
     NODE_PIPE_READ='PIPE',NODE_PIPE_WRITE='PIPE'))
+# S2-R25 (b), (M2): a Node pipe end's two kinds.
+_NODE_PIPE_KINDS=frozenset(('NODE_PIPE_READ','NODE_PIPE_WRITE'))
 # R13 kernel text formats: the /proc/<pid>/fd/N link of each anonymous-inode Node kind. fs/anon_inodes.c:33-37 prints
 # 'anon_inode:%s' of the name passed at fs/eventpoll.c:2055, fs/eventfd.c:406, fs/signalfd.c:278, fs/timerfd.c:446.
 _NODE_RUNTIME_LINKS={'anon_inode:[eventpoll]':'NODE_EPOLL','anon_inode:[eventfd]':'NODE_EVENTFD',
@@ -1592,12 +1598,13 @@ def _node_runtime_kind(link,flags):
 
 
 def _node_runtime_row(b,base,fd):
-    """(kind, flags, device, inode) of descriptor FD of the process whose /proc directory is BASE, from its link,
-    its fdinfo and its own stat, never a fstat in this process."""
+    """(kind, flags, device, inode, link) of descriptor FD of the process whose /proc directory is BASE, from its
+    link, its fdinfo and its own stat, never a fstat in this process."""
     path=base+'/fd/'+str(fd)
     flags,_=fdinfo_facts(b.read_file(base+'/fdinfo/'+str(fd),4096))
     metadata=b.os.stat(path)
-    return _node_runtime_kind(b.os.readlink(path),flags),flags,str(metadata.st_dev),str(metadata.st_ino)
+    link=b.os.readlink(path)
+    return _node_runtime_kind(link,flags),flags,str(metadata.st_dev),str(metadata.st_ino),link
 
 
 def _node_profile(role):
@@ -1698,6 +1705,8 @@ def runtime_rows(value,role,lifecycle,*,_allow_proxy_pre_listener=False):
     if role=='PROXY':
         if any(row['kind'] not in _PROXY_RUNTIME_KINDS for row in above): _fail('FD_DENIED')
     else:
+        # S2-R25 (M1): only Node kinds, whatever the table says, as the host twin requires.
+        if any(row['kind'] not in NODE_RUNTIME_KINDS for row in above): _fail('FD_DENIED')
         _require_node_profile(role,[(row['fd'],row['kind'],row['flags']) for row in above])
     if role=='PROXY':
         counts={kind:sum(row['kind']==kind for row in value['currentFDs'])
@@ -1724,6 +1733,15 @@ def runtime_rows(value,role,lifecycle,*,_allow_proxy_pre_listener=False):
                 and shared.setdefault((row['device'],row['inode']),identity_class)!=identity_class):
             _fail('FD_DENIED')
     if len(set(plain))!=len(plain) or set(shared)&set(plain): _fail('FD_DENIED')
+    # S2-R25 (a): every anonymous-inode Node row is the one singleton anon inode, so they all
+    # share one identity. (b): a pipe has one read end and one write end, so a pipe inode
+    # carries at most one NODE_PIPE_READ row and one NODE_PIPE_WRITE row.
+    if len({(row['device'],row['inode']) for row in value['currentFDs']
+            if _SHARED_IDENTITY_CLASSES.get(row['kind'])=='ANON_INODE'})>1:
+        _fail('FD_DENIED')
+    ends=[(row['device'],row['inode'],row['kind']) for row in value['currentFDs']
+          if row['kind'] in _NODE_PIPE_KINDS]
+    if len(set(ends))!=len(ends): _fail('FD_DENIED')
     return {key:([dict(row) for row in value[key]] if key=='currentFDs'
                  else list(value[key]) if key=='inheritedFDs' else value[key])
             for key in ('role','childId','pipeId','lifecycle','inheritedFDs','currentFDs')}
@@ -1913,7 +1931,7 @@ class _KernelPortCore:
             flags=int(next(x.split()[1] for x in info.splitlines() if x.startswith('flags:')),8)
             rows.append(dict(fd=fd,kind='NULL' if fd<3 else 'COMMAND' if fd==3 else 'RESULT',device=str(metadata.st_dev),inode=str(metadata.st_ino),flags=flags,ownerId=secrets.token_hex(16),acquiredGeneration=1))
         for fd,_,_ in _node_profile(handoff.launch.role):
-            kind,flags,device,inode=_node_runtime_row(self.b,'/proc/'+str(handoff.attestation.pid),fd)
+            kind,flags,device,inode,_=_node_runtime_row(self.b,'/proc/'+str(handoff.attestation.pid),fd)
             rows.append(dict(fd=fd,kind=kind,device=device,inode=inode,flags=flags,ownerId=secrets.token_hex(16),acquiredGeneration=1))
         _require_node_profile(handoff.launch.role,[(row['fd'],row['kind'],row['flags']) for row in rows[5:]])
         self._runtime_owners[id(handoff)]=dict(handoff=handoff,owner=runtime_owner,lifecycle=lifecycle,childId=child_id,pipeId=pipe_id,rows=rows,targets={},facts=_ownership_facts(handoff._owned))

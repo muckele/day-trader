@@ -481,6 +481,26 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
     - the kind comes from the `/proc/<pid>/fd/N` link plus the fdinfo flags.
   - **Rule.** A Node role's rows above fd 4 must equal its profile exactly: order, flags and count. Node kinds are never admitted for PROXY. The host table is compiled Swift, checked against the Python export (`NODE_PROFILE_INPUT`) in a test (S2-R1, scan X35).
   - **Phase 1.** Profiles are empty, so they fail closed exactly as today.
+  - **Identity classes (ruling S2-R25, Task 7 review I1, M1, M2).** These rules decide which `(device, inode)` values a pinned `(fd, kind, flags)` row admits. Both twins apply them: `runtime_rows` in `guest/confinement.py`, and `validateRoleRuntimeV1` in `VMHost.swift`.
+    - **Rule.**
+      - From FD3 on, a unique identity (a pipe or a socket, FD3 and FD4 included) never repeats, and no shared-identity row aliases one.
+      - A shared identity repeats only within its class: SELECTOR (PROXY's epoll selectors, unchanged), ANON_INODE (`NODE_EPOLL`, `NODE_EVENTFD`, `NODE_SIGNALFD`, `NODE_TIMERFD`) or PIPE (`NODE_PIPE_READ`, `NODE_PIPE_WRITE`).
+      - (a) All of a role's ANON_INODE rows share one identity. In linux-6.8, `anon_inode_getfile`/`anon_inode_getfd` give each of these kinds the one singleton anon inode (`fs/anon_inodes.c:97`, `:147`, `:237`).
+      - (b) A pipe inode carries at most one `NODE_PIPE_READ` row and one `NODE_PIPE_WRITE` row, because a pipe has one read end and one write end (`fs/pipe.c:947-958`).
+      - (M1) Above FD4, a Node role holds only Node kinds, whatever its table says. A table row is well formed only as `(int fd above 4, kind in NODE_RUNTIME_KINDS, int flags)`, in strictly ascending fd order. A test checks the Python table, and the export comparison checks the compiled Swift table.
+      - (M2) On the unbound attestation (the `start_roles` and `audit` checks, before any bind), a profile pipe row whose `/proc/<pid>/fd/N` link equals FD3's or FD4's link is `FD_DENIED`.
+    - **Inert while profiles are empty.** No Node row passes either validator, so none of these rules is ever reached by an admitted record.
+    - **P15.**
+      - For any record without a Node kind, the guest identity check is the old one: the unique set is unchanged, and the shared set holds only selectors, as before.
+      - With empty profiles, a Node kind is refused before any identity rule applies:
+        - below FD5, by the fixed kinds;
+        - above FD4 in a Node role, by the profile equality or the WAITING count;
+        - in PROXY, by PROXY's own kinds.
+      - On the host, a Node row can only join the collected rows, and the compiled empty table refuses any non-empty set.
+      - The Task 7 review ran a 600,000-record differential over the guest twin and found 0 weakenings.
+      - (a), (b), M1 and M2 only refuse more.
+    - **Code change.** A wire record carrying a `NODE_*` kind at WAITING, under an empty profile, is now `NATIVE_CURRENT_INVENTORY_UNAVAILABLE`. It was `FD_DENIED` because the kind was unknown; now the kind is known and the WAITING count rule fires first. The outcome is unchanged (refused), and the host refuses the same rows. This matches this clause's own "extras are `NATIVE_CURRENT_INVENTORY_UNAVAILABLE`".
+    - **Task 23 obligation, (c) pipe pairing.** Task 23 decides from M12 data, with the owner, whether only same-inode READ/WRITE pairs (self-pipes) are admitted. The `(fd, kind, flags)` shape cannot express that pairing. Until then, a pinned `NODE_PIPE_READ` row admits the read end of any pipe that passes (b) and the alias rules, including one whose write end another process holds. The owner sees this when approving profiles.
   - **Measurement:** each role's set at WAITING (M12, through S11's observation hook), on **at least two boots**. If two boots differ, Stage 2 stops for the owner.
   - **Amendment.** Task 23 then amends this contract with exact per-role profiles. The owner approves each one, because it admits something today's code refuses.
   - **Threads before WAITING.** Every Node role creates all its threads before WAITING. The controller, the verifier and the browser worker each warm the libuv pool with four concurrent `fs.promises.stat('/proc/self')` calls before writing `WAITING` (the worker under S2-R1, scan X20), so no thread creation follows install (C10-38). The no-fork rule is in S2. M13 measures role start times, and M21 the forks from the threaded bootstrap.
@@ -690,6 +710,7 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
 | S2-R22 | Task 5 concern C3: the kernel fragment adds `CONFIG_SWAP=y` with no swap device configured (`swapon` needs `CAP_SYS_ADMIN`, which no role holds), so `/proc/swaps` exists and the unchanged no-swap checks can pass; neither check accepts a missing file. Task 18 carries it. | S5 |
 | S2-R23 | Task 5 review I1, M1, M2, M4, M5 and M6: the gated storage qualification takes the storage module from the harness confinement (`port.storage is topology._CONFINEMENT.storage`) and loads none, with an offline wiring test; S6 names the two facts the observer does not observe (`save_restore`, host authority; `hibernation`, a swsusp proxy whose authority is `CONFIG_HIBERNATION` unset); `HIBERNATION` joins S5's not-set list (a tightening); the gated unreadable-directory case lists that directory through the native port; the port contract says chmod is natively `fchmodat2` with `AT_EMPTY_PATH`; over the sealed bindings the cleanup frame's `policyDigest` must equal `NATIVE_POLICY`'s (a tightening). Review M3 (the manifest's `tmpfsInodes` equal to 4096) is carried to Tasks 11 and 18. | S5, S6 |
 | S2-R24 | Task 6 review I1: `NativeGuestDeviceSource` attests `VIRTIO_BLOCK_READ_ONLY` only when the `virtio_blk` device holds exactly one `vd[a-z]+` disk whose `ro` attribute reads exactly `1\n`, opened with the port's flags and read through its bounded reader; anything else is `DEVICE_DENIED`. It is the device source's one read beyond `NATIVE_OBSERVATION_PATHS` (not added to that position-indexed tuple). M20 records `ro`; `ro` reading 0 at measurement is an owner stop, never a reason to drop the check. A tightening. | S6, Appendix A |
+| S2-R25 | Task 7 review I1, M1 and M2. S10 records the Node identity-class rule: inert while profiles are empty, its P15 analysis, and the WAITING code change (`FD_DENIED` → `NATIVE_CURRENT_INVENTORY_UNAVAILABLE` for `NODE_*` rows under an empty profile). It is tightened now on both twins: (a) all anonymous-inode Node rows share one identity; (b) at most one read row and one write row per pipe inode; (M1) a Node role holds only Node kinds above FD4, and the table is checked to be well formed; (M2) the unbound attestation refuses a profile pipe row whose link equals FD3's or FD4's. (c) Pipe pairing (self-pipes only) is decided in Task 23 from M12 data, with the owner. | S10 |
 
 ## Scope and no-weakening
 

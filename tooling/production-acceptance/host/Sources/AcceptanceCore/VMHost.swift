@@ -438,12 +438,11 @@ enum BootstrapHandoff {
     static let nodeRuntimeKinds = ["NODE_EPOLL","NODE_EVENTFD","NODE_PIPE_READ","NODE_PIPE_WRITE","NODE_SIGNALFD","NODE_TIMERFD"]
     static let nodeRuntimeProfiles:[(role:String,rows:[NodeRuntimeRow])] = [
         (role:"CONTROLLER",rows:[]),(role:"BROWSER",rows:[]),(role:"VERIFIER",rows:[])]
-    // A Node row's device:inode may repeat only within its class: every anonymous-inode Node kind is the one
-    // singleton anon inode (linux-6.8 fs/anon_inodes.c:97, :147, :237), and a pipe's two ends are one inode
-    // (fs/pipe.c:947-958). It never aliases an inherited pipe.
-    private static let nodeIdentityClasses = [
-        "NODE_EPOLL":"ANON_INODE","NODE_EVENTFD":"ANON_INODE","NODE_SIGNALFD":"ANON_INODE","NODE_TIMERFD":"ANON_INODE",
-        "NODE_PIPE_READ":"PIPE","NODE_PIPE_WRITE":"PIPE"]
+    // Contract S10, ruling S2-R25: a Node row never aliases an inherited pipe, and its device:inode repeats only
+    // within its class. Every anonymous-inode Node row is the one singleton anon inode (linux-6.8
+    // fs/anon_inodes.c:97, :147, :237), so all of a role's such rows share one identity (a); a pipe has one read end
+    // and one write end (fs/pipe.c:947-958), so a pipe inode carries at most one row of each pipe kind (b).
+    private static let nodePipeKinds:Set<String> = ["NODE_PIPE_READ","NODE_PIPE_WRITE"]
     // Pure v2 evidence comparison, not an authority constructor. `originals` must
     // come from the composition's retained original observer/serving owners. The
     // native composition constructor remains unavailable; literal test rows do
@@ -481,6 +480,7 @@ enum BootstrapHandoff {
             guard current.count >= 5, current.count <= 55 else { throw VMFailure.admissionUnavailable }
             var previous = -1, owners = Set<String>(), counts:[String:Int] = [:], runtimeIdentities = Set<String>()
             var selectorIdentities = Set<String>(), nodeRows:[NodeRuntimeRow] = [], nodeIdentities:[String:String] = [:]
+            var anonIdentity:String? = nil, pipeEnds = Set<String>()
             for (offset,rawFD) in current.enumerated() {
                 let fd = try object(rawFD), kind = try string(fd["kind"]), owner = try string(fd["ownerId"])
                 guard Set(fd.keys) == ["fd","kind","device","inode","flags","ownerId","acquiredGeneration"],
@@ -496,10 +496,18 @@ enum BootstrapHandoff {
                     }
                 } else if role != "PROXY" {
                     // S10: above FD4 a Node role holds its profile's rows, collected here and compared with
-                    // the profile, in FD order, after this loop. Never a PROXY kind or an unknown kind.
+                    // the profile, in FD order, after this loop. Only Node kinds, whatever the table says (S2-R25 M1).
+                    guard nodeRuntimeKinds.contains(kind) else { throw VMFailure.admissionUnavailable }
                     let identity = "\(fd["device"]!):\(fd["inode"]!)"
-                    guard let identityClass = nodeIdentityClasses[kind], !runtimeIdentities.contains(identity),
+                    let identityClass = nodePipeKinds.contains(kind) ? "PIPE":"ANON_INODE"
+                    guard !runtimeIdentities.contains(identity),
                           nodeIdentities[identity,default:identityClass] == identityClass else { throw VMFailure.admissionUnavailable }
+                    if identityClass == "ANON_INODE" {
+                        guard anonIdentity == nil || anonIdentity == identity else { throw VMFailure.admissionUnavailable }
+                        anonIdentity = identity
+                    } else {
+                        guard pipeEnds.insert("\(identity) \(kind)").inserted else { throw VMFailure.admissionUnavailable }
+                    }
                     nodeIdentities[identity] = identityClass
                     nodeRows.append(NodeRuntimeRow(fd:number,kind:kind,flags:exactInteger(fd["flags"])!))
                 } else {

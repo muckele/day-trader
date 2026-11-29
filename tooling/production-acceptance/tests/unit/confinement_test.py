@@ -2787,6 +2787,31 @@ def proxy_row_with_kind(kind):
     return node_wire_record('PROXY', ((6, kind, '14', '1', 0o2000002),))
 
 
+def node_profile_table_problems(table):
+    """S2-R25 (M1): every reason TABLE is not a well-formed S10 profile table. Well formed: a MappingProxyType over
+    exactly the three Node roles, each a tuple of (int fd above 4 and at most 4095, kind in NODE_RUNTIME_KINDS,
+    non-negative int flags) tuples, in strictly ascending fd order (so no fd twice)."""
+    problems = []
+    if type(table) is not types.MappingProxyType:
+        problems.append('not a MappingProxyType')
+    if set(table) != set(NODE_ROLES):
+        problems.append('roles %r' % sorted(table))
+    for role, rows in table.items():
+        if type(rows) is not tuple:
+            problems.append('%s rows are not a tuple' % role)
+            continue
+        fds = []
+        for row in rows:
+            if (type(row) is not tuple or len(row) != 3 or type(row[0]) is not int or not 4 < row[0] <= 4095
+                    or row[1] not in c.NODE_RUNTIME_KINDS or type(row[2]) is not int or row[2] < 0):
+                problems.append('%s row %r' % (role, row))
+            else:
+                fds.append(row[0])
+        if fds != sorted(set(fds)):
+            problems.append('%s fds are not strictly ascending' % role)
+    return problems
+
+
 class NodeRuntimeProfileTests(unittest.TestCase):
     """Stage 2 Task 7: the S10 Node role descriptor profiles (S2-D11 A), all empty in Phase 1.
 
@@ -2950,14 +2975,101 @@ class NodeRuntimeProfileTests(unittest.TestCase):
         # PROXY's selector rule is unchanged: selectors share only with selectors.
         self.assertEqual(c._SELECTOR_KINDS, frozenset(('PROXY_STOP_SELECTOR', 'PROXY_CONNECT_SELECTOR')))
 
+    def test_node_anonymous_rows_share_the_one_anon_inode(self):
+        # S2-R25 (a): Linux 6.8 gives every anonymous-inode Node kind the one singleton anon inode
+        # (fs/anon_inodes.c:97, :147, :237), so all of a role's anonymous-inode rows share one identity.
+        profile = ((5, 'NODE_EPOLL', 0o2000002), (6, 'NODE_EVENTFD', 0o2004002), (7, 'NODE_TIMERFD', 0o2004002))
+        same = ((5, 'NODE_EPOLL', '14', '1', 0o2000002), (6, 'NODE_EVENTFD', '14', '1', 0o2004002),
+                (7, 'NODE_TIMERFD', '14', '1', 0o2004002))
+        observed = {5: ('anon_inode:[eventpoll]', 14, 1, 0o2000002), 6: ('anon_inode:[eventfd]', 14, 1, 0o2004002),
+                    7: ('anon_inode:[timerfd]', 14, 1, 0o2004002)}
+        for role in NODE_ROLES:
+            with node_test_profile(**{role: profile}):
+                wire = node_wire_record(role, same)
+                self.assertEqual(self.wire_admitted(wire), wire)
+                self.assertEqual(len(self.admitted(observed, role=role)['currentFDs']), 8)
+                for name, index, identity in (('another inode', 1, ('14', '2')), ('another device', 2, ('15', '1'))):
+                    rows = list(same)
+                    rows[index] = rows[index][:2] + identity + rows[index][4:]
+                    with self.subTest(role=role, case=name):
+                        wire = node_wire_record(role, rows)
+                        self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$', c.runtime_rows, wire, role,
+                                               wire['lifecycle'])
+                with self.subTest(role=role, case='observed on another inode'):
+                    self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$', observe_role_runtime,
+                                           {**observed, 6: ('anon_inode:[eventfd]', 14, 2, 0o2004002)}, role=role)
+
+    def test_node_pipe_inode_has_at_most_one_read_and_one_write_row(self):
+        # S2-R25 (b): a pipe has one read end and one write end (fs/pipe.c:947-958), so a pipe inode carries at most
+        # one NODE_PIPE_READ row and one NODE_PIPE_WRITE row. Whether a read row must pair with a write row on the
+        # same inode (a self-pipe) is Task 23's decision from M12 (S2-R25 (c)), so two pipes stay admitted here.
+        for role in NODE_ROLES:
+            for kind, flags in (('NODE_PIPE_READ', 0o2004000), ('NODE_PIPE_WRITE', 0o2004001)):
+                with self.subTest(role=role, kind=kind), \
+                        node_test_profile(**{role: ((7, kind, flags), (8, kind, flags))}):
+                    wire = node_wire_record(role, ((7, kind, '13', '70', flags), (8, kind, '13', '71', flags)))
+                    self.assertEqual(self.wire_admitted(wire), wire)
+                    wire = node_wire_record(role, ((7, kind, '13', '70', flags), (8, kind, '13', '70', flags)))
+                    self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$', c.runtime_rows, wire, role,
+                                           wire['lifecycle'])
+                    self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$', observe_role_runtime,
+                                           {7: ('pipe:[70]', 13, 70, flags), 8: ('pipe:[70]', 13, 70, flags)},
+                                           role=role)
+
+    def test_node_rows_above_fd4_are_node_kinds_whatever_the_table_says(self):
+        # S2-R25 (M1): a malformed table admits no other kind above FD4, as the host twin refuses the same rows.
+        for kind, device, inode, flags in (('NULL', '1', '905', 2), ('COMMAND', '1', '905', 0),
+                                           ('RESULT', '1', '905', 1), ('PROXY_LISTENER', '9', '905', 2)):
+            for role in NODE_ROLES:
+                with self.subTest(kind=kind, role=role), node_test_profile(**{role: ((5, kind, flags),)}):
+                    wire = node_wire_record(role, ((5, kind, device, inode, flags),))
+                    self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$', c.runtime_rows, wire, role,
+                                           wire['lifecycle'])
+
+    def test_node_profile_table_is_well_formed(self):
+        # S2-R25 (M1): the module's table, and the checker's own reach over each malformation.
+        self.assertEqual(node_profile_table_problems(c.NODE_RUNTIME_PROFILES), [])
+        good = ((5, 'NODE_EPOLL', 0o2000002), (6, 'NODE_EVENTFD', 0o2004002))
+        self.assertEqual(node_profile_table_problems(
+            types.MappingProxyType(dict(c.NODE_RUNTIME_PROFILES, CONTROLLER=good))), [])
+        for name, rows in (('fd 4', ((4, 'NODE_EPOLL', 2),)), ('fd 4096', ((4096, 'NODE_EPOLL', 2),)),
+                           ('non-Node kind', ((5, 'NULL', 2),)), ('unknown kind', ((5, 'NODE_INOTIFY', 2),)),
+                           ('bool flags', ((5, 'NODE_EPOLL', True),)), ('negative flags', ((5, 'NODE_EPOLL', -1),)),
+                           ('bool fd', ((True, 'NODE_EPOLL', 2),)), ('string fd', (('5', 'NODE_EPOLL', 2),)),
+                           ('unordered', (good[1], good[0])), ('duplicate fd', ((5, 'NODE_EPOLL', 2), (5, 'NODE_EVENTFD', 2))),
+                           ('list row', ([5, 'NODE_EPOLL', 2],)), ('short row', ((5, 'NODE_EPOLL'),)), ('list rows', list(good))):
+            with self.subTest(malformed=name):
+                self.assertNotEqual(node_profile_table_problems(
+                    types.MappingProxyType(dict(c.NODE_RUNTIME_PROFILES, CONTROLLER=rows))), [])
+        with self.subTest(malformed='PROXY entry'):
+            self.assertNotEqual(node_profile_table_problems(
+                types.MappingProxyType(dict(c.NODE_RUNTIME_PROFILES, PROXY=()))), [])
+        with self.subTest(malformed='plain dict'):
+            self.assertNotEqual(node_profile_table_problems(dict(c.NODE_RUNTIME_PROFILES)), [])
+
+    def test_node_profile_pipe_row_is_never_an_inherited_pipe_unbound(self):
+        # S2-R25 (M2): on the unbound attestation alone (start_roles, audit), before any bind re-checks it, a profile
+        # pipe row whose /proc/<pid>/fd/N link equals FD3's or FD4's is refused.
+        for role in ('CONTROLLER', 'VERIFIER'):
+            with node_test_profile(**{role: NODE_TEST_PROFILE}):
+                self.assertIs(node_unbound_attestation(NODE_PROFILED, role=role)['waiting'], True)
+                for name, fd, row in (('read row is the COMMAND pipe', 7, ('pipe:[30]', 13, 30, 0o2004000)),
+                                      ('write row is the RESULT pipe', 8, ('pipe:[40]', 13, 40, 0o2004001)),
+                                      ('read row is the RESULT pipe', 7, ('pipe:[40]', 13, 40, 0o2004000))):
+                    with self.subTest(role=role, case=name):
+                        self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$', node_unbound_attestation,
+                                               {**NODE_PROFILED, fd: row}, role=role)
+
     def test_node_profile_exchange_is_created_only_when_explicitly_requested(self):
         target = os.environ.get('NODE_PROFILE_EXCHANGE')
         if target is None:
             return
         self.assertFalse(Path(target).exists(), 'exchange must start absent')
         self.assertTrue(hasattr(c, 'NODE_RUNTIME_PROFILES'), 'no Node profile table to export')
-        # The module's own table, never a test profile (P3); a key outside the three Node roles fails the export.
+        # The module's own table, never a test profile (P3); a key outside the three Node roles fails the export, and
+        # so does any malformed row (S2-R25 M1).
         self.assertEqual(set(c.NODE_RUNTIME_PROFILES), set(NODE_ROLES))
+        self.assertEqual(node_profile_table_problems(c.NODE_RUNTIME_PROFILES), [])
         value = dict(version=1, kinds=list(c.NODE_RUNTIME_KINDS),
                      profiles=[dict(role=role, rows=[dict(fd=fd, kind=kind, flags=flags)
                                                      for fd, kind, flags in c.NODE_RUNTIME_PROFILES[role]])
