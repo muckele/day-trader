@@ -18,10 +18,11 @@ over the sealed LinuxBindings of the confinement module that loaded this instanc
 Filesystem port contract (descriptor-relative, run as the role's UID; NativeStoragePort is the native one):
 open_root(path) -> (parent_fd, root_fd, name); stat(fd) is fstat; stat_child(fd, name) is fstatat with
 AT_SYMLINK_NOFOLLOW; list_names(fd); open_directory(fd, name, expected) is openat with O_DIRECTORY|O_NOFOLLOW and
-must open exactly EXPECTED; open_file(fd, name, expected) likewise with O_NOFOLLOW; readable(fd); chmod(fd, mode) is
-fchmod on that same descriptor, never a path; unlink(fd, name, expected) is unlinkat without AT_REMOVEDIR, which
-removes a symlink itself and never its target; remove_directory(fd, name, expected) is unlinkat with AT_REMOVEDIR;
-close(fd). Sockets, FIFOs and other non-regular nodes are kind OTHER.
+must open exactly EXPECTED; open_file(fd, name, expected) likewise with O_NOFOLLOW; readable(fd); chmod(fd, mode)
+changes that same descriptor's node, never a path (fchmod, or natively fchmodat2(fd, "", mode, AT_EMPTY_PATH), which
+also serves an O_PATH descriptor); unlink(fd, name, expected) is unlinkat without AT_REMOVEDIR, which removes a
+symlink itself and never its target; remove_directory(fd, name, expected) is unlinkat with AT_REMOVEDIR; close(fd).
+Sockets, FIFOs and other non-regular nodes are kind OTHER.
 """
 from dataclasses import dataclass, field
 import hashlib
@@ -649,7 +650,8 @@ def _walk_entry(filesystem, directory_fd, raw_name, uid, device, depth, budget, 
             if not _same_node(entry, opened):
                 return False
             if opened.mode & 0o700 != 0o700:
-                # The role's own directory, through the descriptor just opened, never a path (fchmod).
+                # The role's own directory, through the descriptor just opened, never a path (fchmod, or natively
+                # fchmodat2 with AT_EMPTY_PATH on that descriptor, O_PATH included).
                 filesystem.chmod(descriptor, opened.mode | 0o700)
             emptied = _walk(filesystem, descriptor, uid, device, depth + 1, budget, remove, totals)
         finally:

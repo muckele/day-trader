@@ -1891,7 +1891,9 @@ class ConfinementTests(unittest.TestCase):
         return c.OfflineKernelPort(b),c.prepare_role('BROWSER',c.RoleConfig(self.config(),c.role_fds('BROWSER',RUN))),seen
     def test_child_port_uid_is_observed_and_native_storage_port_is_gated(self):
         # P17: storage keeps its own copy of the role list and never imports confinement; the child port reports
-        # the UID Linux shows for it; the native storage port stays unavailable until Stage 2 qualifies one.
+        # the UID Linux shows for it; over any bindings but the sealed LinuxBindings no native storage port exists
+        # (NATIVE_STORAGE_PORT_UNAVAILABLE). Stage 2 Task 5 builds one only over those (storage_test.py
+        # NativeStoragePortTests).
         self.assertTrue(hasattr(c,'storage'),'confinement has no storage module')
         self.assertEqual(dict(c.storage.UIDS),dict(c.UIDS))
         self.assertEqual(dict(c.storage.ROLE_SCOPES),{role:('/run/acceptance/'+role.lower(),'/tmp','/var','/dev/shm',
@@ -2010,6 +2012,34 @@ class ConfinementTests(unittest.TestCase):
                 # P16: the bootstrap never unmounts (nor makes any raw syscall); teardown reclaimed /dev/shm.
                 self.assertEqual([e for e in b.calls if type(e[0]) is int],[])
         self.assertEqual(k.crash_summary(),c.storage.CrashAggregate('a'*64,0,0,0,0,False))
+    def test_native_storage_cleanup_frame_requires_the_native_policy_digest(self):
+        # S2-R23 (Task 5 review M6): over the sealed LinuxBindings the cleanup child's policy is storage.NATIVE_POLICY,
+        # so the bootstrap refuses any other policyDigest in its frame (FRAME_DENIED: the child is stopped, nothing is
+        # recorded, the result is incomplete). The offline path keeps its own policy digest (the test above).
+        class NativePolicyView(StorageView):
+            def policy(self): return c.storage.NATIVE_POLICY
+        identity=c.GuestRuntimeIdentity(c.ProgramPin(c.PYTHON,'a'*64),
+                                        c.ProgramPin('/usr/lib/aarch64-linux-gnu/libc.so.6','b'*64),'c'*64)
+        def native(k,b):
+            sealed=c.LinuxBindings.__new__(c.LinuxBindings)
+            sealed._runtime=c._ValidatedRuntime(identity,c._NATIVE_SEAL); sealed.os=b.os
+            k.b=sealed
+            return k
+        for name,view,expected in (
+                ('another policy digest',None,c.storage.CleanupResult(False,False,'CLEANUP_INCOMPLETE')),
+                ('the native policy digest',NativePolicyView,c.storage.CleanupResult(True,False,'COMPLETE'))):
+            with self.subTest(frame=name):
+                k,b,log,launches,children=self.cleanup_port(view=view)
+                native(k,b)
+                self.assertTrue(c._native_storage_bindings(k.b))
+                self.assertEqual(k.run_storage_cleanup('BROWSER',launches['BROWSER'],budget=self.budget),expected)
+                if expected.code=='COMPLETE':
+                    self.assertEqual(k._crash_aggregates['BROWSER'].policy_digest,
+                                     c.storage.NATIVE_POLICY.policy_digest)
+                    self.assertNotIn(('stop',401),log)
+                else:
+                    self.assertNotIn('BROWSER',k._crash_aggregates)
+                    self.assertIn(('stop',401),log)
     # --- P67 (C1): every cleanup wait is clamped to the run's one shared cleanup budget --------------------------------
     def test_storage_cleanup_normal_child_completes_well_inside_the_shared_budget(self):
         # A normal child completes, and every wait it was given is the shared end's remainder, never a fixed 30 s:

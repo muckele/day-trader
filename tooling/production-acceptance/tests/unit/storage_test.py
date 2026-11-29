@@ -10,6 +10,7 @@ run directory share the bounded /run tmpfs (device 7), /dev/shm is the role's ow
 /run/acceptance/crash its subdirectory of the 1 MiB crash tmpfs (device 8). The kernel port reports the UID the
 port runs as (P17) and the role's own mounts.
 """
+import ast
 import dataclasses
 import errno
 import hashlib
@@ -1175,23 +1176,52 @@ class LinuxView:
         return self.files[path].encode('ascii')
 
 
-def sealed(view, *, runtime=True, seal=None, kind=None):
-    """LinuxBindings over VIEW, forged with confinement's private seals (test-only), or an unsealed variant."""
-    identity = confinement.GuestRuntimeIdentity(
-        confinement.ProgramPin(confinement.PYTHON, 'a' * 64),
-        confinement.ProgramPin('/usr/lib/aarch64-linux-gnu/libc.so.6', 'b' * 64), 'c' * 64)
-    cls = kind or confinement.LinuxBindings
+def sealed(view, *, runtime=True, seal=None, kind=None, module=None):
+    """LinuxBindings over VIEW, forged with a confinement module's private seals (test-only; MODULE defaults to this
+    file's confinement instance), or an unsealed variant."""
+    c = module or confinement
+    identity = c.GuestRuntimeIdentity(c.ProgramPin(c.PYTHON, 'a' * 64),
+                                      c.ProgramPin('/usr/lib/aarch64-linux-gnu/libc.so.6', 'b' * 64), 'c' * 64)
+    cls = kind or c.LinuxBindings
     bindings = cls.__new__(cls)
     if runtime:
-        bindings._runtime = confinement._ValidatedRuntime(identity, confinement._NATIVE_SEAL if seal is None else seal)
+        bindings._runtime = c._ValidatedRuntime(identity, c._NATIVE_SEAL if seal is None else seal)
     bindings.os, bindings.syscall, bindings.read_file = view.os, view.syscall, view.read_file
     return bindings
 
 
-def native_child(view, bindings=None):
+def native_child(view, bindings=None, module=None):
     """The role's NativeChildPort over VIEW's sealed bindings; its storage side needs only the launch role and UID."""
+    c = module or confinement
     launch = types.SimpleNamespace(role=view.role, uid=view.uid)
-    return confinement.NativeChildPort(bindings or sealed(view), launch, {})
+    return c.NativeChildPort(bindings or sealed(view, module=c), launch, {})
+
+
+class GatedHarness:
+    """The trusted native harness tests/guest/storage_test.py expects, over LinuxView doubles of each role's view, and
+    over the given confinement module (the gated test's topology._CONFINEMENT): fixture() returns that instance's
+    NATIVE_POLICY, its NativeStoragePort and the role's NativeChildPort. Only the fixtures the wiring test drives
+    exist. Nothing here is native evidence."""
+    def __init__(self, module):
+        self.module, self.storage, self.views = module, module.storage, {}
+
+    def fixture(self, role, name):
+        view = self.views[role] = LinuxView(role)
+        if name == 'cleanup_unreadable_directory':
+            view.place('/run/acceptance/' + role.lower() + '/.state', LinuxNode(
+                'DIRECTORY', 0o000, view.uid, RUN_TMPFS, children={
+                    'Lock': LinuxNode('FILE', 0o600, view.uid, RUN_TMPFS, size=3, blocks=8)}))
+        elif name != 'readonly_base_all_writable_tmpfs_no_swap':
+            raise AssertionError(('fixture not offered offline', name))
+        child = native_child(view, module=self.module)
+        policy, filesystem = child.storage_ports()
+        return policy, filesystem, child
+
+    def assert_no_content_open(self, role):
+        pass
+
+    def assert_owned_only(self, role):
+        pass
 
 
 class NativeStoragePortTests(unittest.TestCase):
@@ -1467,6 +1497,53 @@ class NativeStoragePortTests(unittest.TestCase):
         port.close(root); port.close(parent)
         with self.assertRaises(OSError): port.open_root('/run/acceptance/browser')
         self.assertEqual(view.fds, {})
+
+    def test_gated_native_qualification_uses_the_confinement_sealed_storage_instance(self):
+        """S2-R23 (review I1): the gated tests/guest/storage_test.py loads no storage module of its own. It refuses a
+        port naming any storage instance but its topology confinement's, and calls only that instance, so the sealed
+        NativeStoragePort, NATIVE_POLICY and the observed state admit, and the C10-67 case runs end to end. A
+        regression to a standalone load fails here: that instance's _policy refuses the sealed instance's policy."""
+        self.need_native()
+        path = ROOT / 'tests/guest/storage_test.py'
+        spec = importlib.util.spec_from_file_location('task5_gated_storage_wiring', path)
+        gated = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = gated
+        spec.loader.exec_module(gated)
+        sealed_module, Tests = gated.topology._CONFINEMENT, gated.StorageGuestTests
+        self.assertFalse(hasattr(gated, 'storage'))
+        self.assertEqual([n.value for n in ast.walk(ast.parse(path.read_text())) if isinstance(n, ast.Constant)
+                          and isinstance(n.value, str) and n.value.endswith('storage.py')], [])
+        for name, other in (('standalone instance', storage), ('another confinement instance', confinement.storage),
+                            ('no storage', None)):
+            with self.subTest(refused=name):
+                harness = GatedHarness(sealed_module)
+                harness.storage = other
+                with self.assertRaisesRegex(gated.RuntimeGateUnavailable, '^NATIVE_STORAGE_PORT_UNAVAILABLE$'):
+                    Tests.configure_native(harness)
+                self.assertIsNone(Tests.storage_port)
+        harness = GatedHarness(sealed_module)
+        Tests.configure_native(harness)
+        try:
+            case = Tests('test_browser_storage')
+            case.setUp()
+            self.assertIs(case.storage, sealed_module.storage)
+            proof, filesystem = case.admit_case('BROWSER', 'readonly_base_all_writable_tmpfs_no_swap')
+            self.assertIs(type(proof), sealed_module.storage.RoleStorageProof)
+            self.assertIs(type(filesystem), sealed_module.storage.NativeStoragePort)
+            self.assertIs(sealed_module.storage.release_role_storage(proof), True)
+            proof = case.unreadable_directory_case('BROWSER')
+            view = harness.views['BROWSER']
+            # The case's own open of the 0000 directory is O_PATH, and its chmod is fchmodat2 on that descriptor.
+            call, fd = next((call, fd) for call, fd in view.returned if call[0] == 'openat' and call[2] == '.state')
+            self.assertEqual(call[3], self.flags('O_PATH', 'O_DIRECTORY', 'O_NOFOLLOW', 'O_CLOEXEC'))
+            self.assertIn(('fchmodat2', fd, '', 0o700, cov('AT_EMPTY_PATH')), view.calls)
+            self.assertEqual(view.node('/run/acceptance/browser/.state').mode, 0)
+            result = sealed_module.storage.remove_role_state(proof)
+            self.assertEqual(result, sealed_module.storage.CleanupResult(True, False, 'COMPLETE'))
+            self.assertEqual(view.node('/run/acceptance/browser').children, {})
+            self.assertEqual(view.fds, {})
+        finally:
+            Tests.storage_port = None
 
     def test_native_policy_is_the_fixed_c7_policy(self):
         self.need_native()

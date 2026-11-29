@@ -2466,7 +2466,11 @@ class _KernelPortCore:
                     or value['role']!=role or type(value['removed']) is not bool
                     or value['code']!=('COMPLETE' if value['removed'] else 'CLEANUP_INCOMPLETE')
                     or type(value['policyDigest']) is not str
-                    or re.fullmatch('[0-9a-f]{64}',value['policyDigest']) is None): _fail('FRAME_DENIED')
+                    or re.fullmatch('[0-9a-f]{64}',value['policyDigest']) is None
+                    # S2-R23 (Task 5 review M6): natively the child's policy is storage.NATIVE_POLICY (storage_ports),
+                    # so its frame carries exactly that digest.
+                    or (_native_storage_bindings(self.b)
+                        and value['policyDigest']!=storage.NATIVE_POLICY.policy_digest)): _fail('FRAME_DENIED')
             aggregate=storage.CrashAggregate(value['policyDigest'],*(_v1_int(value[name],0) for name in (
                 'fileCount','directoryCount','logicalBytes','allocatedBytes')),False)
             if self.b.os.write(owned.command,b'EXIT')!=4: _fail('CHANNEL_DENIED')
