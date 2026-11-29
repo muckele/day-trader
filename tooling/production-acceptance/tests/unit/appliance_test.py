@@ -29,6 +29,8 @@ LEGACY_PAYLOAD = PAYLOAD[:]
 FEATURES = sorted(FEATURES + ['CONFIG_AUDIT', 'CONFIG_AUDITSYSCALL', 'CONFIG_INOTIFY_USER', 'CONFIG_PROC_CHILDREN'])
 PAYLOAD = sorted(PAYLOAD + ['browserWorker'])
 REFERENCE_DIGEST = 'a2e1be5762976e07f270c6646ce5e4d94c48efcc2c78dacaf29ed3e32471be7d'
+# Stage 2 Task 2: the event reference v2 digest (one of its five pins; contract S3).
+REFERENCE_V2_DIGEST = 'a995abb9cbdf48803c5185951261b65063b436373c096f8a77f31c6b7b221b71'
 MEMBER_MAPPING = {
     'browserWorker':('', '/opt/acceptance/guest/browser-worker.cjs'),
     'controller':('', '/opt/acceptance/guest/controller.cjs'),
@@ -588,5 +590,60 @@ class ApplianceTests(unittest.TestCase):
             self.denied({'missing':'PAYLOAD_INCOMPLETE','duplicate':'UNAUTHORIZED_INPUT'}.get(mutation,'INVALID_MANIFEST'),lambda:a.decode_inputs(wire(m)))
         self.f.replace('node',archive([('bin/node',b'','sym','real',0o777),('bin/real',b'fake','file','',0o755)]))
         self.denied('MISSING_RUNTIME',self.f.validate)
+
+    # Stage 2 Task 2 (contract S3; scan X9): composition version 2 by extended enums, correlation enforced in code.
+    def v2_composition(self,**changes):
+        m=copy.deepcopy(self.f.manifest)
+        m['policy']['bootstrapComposition'].update({'version':2,'eventSource':'LINUX_AUDIT_ROUTE_UEVENT_INOTIFY_V2','referenceDigest':REFERENCE_V2_DIGEST},**changes)
+        return m
+
+    def test_v2_manifest_pins_v2_reference(self):
+        self.assertEqual(sha((ROOT/'appliance/bootstrap-event-reference-v2.json').read_bytes()),REFERENCE_V2_DIGEST)
+        fields=a._SCHEMA['definitions']['policy']['fields']['bootstrapComposition']['fields']
+        self.assertEqual(fields['version'],{'type':'enum','values':[1,2]})
+        self.assertEqual(fields['eventSource'],{'type':'enum','values':['LINUX_AUDIT_ROUTE_UEVENT_INOTIFY_V1','LINUX_AUDIT_ROUTE_UEVENT_INOTIFY_V2']})
+        self.assertEqual(fields['referenceDigest'],{'type':'enum','values':[REFERENCE_DIGEST,REFERENCE_V2_DIGEST]})
+        for key in ['frameBytes','cleanupMs','eventQueueCount','eventQueueBytes']:
+            self.assertEqual(len(fields[key]['values']),1,key)
+        m=self.v2_composition()
+        self.assertEqual(a.decode_inputs(wire(m)),m)
+        self.assertEqual(m['policy']['bootstrapComposition'],{'version':2,'eventSource':'LINUX_AUDIT_ROUTE_UEVENT_INOTIFY_V2','referenceDigest':REFERENCE_V2_DIGEST,'frameBytes':16384,'cleanupMs':60000,'eventQueueCount':256,'eventQueueBytes':1048576})
+        self.assertNotIn(REFERENCE_V2_DIGEST,(ROOT/'appliance/assemble.py').read_text())
+        self.assertNotIn(REFERENCE_DIGEST,(ROOT/'appliance/assemble.py').read_text())
+        self.f.complete(); self.f.manifest=self.v2_composition()
+        self.assertIsNotNone(a.derive_executable_members(self.f.validate()))
+
+    def test_v1_digest_in_v2_record_rejected(self):
+        # Positive control first: the exact v2 record decodes, so each refusal below is the correlation, not the enum.
+        self.assertEqual(a.decode_inputs(wire(self.v2_composition())),self.v2_composition())
+        for changes in [{'referenceDigest':REFERENCE_DIGEST},
+                        {'eventSource':'LINUX_AUDIT_ROUTE_UEVENT_INOTIFY_V1'},
+                        {'version':1},
+                        {'version':1,'referenceDigest':REFERENCE_DIGEST},
+                        {'version':1,'eventSource':'LINUX_AUDIT_ROUTE_UEVENT_INOTIFY_V1'}]:
+            with self.subTest(changes=changes):
+                self.denied('POLICY',lambda:a.decode_inputs(wire(self.v2_composition(**changes))))
+                self.denied('POLICY',lambda:self.f.validate(self.v2_composition(**changes)))
+        self.denied('POLICY',lambda:a.decode_inputs(wire(self.v2_composition(version=3))))
+        self.denied('INVALID_MANIFEST',lambda:a.decode_inputs(wire(self.v2_composition(version=True))))
+
+    def test_v1_composition_record_decodes_but_never_qualifies(self):
+        # The v1 record still decodes exactly as before; its reference keeps every delivery fence UNAVAILABLE and
+        # has no ADMISSION_FENCE, so a v1 composition cannot supply native admission (contract S3).
+        composition=self.f.manifest['policy']['bootstrapComposition']
+        self.assertEqual((composition['version'],composition['eventSource'],composition['referenceDigest']),(1,'LINUX_AUDIT_ROUTE_UEVENT_INOTIFY_V1',REFERENCE_DIGEST))
+        self.assertEqual(a.decode_inputs(wire(self.f.manifest)),self.f.manifest)
+        v1=json.loads((ROOT/'appliance/bootstrap-event-reference.json').read_bytes())
+        statuses={row['id']:row['status'] for row in v1['semantics']}
+        self.assertNotIn('ADMISSION_FENCE',statuses)
+        for name in ['AUDIT_DELIVERY','ROUTE_DELIVERY','AUDIT_RULE_ENUMERATION','COMBINED_EFFECT_FENCE']:
+            self.assertEqual(statuses[name],'UNAVAILABLE',name)
+        v2=json.loads((ROOT/'appliance/bootstrap-event-reference-v2.json').read_bytes())
+        self.assertEqual(v2['parentReferenceSHA256'],REFERENCE_DIGEST)
+        self.assertIn('ADMISSION_FENCE',{row['id'] for row in v2['semantics']})
+        self.f.complete(); result=a.assemble(self.f.validate(),self.root/'v1-out',image_tool=FakeImageTool())
+        self.denied('SYNTHETIC_ONLY',lambda:a.require_qualified(result))
+        native=copy.deepcopy(result); native['provenance']['assemblyMode']='NATIVE_ARM64_LINUX'
+        self.denied('SIGNING_UNAVAILABLE',lambda:a.require_qualified(native))
 
 if __name__=='__main__': unittest.main()

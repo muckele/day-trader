@@ -30,9 +30,15 @@ ARCHIVE = Path('/Users/Matt/day-trader-references/m4-linux-aarch64-offline-repai
 ARCHIVE_SHA = 'c969dea4e8bb6be991bbf7c010ba0e0a5643a3a8d8fb0a2aaa053406f1e965f3'
 INVENTORY = ROOT / 'appliance/abi-inventory.json'
 COVERAGE_V2 = ROOT / 'appliance/abi-coverage-v2.json'
-COVERAGE_V2_SHA = '9a26cde78f7ff6e1e96e43c3c5040e8431e697c27e5f4f1a9d9262754c6bf768'
+COVERAGE_V2_SHA = '677dc034e886dc286c927b7a55dff2b3d13884928ba4d4cafff27f186f9bef1f'
 EVENT_REFERENCE = ROOT / 'appliance/bootstrap-event-reference.json'
 EVENT_REFERENCE_SHA = 'a2e1be5762976e07f270c6646ce5e4d94c48efcc2c78dacaf29ed3e32471be7d'
+# Stage 2 Task 2: the event reference v2 (contract S3), one of its five digest pins.
+EVENT_REFERENCE_V2 = ROOT / 'appliance/bootstrap-event-reference-v2.json'
+EVENT_REFERENCE_V2_SHA = 'a995abb9cbdf48803c5185951261b65063b436373c096f8a77f31c6b7b221b71'
+# The v2 reference's five new records, all in coverage v2 (Task 2 ABI-PIPELINE adds AUDIT_FIRST_USER_MSG, AUDIT_SECCOMP,
+# SO_RCVBUF and SO_RCVBUFFORCE; AUDIT_ANOM_ABEND was covered already); each must have one value in both.
+EVENT_V2_ABI_IDS = frozenset(('AUDIT_ANOM_ABEND', 'AUDIT_FIRST_USER_MSG', 'AUDIT_SECCOMP', 'SO_RCVBUF', 'SO_RCVBUFFORCE'))
 ORACLES_PATH = Path(__file__).resolve().parent / 'abi_oracles.py'
 
 
@@ -239,6 +245,21 @@ class CoverageTests(unittest.TestCase):
         for name in ('RTM_DELLINK', 'RTM_DELADDR', 'RTM_DELROUTE', 'NLMSG_HDRLEN'):
             self.assertNotIn(name, coverage)
             self.assertEqual(R13_LITERALS[name][0], reference[name], name)
+
+    def test_coverage_event_values_equal_event_reference_v2_records(self):
+        """Stage 2 Task 2: the pinned v2 reference keeps v1's records first; every id in both coverage v2 and the v2
+        reference has one value, and the v2 reference's five new records are among them."""
+        raw = EVENT_REFERENCE_V2.read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), EVENT_REFERENCE_V2_SHA)
+        v2 = json.loads(raw)
+        self.assertEqual(v2['parentReferenceSHA256'], EVENT_REFERENCE_SHA)
+        self.assertEqual(v2['records'][:98], json.loads(EVENT_REFERENCE.read_bytes())['records'])
+        reference = {r['id']: r['value'] for r in v2['records']}
+        coverage = {r['id']: r['value'] for r in self.committed()['records']}
+        both = set(reference) & set(coverage)
+        self.assertEqual(sorted((EVENT_LITERAL_IDS | EVENT_V2_ABI_IDS) - both), [])
+        for ident in sorted(both):
+            self.assertEqual(coverage[ident], reference[ident], ident)
 
 
 GUEST = ROOT / 'guest'

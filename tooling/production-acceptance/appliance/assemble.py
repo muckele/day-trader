@@ -74,12 +74,23 @@ def _policy_shape(value, rule):
         for key, child in rule['fields'].items(): _policy_shape(value[key], child)
 
 
+def _composition_correlated(record, policy):
+    """Stage 2 Task 2 (contract S3; scan X9): the composition enums list each version's eventSource and reference
+    digest at the same position. A record must take all three from one position; the digests are read from the
+    trusted schema, never from a literal here."""
+    fields=policy['fields']['bootstrapComposition']['fields']
+    index=fields['version']['values'].index(record['version'])
+    for key in ('eventSource','referenceDigest'):
+        if fields[key]['values'].index(record[key]) != index: _fail('POLICY')
+
+
 def _semantics(value):
     if value['architecture'] != 'aarch64': _fail('ARCHITECTURE')
     policy=_policy_rule(value)
     _policy_shape(value['policy'], policy)
     try: _protocol._check(value['policy'], policy, definitions=_SCHEMA['definitions'])
     except _protocol.InvalidFrame: _fail('POLICY')
+    if value['manifestVersion'] == 2: _composition_correlated(value['policy']['bootstrapComposition'], policy)
     payload=PAYLOAD_IDS if value['manifestVersion'] == 2 else LEGACY_PAYLOAD_IDS
     features=FEATURES if value['manifestVersion'] == 2 else LEGACY_FEATURES
     if value['policy']['kernelFeatures'] != list(features): _fail('KERNEL_FEATURE')

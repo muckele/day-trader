@@ -229,6 +229,20 @@
       "conditions": [
         "#ifndef _UAPI_LINUX_AUDIT_H_"
       ],
+      "declaration": "#define AUDIT_FIRST_USER_MSG\t1100\t/* Userspace messages mostly uninteresting to kernel */",
+      "firstLine": 75,
+      "id": "AUDIT_FIRST_USER_MSG",
+      "lastLine": 75,
+      "memberPath": "linux-6.8/include/uapi/linux/audit.h",
+      "memberSHA256": "db86160b09c1ef7c1ac2dd59a9d6b5d19a8494739dd8d78fc0464e8bc8ad8f55",
+      "signed": true,
+      "value": 1100,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_AUDIT_H_"
+      ],
       "declaration": "#define AUDIT_GET\t\t1000\t/* Get status */",
       "firstLine": 54,
       "id": "AUDIT_GET",
@@ -307,6 +321,20 @@
       "memberSHA256": "db86160b09c1ef7c1ac2dd59a9d6b5d19a8494739dd8d78fc0464e8bc8ad8f55",
       "signed": true,
       "value": 1327,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_AUDIT_H_"
+      ],
+      "declaration": "#define AUDIT_SECCOMP\t\t1326\t/* Secure Computing event */",
+      "firstLine": 111,
+      "id": "AUDIT_SECCOMP",
+      "lastLine": 111,
+      "memberPath": "linux-6.8/include/uapi/linux/audit.h",
+      "memberSHA256": "db86160b09c1ef7c1ac2dd59a9d6b5d19a8494739dd8d78fc0464e8bc8ad8f55",
+      "signed": true,
+      "value": 1326,
       "width": 32
     },
     {
@@ -2007,6 +2035,34 @@
       "memberSHA256": "795c17350dcd328870890fcfa9c96ae4751687f348d340f9a760679e19d59527",
       "signed": true,
       "value": 1,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_SOCKET_H"
+      ],
+      "declaration": "#define SO_RCVBUF\t8",
+      "firstLine": 18,
+      "id": "SO_RCVBUF",
+      "lastLine": 18,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/socket.h",
+      "memberSHA256": "795c17350dcd328870890fcfa9c96ae4751687f348d340f9a760679e19d59527",
+      "signed": true,
+      "value": 8,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_SOCKET_H"
+      ],
+      "declaration": "#define SO_RCVBUFFORCE\t33",
+      "firstLine": 20,
+      "id": "SO_RCVBUFFORCE",
+      "lastLine": 20,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/socket.h",
+      "memberSHA256": "795c17350dcd328870890fcfa9c96ae4751687f348d340f9a760679e19d59527",
+      "signed": true,
+      "value": 33,
       "width": 32
     },
     {

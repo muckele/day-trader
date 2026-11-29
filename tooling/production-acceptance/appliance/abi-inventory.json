@@ -1955,6 +1955,46 @@
       "memberPath": "linux-6.8/include/uapi/linux/audit.h",
       "signed": true,
       "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_AUDIT_H_"
+      ],
+      "id": "AUDIT_FIRST_USER_MSG",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/audit.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_AUDIT_H_"
+      ],
+      "id": "AUDIT_SECCOMP",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/audit.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_SOCKET_H"
+      ],
+      "id": "SO_RCVBUF",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/socket.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_SOCKET_H"
+      ],
+      "id": "SO_RCVBUFFORCE",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/socket.h",
+      "signed": true,
+      "width": 32
     }
   ],
   "version": 1

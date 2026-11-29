@@ -36,6 +36,20 @@ private struct ApplianceSchema {
         default: return rule
         }
     }
+    // Stage 2 Task 2 (contract S3; scan X9): each composition version's eventSource and reference digest sit at the
+    // same position in the trusted schema's enums, and a record must take all three from one position. The digests
+    // come from the schema; there is no digest literal here.
+    func requireCorrelatedComposition(_ policy:[String:Any]) throws {
+        guard let fields = (definitions[policyName]?["fields"] as? [String:[String:Any]])?["bootstrapComposition"]?["fields"] as? [String:[String:Any]],
+              let versions = fields["version"]?["values"] as? [NSNumber],
+              let sources = fields["eventSource"]?["values"] as? [String],
+              let digests = fields["referenceDigest"]?["values"] as? [String],
+              let record = policy["bootstrapComposition"] as? [String:Any],
+              let version = (record["version"] as? NSNumber)?.intValue,
+              let source = record["eventSource"] as? String, let digest = record["referenceDigest"] as? String,
+              let index = versions.firstIndex(where: { $0.intValue == version }),
+              sources.firstIndex(of:source) == index, digests.firstIndex(of:digest) == index else { throw ApplianceFailure.policy }
+    }
 }
 // The only initializer is the successful strict decoder. JSON containers are private
 // immutable value copies; callers cannot mutate an admitted manifest through aliases.
@@ -58,6 +72,7 @@ public struct ApplianceManifest: @unchecked Sendable {
             let policy = value["policy"] as! [String:Any]
             do { _ = try Contracts.canonicalDocument(policy,rule:schema.definitions[schema.policyName]!,definitions:schema.definitions,maxBytes:65536) }
             catch { throw ApplianceFailure.policy }
+            if version.intValue == 2 { try schema.requireCorrelatedComposition(policy) }
             let features = (version.intValue == 2 ? ["CONFIG_AUDIT","CONFIG_AUDITSYSCALL","CONFIG_INOTIFY_USER"]:[]) + ["CONFIG_NAMESPACES","CONFIG_PID_NS"] + (version.intValue == 2 ? ["CONFIG_PROC_CHILDREN"]:[]) + ["CONFIG_SECCOMP","CONFIG_SECCOMP_FILTER","CONFIG_TMPFS","CONFIG_USER_NS","CONFIG_VIRTIO","CONFIG_VIRTIO_BLK","CONFIG_VIRTIO_CONSOLE","CONFIG_VIRTIO_VSOCKETS","CONFIG_VSOCKETS"]
             guard policy["kernelFeatures"] as? [String] == features else { throw ApplianceFailure.kernelFeature }
             let components = value["components"] as! [[String:Any]], ids = components.map { $0["id"] as! String }
@@ -85,6 +100,14 @@ public struct ApplianceManifest: @unchecked Sendable {
     func requireComposition() throws {
         guard version == 2 else { throw ApplianceFailure.qualificationUnavailable }
         guard value["payloadState"] as? String == "COMPLETE" else { throw ApplianceFailure.payloadIncomplete }
+    }
+    // Stage 2 Task 2 (contract S3; scan X26): a v1 composition never reaches native admission. This stays apart from
+    // the shared requireComposition(), which the offline inventory and population paths call. Decode already ties a
+    // version-2 record to the v2 event source and the v2 reference digest.
+    func requireNativeComposition() throws {
+        try requireComposition()
+        guard let record = (value["policy"] as? [String:Any])?["bootstrapComposition"] as? [String:Any],
+              (record["version"] as? NSNumber)?.intValue == 2 else { throw ApplianceFailure.qualificationUnavailable }
     }
     public var runtimeBlockers: [ApplianceFailure] {
         var reasons:[ApplianceFailure] = []
@@ -247,6 +270,7 @@ final class InstalledExecutableInventory: @unchecked Sendable {
     // adapter's review must add tests that execute it.
     func pins(manifest:ApplianceManifest) throws -> [String:String] {
         try manifest.requireComposition()
+        try manifest.requireNativeComposition()
         guard manifest.digest == appliance.manifest.digest, manifest.digest == members.manifestDigest,
               (manifest.document["provenance"] as! [String:Any])["assemblyMode"] as? String == "NATIVE_ARM64_LINUX" else { throw ApplianceFailure.identityMismatch }
         try members.recheck(); try appliance.recheckPopulationBase()

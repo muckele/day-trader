@@ -509,19 +509,22 @@
             "version": {
               "type": "enum",
               "values": [
-                1
+                1,
+                2
               ]
             },
             "eventSource": {
               "type": "enum",
               "values": [
-                "LINUX_AUDIT_ROUTE_UEVENT_INOTIFY_V1"
+                "LINUX_AUDIT_ROUTE_UEVENT_INOTIFY_V1",
+                "LINUX_AUDIT_ROUTE_UEVENT_INOTIFY_V2"
               ]
             },
             "referenceDigest": {
               "type": "enum",
               "values": [
-                "a2e1be5762976e07f270c6646ce5e4d94c48efcc2c78dacaf29ed3e32471be7d"
+                "a2e1be5762976e07f270c6646ce5e4d94c48efcc2c78dacaf29ed3e32471be7d",
+                "a995abb9cbdf48803c5185951261b65063b436373c096f8a77f31c6b7b221b71"
               ]
             },
             "frameBytes": {

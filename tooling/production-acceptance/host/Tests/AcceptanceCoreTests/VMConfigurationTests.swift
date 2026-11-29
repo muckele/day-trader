@@ -613,3 +613,40 @@ extension VMConfigurationTests {
         _ = await active.stop(deadline:20); #expect(h.counts.allSatisfy { $0.value == 1 })
     }
 }
+
+// Stage 2 Task 2 (contract S3; scan X9, X26): composition version 2 by extended enums, the v1/v2 correlation enforced
+// in decode as .policy, and a v1 composition kept away from native admission. The v2 digest is one of its five pins.
+let eventReferenceV2Digest = "a995abb9cbdf48803c5185951261b65063b436373c096f8a77f31c6b7b221b71"
+extension ApplianceFixture {
+    func composition(_ changes:[String:Any]) -> [String:Any] {
+        var x = object, policy = x["policy"] as! [String:Any], record = policy["bootstrapComposition"] as! [String:Any]
+        for (key,value) in changes { record[key] = value }
+        policy["bootstrapComposition"] = record; x["policy"] = policy; return x
+    }
+}
+extension VMConfigurationTests {
+    @Test func v2_composition_record_requires_v2_digest() throws {
+        let f = try ApplianceFixture()
+        let v1Digest = try #require(((f.object["policy"] as? [String:Any])?["bootstrapComposition"] as? [String:Any])?["referenceDigest"] as? String)
+        let v2:[String:Any] = ["version":2,"eventSource":"LINUX_AUDIT_ROUTE_UEVENT_INOTIFY_V2","referenceDigest":eventReferenceV2Digest]
+        let decoded = try ApplianceManifest.decode(f.wire(f.composition(v2)))
+        #expect(try decoded.canonicalBytes() == f.wire(f.composition(v2)))
+        for changes:[String:Any] in [["referenceDigest":v1Digest],["eventSource":"LINUX_AUDIT_ROUTE_UEVENT_INOTIFY_V1"],["version":1],
+                                     ["version":1,"referenceDigest":v1Digest],["version":1,"eventSource":"LINUX_AUDIT_ROUTE_UEVENT_INOTIFY_V1"],["version":3]] {
+            var record = v2; for (key,value) in changes { record[key] = value }
+            #expect(throws:ApplianceFailure.policy) { _ = try ApplianceManifest.decode(f.wire(f.composition(record))) }
+        }
+        #expect(throws:Never.self) { _ = try ApplianceManifest.decode(f.wire()) }
+    }
+    @Test func v1_composition_record_cannot_reach_native_admission() throws {
+        let f = try ApplianceFixture(), v1 = try f.manifest()
+        // The shared offline check is unchanged: a v1 composition still passes it and the offline inventory decodes.
+        #expect(throws:Never.self) { try v1.requireComposition() }
+        #expect(throws:Never.self) { _ = try OfflineInstalledExecutableInventory.decode(f.inventoryBytes(),appliance:f.verified()) }
+        #expect(throws:ApplianceFailure.qualificationUnavailable) { try v1.requireNativeComposition() }
+        let legacy = try ApplianceManifest.decode(f.wire(f.legacyObject()))
+        #expect(throws:ApplianceFailure.qualificationUnavailable) { try legacy.requireNativeComposition() }
+        let v2 = try ApplianceManifest.decode(f.wire(f.composition(["version":2,"eventSource":"LINUX_AUDIT_ROUTE_UEVENT_INOTIFY_V2","referenceDigest":eventReferenceV2Digest])))
+        #expect(throws:Never.self) { try v2.requireNativeComposition() }
+    }
+}

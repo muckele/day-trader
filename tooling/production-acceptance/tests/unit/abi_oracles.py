@@ -206,4 +206,8 @@ ORACLES = {
     'IPPROTO_UDP': 17,  # linux-6.8/include/uapi/linux/in.h:44 IPPROTO_UDP = 17,
     'AUDIT_KERNEL': 2000,  # linux-6.8/include/uapi/linux/audit.h:162 #define AUDIT_KERNEL 2000 /* Asynchronous audit record. NOT A REQUEST. */
     'AUDIT_ANOM_ABEND': 1701,  # linux-6.8/include/uapi/linux/audit.h:150 #define AUDIT_ANOM_ABEND 1701 /* Process ended abnormally */
+    'AUDIT_FIRST_USER_MSG': 1100,  # linux-6.8/include/uapi/linux/audit.h:75 #define AUDIT_FIRST_USER_MSG 1100 (inside #ifndef _UAPI_LINUX_AUDIT_H_; no arm64 override)
+    'AUDIT_SECCOMP': 1326,  # linux-6.8/include/uapi/linux/audit.h:111 #define AUDIT_SECCOMP 1326 (inside #ifndef _UAPI_LINUX_AUDIT_H_; no arm64 override)
+    'SO_RCVBUF': 8,  # linux-6.8/include/uapi/asm-generic/socket.h:18 #define SO_RCVBUF 8 (inside #ifndef __ASM_GENERIC_SOCKET_H; arm64 has no uapi/asm/socket.h, generic via mandatory-y)
+    'SO_RCVBUFFORCE': 33,  # linux-6.8/include/uapi/asm-generic/socket.h:20 #define SO_RCVBUFFORCE 33 (inside #ifndef __ASM_GENERIC_SOCKET_H; arm64 has no uapi/asm/socket.h, generic via mandatory-y)
 }
