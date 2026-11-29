@@ -643,6 +643,8 @@ async function inheritedMain(args,bindings) {
   if(!bindings||bindings.platform!=='linux'||bindings.arch!=='arm64'||bindings.uid!==10002||!bindings.fs)return 1;
   let reader;
   try{
+    // X20, C10-38: create and await the libuv pool before WAITING, so the reader below starts no thread after install.
+    await Promise.all(Array.from({length:4},()=>bindings.fs.promises.stat('/proc/self')));
     writeExactly(bindings.fs,4,Buffer.from('WAITING\n','ascii'));
     reader=bindings.reader||inheritedReader(bindings.fs);
     const initBytes=await reader.read(),init=decodeInheritedInit(initBytes),result=await runBrowserWorker(inheritedPipe(bindings.fs,reader,init,initBytes,bindings.clock));

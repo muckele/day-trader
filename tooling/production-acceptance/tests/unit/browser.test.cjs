@@ -702,6 +702,7 @@ test('inherited_entry_uses_only_fd3_fd4_and_malformed_init_never_launches', asyn
   const body = Buffer.from('{}', 'ascii'), prefix = Buffer.alloc(4); prefix.writeUInt32BE(body.length);
   const input = Buffer.concat([prefix, body]); const output = []; const closed = [];
   const fsBinding = {
+    promises:{stat:async()=>({})},
     writeSync(fd, bytes, start, length) { assert.equal(fd, 4); output.push(Buffer.from(bytes.subarray(start, start + length))); return length; },
     closeSync(fd) { closed.push(fd); },
   };
@@ -711,6 +712,26 @@ test('inherited_entry_uses_only_fd3_fd4_and_malformed_init_never_launches', asyn
   assert.deepEqual(closed, [3, 4]);
   assert.equal(fake.calls.launch.length, 0);
   assert.equal(await workerAPI.inheritedMain([], { fs: fsBinding, platform: 'linux', arch: 'arm64', uid: 10002 }), 64);
+});
+
+test('x20_worker_warms_four_concurrent_pool_stats_before_waiting', async () => {
+  const fake = fakePlaywright(), workerAPI = worker({ chromium: fake.chromium }, receipts, async () => assert.fail('binding must not start'));
+  const trace = [], held = [];
+  const fsBinding = {
+    promises: { stat(target) { assert.equal(target, '/proc/self'); trace.push('stat'); return new Promise(resolve => held.push(resolve)); } },
+    writeSync(fd, bytes, start, length) { assert.equal(fd, 4); trace.push('write:' + Buffer.from(bytes.subarray(start, start + length)).toString('ascii').trim()); return length; },
+    closeSync() {},
+  };
+  const reader = { read: async () => { trace.push('read'); return Buffer.alloc(0); }, drain: () => [], close() {} };
+  const exit = workerAPI.inheritedMain(['--inherited'], { fs: fsBinding, reader, platform: 'linux', arch: 'arm64', uid: 10002 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(trace, ['stat', 'stat', 'stat', 'stat'], 'four concurrent stats, and neither WAITING nor a read, before any resolves');
+  while (held.length) held.shift()({});
+  assert.equal(await exit, 1);
+  assert.deepEqual(trace.slice(0, 6), ['stat', 'stat', 'stat', 'stat', 'write:WAITING', 'read']);
+  const failing = []; 
+  assert.equal(await workerAPI.inheritedMain(['--inherited'], { fs: { promises: { stat: async () => { throw new Error('EIO'); } }, writeSync(fd) { failing.push(fd); return 1; }, closeSync() {} }, reader, platform: 'linux', arch: 'arm64', uid: 10002 }), 1);
+  assert.deepEqual(failing, [], 'a failed warm-up writes no WAITING');
 });
 
 test('valid_inherited_protocol_transports_config_but_denies_at_unavailable_native_fence', async () => {
@@ -727,6 +748,7 @@ test('valid_inherited_protocol_transports_config_but_denies_at_unavailable_nativ
   const deliver=bytes=>{const waiter=waiters.shift();if(waiter)waiter(bytes);else queued.push(bytes);};
   const reader={read:async()=>queued.length?queued.shift():new Promise(resolve=>waiters.push(resolve)),drain:()=>queued.splice(0),close(){}};
   const fsBinding={
+    promises:{stat:async()=>({})},
     writeSync(fd,bytes,start,length){assert.equal(fd,4);const value=Buffer.from(bytes.subarray(start,start+length));
       if(value.toString('ascii')!=='WAITING\n'){const frame=JSON.parse(value.subarray(4).toString('ascii'));outputFrames.push(frame);
         if(frame.action==='PREPARED')setImmediate(()=>deliver(browserBootstrapFrame(binding,key,2,'COMMIT',{grantId,reservationId:frame.payload.reservationId,commitId,generation:1},identity)));
@@ -1785,6 +1807,7 @@ test('worker_inner_cleanup_budget_starts_only_at_the_terminal_event', async () =
   const deliver=bytes=>{const waiter=waiters.shift();if(waiter)waiter(bytes);else queued.push(bytes);};
   const reader={read:async()=>queued.length?queued.shift():new Promise(resolve=>waiters.push(resolve)),drain:()=>queued.splice(0),close(){}};
   const fsBinding={
+    promises:{stat:async()=>({})},
     writeSync(fd,bytes,start,length){const value=Buffer.from(bytes.subarray(start,start+length));
       if(value.toString('ascii')!=='WAITING\n'){const frame=JSON.parse(value.subarray(4).toString('ascii'));outputFrames.push(frame);
         if(frame.action==='PREPARED')setImmediate(()=>deliver(browserBootstrapFrame(binding,key,2,'COMMIT',{grantId,reservationId:frame.payload.reservationId,commitId,generation:1},identity)));
@@ -2606,7 +2629,7 @@ test('worker_reads_only_its_own_proc', async () => {
       if (typeof own[method] !== 'function') throw procError('ENOENT', target);
       return own[method](target, ...args); };
   }
-  const fsBinding = { readFileSync: guarded('readFileSync'), readdirSync: guarded('readdirSync'), opendirSync: guarded('opendirSync'),
+  const fsBinding = { promises:{stat:async()=>({})}, readFileSync: guarded('readFileSync'), readdirSync: guarded('readdirSync'), opendirSync: guarded('opendirSync'),
     readlinkSync: guarded('readlinkSync'), statSync: guarded('statSync'),
     writeSync(fd, bytes, start, length) { assert.equal(fd, 4); return length; }, closeSync() {} };
   const queued = [inheritedFrame({ version: 1, kind: 'BROWSER_WORKER_INIT', binding, role: 'BROWSER', ...identity, channelKeyHex: key })];
