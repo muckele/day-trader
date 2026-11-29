@@ -33,19 +33,17 @@ from typing import NoReturn, Protocol
 
 
 def _storage_module():
-    """C7: the per-role storage module beside this file, one instance per process. It never imports this (P17)."""
-    name, target = '_acceptance_confinement_storage', pathlib.Path(__file__).resolve().with_name('storage.py')
-    module = sys.modules.get(name)
-    if module is None:
-        spec = importlib.util.spec_from_file_location(name, target)
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        try: spec.loader.exec_module(module)
-        except BaseException:
-            sys.modules.pop(name, None)
-            raise
-    elif pathlib.Path(getattr(module, '__file__', '')).resolve() != target:
-        raise ImportError('storage module identity mismatch')
+    """C7: the per-role storage module beside this file. It never imports this (P17). Stage 2 Task 5: each
+    confinement instance loads its own storage instance, fresh from that file (never one already registered under
+    the name), and alone seals that instance's native port gate below (_native_storage_bindings)."""
+    name, target = __name__+'._storage', pathlib.Path(__file__).resolve().with_name('storage.py')
+    spec = importlib.util.spec_from_file_location(name, target)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try: spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
     return module
 
 
@@ -1188,6 +1186,16 @@ class LinuxBindings:
         finally: self.os.close(fd)
 
 
+def _native_storage_bindings(bindings):
+    """Stage 2 Task 5 (C10-65): the native storage port's gate, the seal NativeKernelPort checks: exactly this module's
+    LinuxBindings over the validated runtime that select_native_kernel sealed."""
+    runtime=getattr(bindings,'_runtime',None)
+    return type(bindings) is LinuxBindings and type(runtime) is _ValidatedRuntime and runtime.seal is _NATIVE_SEAL
+
+
+storage._seal_native_gate(_native_storage_bindings,ConfinementError)
+
+
 class NativeChildPort:
     """Single-threaded, child-only effect port. No public later spawn/UID RPC."""
     def __init__(self, bindings, launch, pins, ready_fd=None):
@@ -1307,11 +1315,18 @@ class NativeChildPort:
         return int(uids[0])
 
     def storage_ports(self):
-        # C7: no native descriptor-relative storage port or in-view kernel storage observer is qualified yet
-        # (tests/guest/storage_test.py stays gated). Until Stage 2 supplies one, pre-exec admission fails closed.
-        _fail('NATIVE_STORAGE_PORT_UNAVAILABLE')
+        # C7, Stage 2 Task 5 (C10-65): the native storage policy and the native descriptor-relative storage port over
+        # this child's own sealed LinuxBindings (tests/guest/storage_test.py qualifies it natively). Over any other
+        # bindings no native storage port exists: NATIVE_STORAGE_PORT_UNAVAILABLE.
+        return storage.NATIVE_POLICY,self._storage_port()
 
-    def observe(self): _fail('NATIVE_STORAGE_PORT_UNAVAILABLE')
+    def observe(self):
+        # C7 (P17): the role's own five scope mounts and the storage facts, observed inside its view by that port.
+        return self._storage_port().observe(storage.ROLE_SCOPES[self.launch.role])
+
+    def _storage_port(self):
+        if not _native_storage_bindings(self.b): _fail('NATIVE_STORAGE_PORT_UNAVAILABLE')
+        return storage.NativeStoragePort(self.b)
 
     def scope_digest(self):
         """P17 for a probe family, which runs no role program and admits nothing: the same fixed 32-byte binding of

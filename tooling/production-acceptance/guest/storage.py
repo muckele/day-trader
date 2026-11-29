@@ -10,11 +10,12 @@ Pre-exec admission is strict about every node; post-run cleanup (P66) is not: it
 admitted, then removes whatever the role created there without following a symlink, crossing a device, exceeding
 MAX_DEPTH or touching an entry another UID owns.
 
-Importing this module performs no I/O. There is intentionally no native port, host fallback, filesystem discovery,
-or automatic cleanup adapter: a trusted embedding injects the filesystem and kernel ports. The role list is this
-module's own (P17); it never imports confinement.
+Importing this module performs no I/O. There is intentionally no host fallback, filesystem discovery, or automatic
+cleanup adapter: a trusted embedding injects the filesystem and kernel ports. The role list is this module's own
+(P17); it never imports confinement. The one native port, NativeStoragePort (Stage 2 Task 5, C10-65), is built only
+over the sealed LinuxBindings of the confinement module that loaded this instance, which seals its gate at import.
 
-Filesystem port contract (descriptor-relative, run as the role's UID; a native port is Stage 2 work):
+Filesystem port contract (descriptor-relative, run as the role's UID; NativeStoragePort is the native one):
 open_root(path) -> (parent_fd, root_fd, name); stat(fd) is fstat; stat_child(fd, name) is fstatat with
 AT_SYMLINK_NOFOLLOW; list_names(fd); open_directory(fd, name, expected) is openat with O_DIRECTORY|O_NOFOLLOW and
 must open exactly EXPECTED; open_file(fd, name, expected) likewise with O_NOFOLLOW; readable(fd); chmod(fd, mode) is
@@ -26,6 +27,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import re
+import stat as _statmod
 import threading
 from types import MappingProxyType
 
@@ -724,3 +726,281 @@ def release_role_storage(proof):
     closed = _close_bindings(state.filesystem, state.bindings)
     _retire(proof)
     return closed
+
+
+# --- Stage 2 Task 5: the native storage port (contract S6; C10-65, C10-67) ------------------------------------------
+# Linux 6.8 AArch64 ABI values (coverage v2); abi_coverage_test binds each name (STORAGE_PORT_ABI_CONSTANTS).
+_O_RDONLY = 0  # include/uapi/asm-generic/fcntl.h:20
+_O_NONBLOCK = 2048  # include/uapi/asm-generic/fcntl.h:39
+_O_DIRECTORY = 16384  # arch/arm64/include/uapi/asm/fcntl.h:23 (the arm64 value, not asm-generic's)
+_O_NOFOLLOW = 32768  # arch/arm64/include/uapi/asm/fcntl.h:24 (the arm64 value, not asm-generic's)
+_O_CLOEXEC = 524288  # include/uapi/asm-generic/fcntl.h:63
+_O_PATH = 2097152  # include/uapi/asm-generic/fcntl.h:85
+_AT_EMPTY_PATH = 4096  # include/uapi/linux/fcntl.h:106
+# R13 (kernel behaviour): st_blocks counts 512-byte units (fs/stat.c:802-808 __inode_add_bytes adds bytes >> 9 to
+# i_blocks, which generic_fillattr reports as st_blocks, :64; tmpfs charges its pages so, mm/shmem.c:210-238).
+_STAT_BLOCK_BYTES = 512
+# readable(fd) is a zero-byte read(2): it needs the descriptor open for reading and reads no content.
+_ZERO_BYTES = 0
+# Every open is O_NOFOLLOW|O_CLOEXEC. A directory is O_DIRECTORY too, read-only, or O_PATH when its owner cannot read
+# it (C10-67): O_PATH needs no access to the directory itself (fs/open.c:1266-1270), and these four flags are exactly
+# the O_PATH_FLAGS the kernel keeps (:1186). A file is read-only and O_NONBLOCK, so a node swapped for a FIFO cannot
+# block the open.
+_DIRECTORY = _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+_READ_DIRECTORY = _O_RDONLY | _DIRECTORY
+_PATH_DIRECTORY = _O_PATH | _DIRECTORY
+_READ_FILE = _O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+_EMPTY_PATH = b''
+_SELF = '.'
+_DOTS = ('.', '..')
+_MOUNTINFO = '/proc/self/mountinfo'
+_SWAPS = '/proc/swaps'
+_SWAPS_HEADER = ('Filename', 'Type', 'Size', 'Used', 'Priority')  # mm/swapfile.c:2636
+_DEVICE = re.compile('(0|[1-9][0-9]{0,9}):(0|[1-9][0-9]{0,9})')  # mountinfo major:minor (fs/proc_namespace.c:143)
+# Filesystems in the role's view (P47): the read-only base (ext4) and the memory-backed ones. Any other filesystem is
+# a host share; any non-memory filesystem is a disk.
+_MEMORY_FILESYSTEMS = ('tmpfs', 'devtmpfs', 'proc')
+_GUEST_FILESYSTEMS = ('ext4',) + _MEMORY_FILESYSTEMS
+_ZRAM = '/dev/zram'
+_PSTORE = 'pstore'
+# The native storage policy NativeChildPort.storage_ports() returns: C7's fixed values, and the run and crash tmpfs
+# inode limit the appliance init must mount them with (nr_inodes); the digest binds every field.
+NATIVE_TMPFS_INODES = 4096
+_POLICY_DOMAIN = b'acceptance:role-storage-policy:v1\0'
+# (accepts, error), installed once by the confinement module that loaded this instance (_seal_native_gate).
+_NATIVE_GATE = []
+
+
+def _native_policy():
+    fields = dict(base_read_only=True, writable_disks=0, run_state='TMPFS', guest_swap=False, zram_swap=False,
+                  hibernation=False, save_restore=False, persistent_crash=False, host_shares=False,
+                  run_tmpfs_bytes=RUN_BYTES, crash_tmpfs_bytes=CRASH_BYTES, shm_bytes=SHM_BYTES,
+                  tmpfs_inodes=NATIVE_TMPFS_INODES)
+    record = json.dumps(fields, sort_keys=True, separators=(',', ':')).encode('ascii')
+    return _policy(StoragePolicy(hashlib.sha256(_POLICY_DOMAIN + record).hexdigest(), **fields))
+
+
+NATIVE_POLICY = _native_policy()
+
+
+def _seal_native_gate(accepts, error):
+    """Install this instance's native port gate, once: ACCEPTS is the loading confinement module's sealed-LinuxBindings
+    predicate and ERROR its ConfinementError (P17: confinement calls this; this module never imports it). Until then,
+    and in any instance loaded without confinement, no NativeStoragePort can be built."""
+    if _NATIVE_GATE or not callable(accepts) or not (isinstance(error, type) and issubclass(error, Exception)):
+        raise TypeError('NATIVE_GATE_DENIED')
+    _NATIVE_GATE.append((accepts, error))
+
+
+@dataclass(frozen=True)
+class _MountRow:
+    point: str
+    filesystem: str
+    major: int
+    minor: int
+    options: frozenset
+    flags: frozenset
+
+
+def _mount_rows(data):
+    """/proc/self/mountinfo in mount order (fs/proc_namespace.c:135-188 show_mountinfo): mount id, parent id,
+    major:minor, root, mount point, mount options, optional fields, '-', filesystem type, source, superblock options."""
+    rows = []
+    for line in data.decode('ascii').splitlines():
+        left, separator, right = line.partition(' - ')
+        if not separator:
+            _fail()
+        _, _, device, _, point, options, *_ = left.split()
+        filesystem, _, flags, *_ = right.split()
+        match = _DEVICE.fullmatch(device)
+        if match is None:
+            _fail()
+        major, minor = (int(part) for part in match.groups())
+        rows.append(_MountRow(point, filesystem, major, minor, frozenset(options.split(',')),
+                              frozenset(flags.split(','))))
+    return tuple(rows)
+
+
+def _swap_names(data):
+    """/proc/swaps (mm/swapfile.c:2636): its header, then one row per active swap area, the area's name first."""
+    header, *rows = data.decode('ascii').splitlines()
+    if tuple(header.split()) != _SWAPS_HEADER:
+        _fail()
+    return tuple(name for name, *_ in (row.split() for row in rows))
+
+
+class NativeStoragePort:
+    """The native descriptor-relative filesystem port and in-view storage observer (Stage 2 Task 5; contract S6,
+    C10-65, C10-67), over the sealed LinuxBindings of the confinement module that loaded this instance; it has no
+    subclasses. It runs inside the role's view as the role's UID (the pre-exec helper and the cleanup child), and
+    implements exactly the filesystem port contract above:
+
+    - open_root walks from '/' one component at a time, each opened O_DIRECTORY|O_NOFOLLOW, never through a symlink;
+    - a directory its owner cannot read is opened O_PATH (needing no access to it), and chmod is
+      fchmodat2(fd, "", mode, AT_EMPTY_PATH) on the descriptor itself, O_PATH included: fchmod(2) refuses an O_PATH
+      descriptor (fs/open.c:667-677 through fdget, fs/file.c:1157-1160), while fchmodat2 resolves the empty path to
+      the descriptor (fs/open.c:679-710 with LOOKUP_EMPTY, fs/namei.c:2420 fdget_raw) (C10-67);
+    - list_names lists a fresh read-only descriptor of the same directory ('.', after any chmod), never naming '.' or
+      '..' (C10-67): an O_PATH descriptor cannot be listed (fs/readdir.c:405 fdget_pos);
+    - every open is O_CLOEXEC, and each opened node must be exactly the expected one or it is closed and refused.
+
+    observe(scopes) reports KernelStorageState from inside the view: each scope's top mount (/proc/self/mountinfo,
+    the last row on a mount point, T8-12; statfs capacity and inode limit), the base and disk facts from the mount
+    table, and /proc/swaps. Hibernation is reported possible exactly when a swap area is active (swsusp needs one:
+    kernel/power/swap.c:348-355, mm/swapfile.c:1672-1688). VM save/restore is a host fact the guest cannot observe
+    (the host configuration never saves, VMConfiguration.swift saveRestore = false); it is reported false.
+    """
+    __slots__ = ('_b',)
+
+    def __init_subclass__(cls, **kwargs):
+        raise TypeError('NativeStoragePort is final')
+
+    def __init__(self, bindings):
+        if not _NATIVE_GATE:
+            raise StorageFailure('NATIVE_GATE_DENIED')
+        (accepts, error), = _NATIVE_GATE
+        try:
+            accepted = accepts(bindings) is True
+        except Exception:
+            accepted = False
+        if not accepted:
+            raise error('NATIVE_GATE_DENIED')
+        self._b = bindings
+
+    # --- filesystem port --------------------------------------------------------------------------------------------
+    def open_root(self, path):
+        if type(path) is not str or not path.startswith('/'):
+            _fail()
+        _, *parents, name = path.split('/')
+        parents, name = [_name(part) for part in parents], _name(name)
+        parent = self._b.os.open('/', _READ_DIRECTORY)
+        try:
+            for part in parents:
+                previous, parent = parent, self._b.os.open(part, _READ_DIRECTORY, dir_fd=parent)
+                self._b.os.close(previous)
+            return parent, self._b.os.open(name, _READ_DIRECTORY, dir_fd=parent), name
+        except BaseException:
+            self._close_quietly(parent)
+            raise
+
+    def stat(self, fd):
+        return self._node(self._b.os.fstat(fd))
+
+    def stat_child(self, fd, name):
+        return self._node(self._b.os.stat(_name(name), dir_fd=fd, follow_symlinks=False))
+
+    def list_names(self, fd):
+        listing = self._b.os.open(_SELF, _READ_DIRECTORY, dir_fd=fd)
+        try:
+            if self._identity(self._b.os.fstat(listing)) != self._identity(self._b.os.fstat(fd)):
+                _fail()
+            names = tuple(name for name in self._b.os.listdir(listing) if name not in _DOTS)
+        finally:
+            self._b.os.close(listing)
+        return names
+
+    def open_directory(self, fd, name, expected):
+        expected = _metadata(expected)
+        if expected.kind != 'DIRECTORY':
+            _fail()
+        flags = _READ_DIRECTORY if expected.mode & _statmod.S_IRUSR else _PATH_DIRECTORY
+        return self._exactly(self._b.os.open(_name(name), flags, dir_fd=fd), expected)
+
+    def open_file(self, fd, name, expected):
+        expected = _metadata(expected)
+        if expected.kind != 'FILE':
+            _fail()
+        return self._exactly(self._b.os.open(_name(name), _READ_FILE, dir_fd=fd), expected)
+
+    def readable(self, fd):
+        try:
+            return self._b.os.read(fd, _ZERO_BYTES) == b''
+        except OSError:
+            return False
+
+    def chmod(self, fd, mode):
+        if not _plain_integer(mode, 0, 0o7777):
+            _fail()
+        self._b.syscall(452, fd, _EMPTY_PATH, mode, _AT_EMPTY_PATH)
+
+    def unlink(self, fd, name, expected):
+        if _metadata(expected).kind == 'DIRECTORY':
+            _fail()
+        self._b.os.unlink(_name(name), dir_fd=fd)
+
+    def remove_directory(self, fd, name, expected):
+        if _metadata(expected).kind != 'DIRECTORY':
+            _fail()
+        self._b.os.rmdir(_name(name), dir_fd=fd)
+
+    def close(self, fd):
+        self._b.os.close(fd)
+
+    # --- in-view kernel storage observation ---------------------------------------------------------------------
+    def observe(self, scopes):
+        """KernelStorageState for SCOPES, the role's own scope paths; STORAGE_INVALID on any read or parse failure,
+        raised outside any handler (T18-M1)."""
+        state = None
+        try:
+            state = self._observe(scopes)
+        except Exception:
+            pass
+        if state is None:
+            _fail()
+        return state
+
+    def _observe(self, scopes):
+        if type(scopes) is not tuple or not scopes or any(type(path) is not str for path in scopes):
+            _fail()
+        rows = _mount_rows(self._b.read_file(_MOUNTINFO))
+        top = {}
+        for row in rows:
+            top[row.point] = row
+        mounts = []
+        for path in scopes:
+            row, status = top[path], self._b.os.statvfs(path)
+            mounts.append(MountObservation(path, row.filesystem, self._b.os.makedev(row.major, row.minor),
+                                           'rw' in row.options and 'rw' in row.flags,
+                                           status.f_blocks * status.f_frsize, status.f_files))
+        disks = [row for row in rows if row.filesystem not in _MEMORY_FILESYSTEMS]
+        swaps = _swap_names(self._b.read_file(_SWAPS))
+        return KernelStorageState(
+            base_read_only=bool(disks) and all('ro' in row.options and 'ro' in row.flags for row in disks),
+            writable_disks=len({(row.major, row.minor) for row in disks if 'rw' in row.options or 'rw' in row.flags}),
+            active_swaps=swaps,
+            zram_swaps=tuple(name for name in swaps if name.startswith(_ZRAM)),
+            hibernation=bool(swaps),
+            save_restore=False,
+            persistent_crash=any(row.filesystem == _PSTORE for row in rows),
+            host_shares=tuple(row.point for row in rows if row.filesystem not in _GUEST_FILESYSTEMS),
+            mounts=tuple(mounts))
+
+    # --- helpers ------------------------------------------------------------------------------------------------
+    @staticmethod
+    def _identity(value):
+        return value.st_dev, value.st_ino
+
+    def _node(self, value):
+        mode = value.st_mode
+        kind = ('DIRECTORY' if _statmod.S_ISDIR(mode) else 'FILE' if _statmod.S_ISREG(mode)
+                else 'SYMLINK' if _statmod.S_ISLNK(mode) else 'OTHER')
+        return _metadata(NodeMetadata(kind, _statmod.S_IMODE(mode), value.st_uid, value.st_gid, value.st_dev,
+                                      value.st_ino, value.st_nlink, value.st_size,
+                                      value.st_blocks * _STAT_BLOCK_BYTES))
+
+    def _exactly(self, descriptor, expected):
+        """DESCRIPTOR when it is exactly EXPECTED (kind, mode, owner, group, device, inode); otherwise it is closed."""
+        try:
+            same = _same_identity(expected, self._node(self._b.os.fstat(descriptor)))
+        except Exception:
+            same = False
+        if not same:
+            self._close_quietly(descriptor)
+            _fail()
+        return descriptor
+
+    def _close_quietly(self, fd):
+        try:
+            self._b.os.close(fd)
+        except Exception:
+            pass

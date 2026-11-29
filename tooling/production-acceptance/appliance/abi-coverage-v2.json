@@ -87,6 +87,20 @@
     },
     {
       "conditions": [
+        "#ifndef _UAPI_LINUX_FCNTL_H"
+      ],
+      "declaration": "#define AT_EMPTY_PATH\t\t0x1000\t/* Allow empty relative pathname */",
+      "firstLine": 106,
+      "id": "AT_EMPTY_PATH",
+      "lastLine": 106,
+      "memberPath": "linux-6.8/include/uapi/linux/fcntl.h",
+      "memberSHA256": "cd29391a24dec667584a34cbb5740e166de08df3acb9a507d519af539aa0ede5",
+      "signed": true,
+      "value": 4096,
+      "width": 32
+    },
+    {
+      "conditions": [
         "#ifndef _UAPI_LINUX_AUDIT_H_"
       ],
       "declaration": "#define AUDIT_ADD_RULE\t\t1011\t/* Add syscall filtering rule */",
@@ -1549,6 +1563,20 @@
     },
     {
       "conditions": [
+        "#ifndef __ASM_FCNTL_H"
+      ],
+      "declaration": "#define O_DIRECTORY\t 040000\t/* must be a directory */",
+      "firstLine": 23,
+      "id": "O_DIRECTORY",
+      "lastLine": 23,
+      "memberPath": "linux-6.8/arch/arm64/include/uapi/asm/fcntl.h",
+      "memberSHA256": "6d43602d5db08d4f4acda256ba09009c43b9d93b9283ad9dd75ce7c9dd2b6864",
+      "signed": true,
+      "value": 16384,
+      "width": 32
+    },
+    {
+      "conditions": [
         "#ifndef _ASM_GENERIC_FCNTL_H",
         "#ifndef O_EXCL"
       ],
@@ -1589,6 +1617,21 @@
       "memberSHA256": "0908276bc4c3da9314d4986bd07c19f9ce8f403f602d40a8be0599249db95515",
       "signed": true,
       "value": 2048,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _ASM_GENERIC_FCNTL_H",
+        "#ifndef O_PATH"
+      ],
+      "declaration": "#define O_PATH\t\t010000000",
+      "firstLine": 85,
+      "id": "O_PATH",
+      "lastLine": 85,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/fcntl.h",
+      "memberSHA256": "0908276bc4c3da9314d4986bd07c19f9ce8f403f602d40a8be0599249db95515",
+      "signed": true,
+      "value": 2097152,
       "width": 32
     },
     {
@@ -2491,6 +2534,18 @@
       "memberSHA256": "2807c5c2e1ad8128b37438f81cf9776b52fb664b48d93e2ea8edb06846eda90d",
       "signed": true,
       "value": 94,
+      "width": 32
+    },
+    {
+      "conditions": [],
+      "declaration": "#define __NR_fchmodat2 452",
+      "firstLine": 821,
+      "id": "__NR_fchmodat2",
+      "lastLine": 821,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/unistd.h",
+      "memberSHA256": "2807c5c2e1ad8128b37438f81cf9776b52fb664b48d93e2ea8edb06846eda90d",
+      "signed": true,
+      "value": 452,
       "width": 32
     },
     {

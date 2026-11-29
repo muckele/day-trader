@@ -2187,6 +2187,45 @@
       "memberPath": "linux-6.8/include/uapi/asm-generic/unistd.h",
       "signed": true,
       "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _ASM_GENERIC_FCNTL_H",
+        "#ifndef O_PATH"
+      ],
+      "id": "O_PATH",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/fcntl.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_FCNTL_H"
+      ],
+      "id": "O_DIRECTORY",
+      "kind": "define",
+      "memberPath": "linux-6.8/arch/arm64/include/uapi/asm/fcntl.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_FCNTL_H"
+      ],
+      "id": "AT_EMPTY_PATH",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/fcntl.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [],
+      "id": "__NR_fchmodat2",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/unistd.h",
+      "signed": true,
+      "width": 32
     }
   ],
   "version": 1

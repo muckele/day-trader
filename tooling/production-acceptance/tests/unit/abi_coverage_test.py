@@ -30,7 +30,7 @@ ARCHIVE = Path('/Users/Matt/day-trader-references/m4-linux-aarch64-offline-repai
 ARCHIVE_SHA = 'c969dea4e8bb6be991bbf7c010ba0e0a5643a3a8d8fb0a2aaa053406f1e965f3'
 INVENTORY = ROOT / 'appliance/abi-inventory.json'
 COVERAGE_V2 = ROOT / 'appliance/abi-coverage-v2.json'
-COVERAGE_V2_SHA = '28e455c19f8599d23cdbe9d0851e41385cb72d153b79d33e02efabb2a7d475b9'
+COVERAGE_V2_SHA = '2481c899f53b4fcaa3638cb68aac8ae12c934d2d4890e8f019dcb0f42f520f6a'
 EVENT_REFERENCE = ROOT / 'appliance/bootstrap-event-reference.json'
 EVENT_REFERENCE_SHA = 'a2e1be5762976e07f270c6646ce5e4d94c48efcc2c78dacaf29ed3e32471be7d'
 # Stage 2 Task 2: the event reference v2 (contract S3), one of its five digest pins.
@@ -268,6 +268,9 @@ PROBE_FILE = 'confinement_probe.py'
 PROBE_PATH = ROOT / 'tests/guest' / PROBE_FILE
 # Stage 2 Task 3 (scan X1): the native event port joins GUEST_MODULES, with one SITE_ARGS row per syscall site.
 EVENT_PORT_FILE = 'event_port.py'
+# Stage 2 Task 5 (scan X1): the native storage port's syscall site joins the per-site tables, and its Linux values are
+# named storage.py module constants (STORAGE_PORT_ABI_CONSTANTS and the tables after it).
+STORAGE_FILE = 'storage.py'
 _conf_spec = importlib.util.spec_from_file_location('abi_coverage_confinement', GUEST / 'confinement.py')
 confinement = importlib.util.module_from_spec(_conf_spec)
 sys.modules[_conf_spec.name] = confinement
@@ -348,6 +351,7 @@ SYSCALL_SITES = {
     '__NR_chroot': frozenset({PROBE_FILE}),
     '__NR_close_range': frozenset({'confinement.py', PROBE_FILE}),
     '__NR_connect': frozenset({PROBE_FILE}),
+    '__NR_fchmodat2': frozenset({STORAGE_FILE}),
     '__NR_fcntl': frozenset({'confinement.py'}),
     '__NR_getsockopt': frozenset({EVENT_PORT_FILE}),
     '__NR_inotify_add_watch': frozenset({EVENT_PORT_FILE}),
@@ -602,6 +606,9 @@ SITE_ARGS = {
     (EVENT_PORT_FILE, 'NativeEventPort.add_inotify_watch', 0): ('__NR_inotify_add_watch', {}),
     (EVENT_PORT_FILE, 'NativeEventPort._send', 0): ('__NR_sendto', {}),
     (EVENT_PORT_FILE, 'NativeEventPort._receive', 0): ('__NR_recvmsg', {}),
+    # guest/storage.py (Stage 2 Task 5, C10-67): chmod through the descriptor itself, named arguments only
+    # (STORAGE_PORT_SITE_ARGUMENTS).
+    (STORAGE_FILE, 'NativeStoragePort.chmod', 0): ('__NR_fchmodat2', {}),
 }
 # SYSCALL_SITES is derived from the per-site table (nr symbol -> files); the test also checks it against the AST.
 
@@ -1079,6 +1086,50 @@ EVENT_PORT_BODY_INTS = {
     'NativeEventPort.send_audit_marker': [0, 0],        # marker and netlink sequences are non-zero
 }
 
+# Stage 2 Task 5 (contract S6; C10-65, C10-67): guest/storage.py NativeStoragePort. Linux values are module constants:
+# each ABI constant is exactly its coverage v2 symbol; each flag set is exactly its expression of those names.
+STORAGE_PORT_ABI_CONSTANTS = {
+    '_O_RDONLY': ('O_RDONLY',), '_O_NONBLOCK': ('O_NONBLOCK',), '_O_DIRECTORY': ('O_DIRECTORY',),
+    '_O_NOFOLLOW': ('O_NOFOLLOW',), '_O_CLOEXEC': ('O_CLOEXEC',), '_O_PATH': ('O_PATH',),
+    '_AT_EMPTY_PATH': ('AT_EMPTY_PATH',),
+}
+# Kernel behaviour (R13, cited) and port policy: name -> (value, justification).
+STORAGE_PORT_POLICY_LITERALS = {
+    '_STAT_BLOCK_BYTES': (512, 'R13: st_blocks counts 512-byte units: linux-6.8/fs/stat.c:802-808 '
+                               '__inode_add_bytes adds bytes >> 9 to i_blocks, which generic_fillattr reports as '
+                               'st_blocks (:64); tmpfs charges each page that way (mm/shmem.c:210-238 through '
+                               'include/linux/quotaops.h:245-249, :324-327, CONFIG_QUOTA unset)'),
+    '_ZERO_BYTES': (0, 'readable(fd) is a zero-byte read(2) on the descriptor: it needs the descriptor open for '
+                       'reading (FMODE_READ, linux-6.8/fs/read_write.c:460-461 vfs_read) and reads no content'),
+}
+STORAGE_PORT_STRUCTURAL = {
+    '_DIRECTORY': '_O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC',
+    '_READ_DIRECTORY': '_O_RDONLY | _DIRECTORY',
+    '_PATH_DIRECTORY': '_O_PATH | _DIRECTORY',
+    '_READ_FILE': '_O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC',
+    '_EMPTY_PATH': "b''",
+}
+# The one syscall site's argument list after the number, exactly (unparsed).
+STORAGE_PORT_SITE_ARGUMENTS = {
+    (STORAGE_FILE, 'NativeStoragePort.chmod', 0): ('fd', '_EMPTY_PATH', 'mode', '_AT_EMPTY_PATH'),
+}
+# Every open(...) call of the port, in source order per method: (path, flags, dir_fd) unparsed (None: no dir_fd). A
+# directory's flags are chosen by STORAGE_PORT_DIRECTORY_FLAGS: O_PATH exactly when its owner cannot read it (C10-67).
+STORAGE_PORT_OPEN_CALLS = {
+    'NativeStoragePort.open_root': [("'/'", '_READ_DIRECTORY', None), ('part', '_READ_DIRECTORY', 'parent'),
+                                    ('name', '_READ_DIRECTORY', 'parent')],
+    'NativeStoragePort.list_names': [('_SELF', '_READ_DIRECTORY', 'fd')],
+    'NativeStoragePort.open_directory': [('_name(name)', 'flags', 'fd')],
+    'NativeStoragePort.open_file': [('_name(name)', '_READ_FILE', 'fd')],
+}
+STORAGE_PORT_DIRECTORY_FLAGS = '_READ_DIRECTORY if expected.mode & _statmod.S_IRUSR else _PATH_DIRECTORY'
+# The module functions of the native port besides its methods; with the methods, their bodies hold only these ints.
+STORAGE_PORT_FUNCTIONS = ('_native_policy', '_seal_native_gate', '_mount_rows', '_swap_names')
+STORAGE_PORT_BODY_INTS = {
+    '_native_policy': [0],                   # C7: writable_disks 0, the value _policy requires
+    'NativeStoragePort.chmod': [0, 0o7777],  # a mode is the permission bits _metadata bounds (0 to 0o7777)
+}
+
 
 def _coverage():
     data = json.loads(COVERAGE_V2.read_bytes())
@@ -1143,7 +1194,8 @@ class CodeBindingTests(unittest.TestCase):
     event-constant literals of guest/topology.py here (test_topology_event_literals_match_named_symbols: every audit
     rule word, _ROUTE_GROUPS, _INOTIFY_MASK, the route, audit and netlink kinds and flags, the status mask, the
     overflow bits and the 'c00000b7' arch text), and CoverageTests checks every id shared with the event reference
-    has the same value. Syscall numbers are bound here (ruling R14).
+    has the same value. Syscall numbers are bound here (ruling R14). Stage 2 Task 5 binds the native storage port's
+    constants, open flags and fchmodat2 site in guest/storage.py (STORAGE_PORT_*).
 
     Known uncovered ABI surface (ruling R13), deliberately NOT derived here: the capset structs (only divisibility of
     bytearray(24) by _LINUX_CAPABILITY_U32S_3 is checked; the 12-byte element size is not derivable), struct
@@ -1163,7 +1215,7 @@ class CodeBindingTests(unittest.TestCase):
         cls.nr_by_value = {v: k for k, v in V.items() if k.startswith('__NR_')}
         assert len(cls.nr_by_value) == sum(1 for k in V if k.startswith('__NR_'))
         cls.trees = {name: ast.parse((GUEST / name).read_text())
-                     for name in ('confinement.py', 'topology.py', EVENT_PORT_FILE)}
+                     for name in ('confinement.py', 'topology.py', EVENT_PORT_FILE, STORAGE_FILE)}
         cls.trees[PROBE_FILE] = ast.parse(PROBE_PATH.read_text())
         cls.scoped = {name: _scoped_nodes(ast.parse((GUEST / name).read_text())) for name in GUEST_MODULES}
         cls.scoped[PROBE_FILE] = _scoped_nodes(cls.trees[PROBE_FILE])
@@ -2436,6 +2488,115 @@ class CodeBindingTests(unittest.TestCase):
                 compares.setdefault(qual, []).append(
                     (ast.unparse(node.left), type(node.ops[0]).__name__, ast.unparse(node.comparators[0])))
         self.assertEqual(compares, EVENT_PORT_ERRNO_COMPARES)
+
+
+    # --- Stage 2 Task 5: the native storage port (guest/storage.py; contract S6, C10-65, C10-67) -------------------
+    def storage_module_values(self):
+        """name -> value node of every single-name module-level assignment in storage.py; a name bound twice fails."""
+        found = {}
+        for node in self.nodes(STORAGE_FILE, '<module>', ast.Assign):
+            if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                self.assertNotIn(node.targets[0].id, found, node.targets[0].id)
+                found[node.targets[0].id] = node.value
+        return found
+
+    def test_storage_port_syscall_site_uses_covered_number_and_named_arguments(self):
+        """C10-67: the native storage port's only syscall(...) site is fchmodat2 on the descriptor itself: a SITE_ARGS
+        row with a covered literal number, no int literal argument, no nested int constant, no keyword and exactly its
+        STORAGE_PORT_SITE_ARGUMENTS list."""
+        found = {key: call for key, (call, _) in self.site_table().items() if key[0] == STORAGE_FILE}
+        rows = {key for key in SITE_ARGS if key[0] == STORAGE_FILE}
+        self.assertEqual(set(found), rows)
+        self.assertEqual(set(STORAGE_PORT_SITE_ARGUMENTS), rows)
+        self.assertEqual(len(list(_syscall_calls(self.trees[STORAGE_FILE]))), len(rows))
+        for key, call in found.items():
+            with self.subTest(site=key):
+                self.assertEqual(SITE_ARGS[key], ('__NR_fchmodat2', {}))
+                self.assertEqual(tuple(ast.unparse(arg) for arg in call.args[1:]), STORAGE_PORT_SITE_ARGUMENTS[key])
+                self.assertEqual([_int_constants(arg) for arg in call.args[1:]], [[]] * (len(call.args) - 1))
+                self.assertEqual(call.keywords, [])
+
+    def test_storage_port_constants_match_named_symbols(self):
+        """Each native storage port constant is one table entry: a coverage v2 symbol, a cited R13 or policy value,
+        or a fixed expression of those names. Each flag set is a disjoint OR of exactly its symbols; the O_PATH set is
+        the whole O_PATH_FLAGS (linux-6.8/fs/open.c:1186, :1266-1270), so the kernel strips nothing from it."""
+        values = self.storage_module_values()
+        names = list(STORAGE_PORT_ABI_CONSTANTS) + list(STORAGE_PORT_POLICY_LITERALS) + list(STORAGE_PORT_STRUCTURAL)
+        self.assertEqual(len(names), len(set(names)))
+        self.assertLessEqual(set(names), set(values))
+        for name, symbols in STORAGE_PORT_ABI_CONSTANTS.items():
+            with self.subTest(constant=name):
+                self.assertEqual(self.or_elements(values[name]), [self.covered(s) for s in symbols], name)
+        for name, (value, reason) in STORAGE_PORT_POLICY_LITERALS.items():
+            with self.subTest(policy=name):
+                self.assertIs(type(value), int)
+                self.assertGreater(len(reason), 30, name)
+                self.assertEqual(_eval_int(values[name]), value, name)
+                self.assertNotIn(name, self.V)
+        for name, text in STORAGE_PORT_STRUCTURAL.items():
+            self.assertEqual(ast.unparse(values[name]), text, name)
+
+        def flag_symbols(node):
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+                return flag_symbols(node.left) + flag_symbols(node.right)
+            self.assertIsInstance(node, ast.Name, ast.unparse(node))
+            if node.id in STORAGE_PORT_ABI_CONSTANTS:
+                return list(STORAGE_PORT_ABI_CONSTANTS[node.id])
+            self.assertIn(node.id, STORAGE_PORT_STRUCTURAL)
+            return flag_symbols(values[node.id])
+        for name, symbols in (('_PATH_DIRECTORY', ('O_PATH', 'O_DIRECTORY', 'O_NOFOLLOW', 'O_CLOEXEC')),
+                              ('_READ_DIRECTORY', ('O_RDONLY', 'O_DIRECTORY', 'O_NOFOLLOW', 'O_CLOEXEC')),
+                              ('_READ_FILE', ('O_RDONLY', 'O_NOFOLLOW', 'O_NONBLOCK', 'O_CLOEXEC'))):
+            with self.subTest(flags=name):
+                got = flag_symbols(values[name])
+                self.assertEqual(sorted(got), sorted(symbols))
+                acc = 0
+                for symbol in got:
+                    self.assertEqual(acc & self.covered(symbol), 0, (name, symbol))  # disjoint flag bits
+                    acc |= self.covered(symbol)
+
+    def test_storage_port_opens_pass_named_flags_and_choose_o_path_for_unreadable_directories(self):
+        """Every open(...) of the port passes a named flag set (never an int) and at most a dir_fd keyword, exactly as
+        STORAGE_PORT_OPEN_CALLS lists; open_directory picks O_PATH exactly when the owner lacks read (C10-67)."""
+        found = {}
+        for qual, node in self.scoped[STORAGE_FILE]:
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'open':
+                found.setdefault(qual, []).append(node)
+        got = {}
+        for qual, calls in found.items():
+            rows = []
+            for call in _source_order(calls):
+                keywords = {k.arg: ast.unparse(k.value) for k in call.keywords}
+                self.assertLessEqual(set(keywords), {'dir_fd'}, (qual, ast.unparse(call)))
+                self.assertEqual(len(call.args), 2, (qual, ast.unparse(call)))
+                self.assertEqual(_int_constants(call), [], (qual, ast.unparse(call)))
+                rows.append((ast.unparse(call.args[0]), ast.unparse(call.args[1]), keywords.get('dir_fd')))
+            got[qual] = rows
+        self.assertEqual(got, STORAGE_PORT_OPEN_CALLS)
+        choices = [ast.unparse(n.value)
+                   for n in self.nodes(STORAGE_FILE, 'NativeStoragePort.open_directory', ast.Assign)
+                   if ast.unparse(n.targets[0]) == 'flags']
+        self.assertEqual(choices, [STORAGE_PORT_DIRECTORY_FLAGS])
+
+    def test_storage_port_function_bodies_hold_only_listed_ints(self):
+        """No Linux value is spelled inside the native storage port: the int constants of each NativeStoragePort
+        method and of each STORAGE_PORT_FUNCTIONS body are exactly its STORAGE_PORT_BODY_INTS entry (in source order),
+        apart from the syscall number SITE_ARGS binds."""
+        tree = ast.parse((GUEST / STORAGE_FILE).read_text())
+        port = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'NativeStoragePort']
+        self.assertEqual(len(port), 1)
+        functions = [('NativeStoragePort.' + f.name, f) for f in port[0].body if isinstance(f, ast.FunctionDef)]
+        module = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+        self.assertLessEqual(set(STORAGE_PORT_FUNCTIONS), set(module))
+        functions += [(name, module[name]) for name in STORAGE_PORT_FUNCTIONS]
+        found = {}
+        for qual, node in functions:
+            numbers = {id(call.args[0]) for call in _syscall_calls(node) if call.args}
+            ints = [n.value for n in _source_order(n for n in ast.walk(node) if isinstance(n, ast.Constant)
+                                                   and type(n.value) is int and id(n) not in numbers)]
+            if ints:
+                found[qual] = ints
+        self.assertEqual(found, STORAGE_PORT_BODY_INTS)
 
 
 if __name__ == '__main__':

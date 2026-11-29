@@ -281,9 +281,10 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
     - Any in-scope difference is a stop for the owner. The allowlist of expected in-scope differences is empty.
     - On the Mac, `finalize` compares every payload member's SHA-256 in the build record with `git archive` of the reviewed commit, excluding only `build-epoch.json`.
   - **Kernel (S2-D6 A).** The pinned upstream 6.8 tarball (`c969dea4…65f3`) is built from `make allnoconfig` plus the committed fragment `appliance/kernel/acceptance-6.8.config`:
-    - **`=y`:** every manifest feature; the parents `NET`, `SYSVIPC`, `VIRTIO_MENU`, `BLK_DEV`, `HW_RANDOM`, `BLK_DEV_INITRD`; and `IPC_NS`, `PCI`, `PCI_HOST_GENERIC`, `VIRTIO_PCI`, `VIRTIO_MMIO`, `EXT4_FS`, `DEVTMPFS`, `DEVTMPFS_MOUNT`, `UNIX`, `INET`, `IPV6`, `HW_RANDOM_VIRTIO`, `BINFMT_ELF`, `BINFMT_SCRIPT`, `IKCONFIG`, `IKCONFIG_PROC`, `RTC_CLASS`, `RTC_DRV_PL031`, `COREDUMP`;
+    - **`=y`:** every manifest feature; the parents `NET`, `SYSVIPC`, `VIRTIO_MENU`, `BLK_DEV`, `HW_RANDOM`, `BLK_DEV_INITRD`; and `IPC_NS`, `PCI`, `PCI_HOST_GENERIC`, `VIRTIO_PCI`, `VIRTIO_MMIO`, `EXT4_FS`, `DEVTMPFS`, `DEVTMPFS_MOUNT`, `UNIX`, `INET`, `IPV6`, `HW_RANDOM_VIRTIO`, `BINFMT_ELF`, `BINFMT_SCRIPT`, `IKCONFIG`, `IKCONFIG_PROC`, `RTC_CLASS`, `RTC_DRV_PL031`, `COREDUMP`, `SWAP`;
     - **not set:** `SECURITY` (no LSM at all), `NETFILTER`, `COMPAT` (INFERENCE: Apple silicon has no AArch32 EL0), `MODULES`, `CHECKPOINT_RESTORE`, `EXPERT`;
     - **why `COREDUMP` and `EXPERT`** (ruling S2-R11, reference review C5): S4's kill pair needs the AUDIT_ANOM_ABEND (1701) record, which `audit_core_dumps` logs only from `do_coredump`; without `CONFIG_COREDUMP` that is an empty inline (`include/linux/coredump.h:43-46`). `COREDUMP` is `default y` but visible only `if EXPERT` (`fs/Kconfig.binfmt:171-173`), so the fragment pins `COREDUMP=y` and keeps `EXPERT` unset. Task 18 carries both lines;
+    - **why `SWAP`** (ruling S2-R22): `SWAP` is a visible prompt (`mm/Kconfig:15-18`), so `allnoconfig` leaves it unset, and without it `/proc/swaps` does not exist (`mm/Makefile:72`; `mm/swapfile.c:2685-2690`). The unchanged no-swap checks (`check_appliance` and the native storage port's observer) require `/proc/swaps` with its header and no row, so the fragment pins `SWAP=y`. No swap device is configured: `swapon` needs `CAP_SYS_ADMIN` (`mm/swapfile.c:3002`), which no role holds. Neither check accepts a missing `/proc/swaps`. Task 18 carries the line;
     - **check:** after `olddefconfig` the build fails, before any upload, if any fragment line is missing from the generated `.config` or any forbidden option is set;
     - **output:** an uncompressed arm64 `Image` (INFERENCE: `VZLinuxBootLoader` needs it);
     - **declared:** `CONFIG_IPC_NS` joins the manifest feature list;
@@ -342,9 +343,9 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
     1. open `/dev/null` and `dup2` it onto 0, 1 and 2, before anything else;
     2. mount `proc` on `/proc` (`MS_NOSUID|MS_NODEV|MS_NOEXEC`);
     3. mount `sysfs` on `/sys` (`MS_NOSUID|MS_NODEV|MS_NOEXEC|MS_RDONLY`);
-    4. mount `tmpfs` on `/run` (`MS_NOSUID|MS_NODEV`, `mode=0755,size=268435456`);
+    4. mount `tmpfs` on `/run` (`MS_NOSUID|MS_NODEV`, `mode=0755,size=268435456,nr_inodes=4096`; ruling S2-R21);
     5. `mkdir('/run/acceptance', 0o755)`, then `mkdir('/run/acceptance/crash', 0o755)` (S2-R1, scan X14);
-    6. mount the 1 MiB crash tmpfs on `/run/acceptance/crash` (`MS_NOSUID|MS_NODEV|MS_NOEXEC`, `size=1024k`), with the mode that `guest/storage.py`'s crash-root admission accepts, pinned by a test;
+    6. mount the 1 MiB crash tmpfs on `/run/acceptance/crash` (`MS_NOSUID|MS_NODEV|MS_NOEXEC`, `size=1024k,nr_inodes=4096`; ruling S2-R21), with the mode that `guest/storage.py`'s crash-root admission accepts, pinned by a test;
     7. open `/dev/hvc0` and set it cfmakeraw-equivalent with `TCSAFLUSH`: no echo, no ISIG, at boot, before any role (C10-71);
     8. raise `lo` once with `SIOCSIFFLAGS`, through exactly one `AF_INET SOCK_DGRAM` socket opened and closed for it; no `AF_NETLINK` socket is created (scan X14);
     9. `execv(PYTHON, [PYTHON, '-I', '-B', '/opt/acceptance/guest/confinement.py', 'bootstrap'])`, with the absolute interpreter path as argv[0] (S2-R1, scan X29).
@@ -353,6 +354,8 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
   - **Native storage port** (`NativeStoragePort(bindings)`, from `LinuxBindings` only). It replaces the `NATIVE_STORAGE_PORT_UNAVAILABLE` failure (C10-65).
     - An unreadable directory is opened with `O_PATH` and changed with `fchmodat2(fd, "", mode, AT_EMPTY_PATH)`.
     - `list_names` excludes `.` and `..` (C10-67).
+    - **Policy** (ruling S2-R21): `NativeChildPort.storage_ports()` returns `storage.NATIVE_POLICY`, C7's fixed values with `tmpfs_inodes` 4096. The run and crash tmpfs inode limits must equal it, and the kernel default depends on RAM (`mm/shmem.c:140-146`, `:4312`), so init steps 4 and 6 mount both with exactly `nr_inodes=4096`. The value is provisional and unmeasured: Phase 3 measures it, and Task 23 may tighten it with owner approval (S2-R6).
+    - **Gate** (ruling S2-R20): each confinement instance loads its own `storage.py` instance, fresh from the file beside it, and seals that instance's gate once with its own `LinuxBindings` seal; `storage.py` still never imports confinement (P17). This replaces the shared per-process instance and its identity check.
   - **Native topology port and device source:**
     - `select_native_topology_port(platform_name, machine, *, kernel)` opens only `NATIVE_OBSERVATION_PATHS`, with `O_RDONLY|O_CLOEXEC|O_NOFOLLOW`, reading at most 65536 bytes.
     - `NativeGuestDeviceSource.observe(expected)` maps the observed drivers to the five `HOST_DEVICES` labels and fails `DEVICE_DENIED` on any extra device or any NIC (S2-R1, scan X13). M20 measures the list.
@@ -669,10 +672,14 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
 | S2-R17 | Task 3 concern 2: install keeps the native port's fixed setup sequences 1 and 2; the event owner's own audit-request and marker sequences start above them and never collide, and a test binds it. Applied by Task 4. | S2 |
 | S2-R18 | Task 4 review M1: a `SECCOMP_ARCH_KILL` result fails the probe epoch closed (`KILL_EXPECTATION_UNAVAILABLE`) instead of registering an expectation. No reviewed AArch32 record shape exists (no `killSyscall`; the AArch32 audit arch is not covered), and the branch is unreachable with `CONFIG_COMPAT=n`. A tightening of S2-D4 A's text, to surface at the next owner stop. | S4 |
 | S2-R19 | Task 4 review M2, M4, M6, M8: the marker fence takes its poll bound from the native port; the stop clamps the cleanup end before its final fence, which never runs past the caller's cap; one health check after the final marker requires the lost counter to be 0 before STOPPED (a tightening); this table is in numeric order. | S2, S13 |
+| S2-R20 | Task 5 concern C1: each confinement instance loads its own storage instance and seals its native port gate once, replacing the shared per-process instance and its "storage module identity mismatch" check (named under P15); the task reviewer confirms no substitution path opens. | S6, Scope and no-weakening |
+| S2-R21 | Task 5 concern C2: the native storage policy's `tmpfs_inodes` is 4096, and init mounts `/run` and the crash tmpfs with exactly `nr_inodes=4096`; provisional and unmeasured, Phase 3 measures it and Task 23 may tighten it with owner approval. | S6 |
+| S2-R22 | Task 5 concern C3: the kernel fragment adds `CONFIG_SWAP=y` with no swap device configured (`swapon` needs `CAP_SYS_ADMIN`, which no role holds), so `/proc/swaps` exists and the unchanged no-swap checks can pass; neither check accepts a missing file. Task 18 carries it. | S5 |
 
 ## Scope and no-weakening
 
 - **P15.** CONTRACT's no-weakening exception scope (P15) is extended only by S2-D1–S2-D21 and Q1–Q12 (Q11 as widened by S2-R2, which the owner kept on 2026-11-28: "Keep it (Recommended)") (Stage 2 plan, Global Constraints; ruling S2-R7). Nothing else may remove or loosen an existing binding, seal, exact-key check or fail-closed path.
+  - Ruling S2-R20 removes one check: `guest/confinement.py` `_storage_module`'s "storage module identity mismatch" ImportError, which guarded reuse of the shared storage instance. The reuse path is gone: each confinement instance loads its own instance fresh from the file beside it (a module already registered under the name is replaced, never used) and seals its gate once.
 - **P14, restated for Stage 2** (S2-R1, scan X1):
   - a task that edits a `GUEST_MODULES` file, or a file in the probe binding, may adjust the per-site tables in `tests/unit/abi_coverage_test.py`, and lists each edit for its reviewer;
   - inventory, oracle and coverage-digest changes happen only through ABI-PIPELINE, in P44's three dispatches.

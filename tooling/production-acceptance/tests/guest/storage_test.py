@@ -1,9 +1,10 @@
 """Separately gated Task 14 native guest storage qualification, one case per role (C7, E5, R8).
 
 The final approved guest harness must inject a real per-role ``GuestStoragePort``: for each role, a filesystem and
-kernel port observed inside that role's own view and running as that role's UID. Default discovery fails
-unavailable: there is no host fallback, fake success, skip, platform auto-selection, VM launch, or filesystem
-mutation on import.
+kernel port observed inside that role's own view and running as that role's UID. Stage 2 Task 5: the filesystem is
+the confinement-sealed ``NativeStoragePort`` and the kernel port the role's ``NativeChildPort`` (C10-65). Default
+discovery fails unavailable: there is no host fallback, fake success, skip, platform auto-selection, VM launch, or
+filesystem mutation on import.
 """
 import importlib.util
 import pathlib
@@ -43,6 +44,11 @@ class StorageGuestTests(unittest.TestCase):
         policy, filesystem, kernel = self.storage_port.fixture(role, name)
         return storage.admit_role_storage(role, policy, filesystem, kernel), filesystem
 
+    def cleanup_case(self, role, name):
+        """The storage cleanup child's admission (P66): the scope roots as admitted, never the content's strictness."""
+        policy, filesystem, kernel = self.storage_port.fixture(role, name)
+        return storage.verify_role_scopes(role, policy, filesystem, kernel), filesystem
+
     def role_case(self, role):
         proof, _ = self.admit_case(role, 'readonly_base_all_writable_tmpfs_no_swap')
         self.assertEqual((proof.role, proof.uid, proof.scopes), (role, storage.UIDS[role], storage.ROLE_SCOPES[role]))
@@ -62,6 +68,13 @@ class StorageGuestTests(unittest.TestCase):
         result = storage.remove_role_state(proof)
         self.assertTrue(result.guest_private_state_removed)
         self.assertFalse(result.host_residue_erased)
+        self.storage_port.assert_owned_only(role)
+        # Stage 2 Task 5 (C10-67): a role-owned directory its owner cannot read (0000), holding content, is opened
+        # O_PATH, changed with fchmodat2(fd, "", mode, AT_EMPTY_PATH) and removed; no listing names '.' or '..'.
+        proof, filesystem = self.cleanup_case(role, 'cleanup_unreadable_directory')
+        self.assertFalse({'.', '..'} & set(filesystem.list_names(proof.crash_root_fd)))
+        result = storage.remove_role_state(proof)
+        self.assertTrue(result.guest_private_state_removed)
         self.storage_port.assert_owned_only(role)
 
     def test_controller_storage(self): self.role_case('CONTROLLER')

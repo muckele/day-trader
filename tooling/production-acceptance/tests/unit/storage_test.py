@@ -1,5 +1,9 @@
 """Synthetic Task 14 per-role storage contract tests (C7, E5, R8); no native filesystem is touched.
 
+Stage 2 Task 5 (NativeStoragePortTests): the native storage port over an in-memory Linux view that stands in for the
+sealed LinuxBindings. The bindings are forged with confinement's private seals only so that the port's gate sees the
+native type; nothing here is native evidence (tests/guest/storage_test.py is the gated native qualification).
+
 Each double is ONE role's view as that role sees it after the Task 8b pivot: '/' and the scope parents are
 root-owned 0755, and the five scopes ROLE_SCOPES[role] are role-owned 0700 tmpfs roots. /tmp, /var and the role's
 run directory share the bounded /run tmpfs (device 7), /dev/shm is the role's own 64 MiB tmpfs (device 9) and
@@ -7,11 +11,17 @@ run directory share the bounded /run tmpfs (device 7), /dev/shm is the role's ow
 port runs as (P17) and the role's own mounts.
 """
 import dataclasses
+import errno
+import hashlib
 import importlib.util
+import json
 import pathlib
+import stat as statmod
 import sys
 import traceback
+import types
 import unittest
+from unittest.mock import ANY
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -932,6 +942,544 @@ class StorageTests(unittest.TestCase):
                            ('zero inode', ('PROXY', 10004, ((identities[0][0], 7, 0),) + identities[1:]))):
             with self.subTest(digest=name):
                 self.denied(lambda args=args: storage.scope_digest(*args))
+
+
+# --- Stage 2 Task 5: the native storage port (contract S6; C10-65, C10-67) ----------------------------------------
+# confinement loads its own storage instance and seals that instance's native port gate with its own LinuxBindings
+# seal; the standalone `storage` instance above has no gate, so it can never build a native port.
+_conf_spec = importlib.util.spec_from_file_location('task5_storage_confinement', ROOT / 'guest/confinement.py')
+confinement = importlib.util.module_from_spec(_conf_spec)
+sys.modules[_conf_spec.name] = confinement
+_conf_spec.loader.exec_module(confinement)
+COVERAGE = ROOT / 'appliance/abi-coverage-v2.json'
+_COVERAGE = None
+
+
+def cov(name):
+    """The coverage v2 value of NAME; a missing id fails as an assertion when a case runs."""
+    global _COVERAGE
+    if _COVERAGE is None:
+        _COVERAGE = {r['id']: r['value'] for r in json.loads(COVERAGE.read_bytes())['records']}
+    if name not in _COVERAGE:
+        raise AssertionError(name + ': symbol absent from coverage v2')
+    return _COVERAGE[name]
+
+
+def makedev(major, minor):
+    """The view's own st_dev encoding (Linux new_encode_dev for small numbers); a test literal."""
+    return (major << 8) | minor
+
+
+# The view's devices as mountinfo prints them (major, minor): the run tmpfs, the crash tmpfs, the role's /dev/shm,
+# the read-only base disk, devtmpfs and the role's proc. Test literals.
+RUN_TMPFS, CRASH_TMPFS, SHM_TMPFS, BASE_DISK, DEVTMPFS, PROC = (0, 24), (0, 25), (0, 26), (254, 0), (0, 5), (0, 27)
+PAGE = 4096
+DEFAULT_SHM_INODES = 251658  # a kernel-default tmpfs inode count (no nr_inodes): /dev/shm is exempt (C7)
+SWAPS_HEADER = 'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n'  # linux-6.8/mm/swapfile.c:2636
+AT_REMOVEDIR = 'AT_REMOVEDIR'  # how the view records unlinkat's AT_REMOVEDIR (os.rmdir(name, dir_fd=fd))
+TYPE_BITS = {'DIRECTORY': statmod.S_IFDIR, 'FILE': statmod.S_IFREG, 'SYMLINK': statmod.S_IFLNK,
+             'OTHER': statmod.S_IFIFO}
+
+
+class LinuxNode:
+    next_inode = 7000
+
+    def __init__(self, kind, mode, uid, device, *, size=0, blocks=0, nlink=1, children=None):
+        self.kind, self.mode, self.uid, self.gid, self.device = kind, mode, uid, uid, makedev(*device)
+        self.size, self.blocks, self.nlink = size, blocks, nlink
+        self.children = dict(children or {})
+        self.inode = LinuxNode.next_inode
+        LinuxNode.next_inode += 1
+
+
+class LinuxView:
+    """One role's view after the Task 8b pivot, as Linux shows it to the native storage port, running as the role.
+
+    Owner bits apply to nodes the role owns and other bits to the rest: a lookup needs x on the directory, a read-only
+    open r on the node, getdents64 a descriptor opened for reading, an unlink or rmdir w and x on the directory.
+    O_PATH needs no access to the node (linux-6.8/fs/open.c:1266-1270) and gives a descriptor that cannot be read or
+    listed (EBADF, fs/file.c:1157-1160 and fs/readdir.c:405). fchmodat2 resolves an empty path only with
+    AT_EMPTY_PATH (fs/namei.c:196-199) and changes only an owned node. Every call is recorded in CALLS in its
+    syscall's shape; RETURNED pairs each open with the descriptor it returned. A FIFO opened without O_NONBLOCK, a
+    path argument to fchmodat2, a path-following stat or any other syscall number fails the test.
+    """
+    def __init__(self, role='BROWSER'):
+        self.role, self.uid = role, UIDS[role]
+        self.calls, self.returned, self.fds, self.next_fd = [], [], {}, 20
+        own = lambda device, **kw: LinuxNode('DIRECTORY', 0o700, self.uid, device, **kw)
+        system = lambda **kw: LinuxNode('DIRECTORY', 0o755, 0, RUN_TMPFS, **kw)
+        self.tree = system(children={
+            'run': system(children={'acceptance': system(children={
+                role.lower(): own(RUN_TMPFS), 'crash': own(CRASH_TMPFS)})}),
+            'tmp': own(RUN_TMPFS), 'var': own(RUN_TMPFS),
+            'dev': system(children={'shm': own(SHM_TMPFS)})})
+        name = role.lower()
+        mount = lambda ident, parent, device, root, point, fstype, opts, sup: (
+            '%d %d %d:%d %s %s %s - %s %s %s' % ((ident, parent) + device + (root, point, opts, fstype, fstype, sup)))
+        self.mounts = [mount(1, 0, RUN_TMPFS, '/' + name + '/.root', '/', 'tmpfs', 'rw,relatime', 'rw,size=262144k')]
+        self.mounts += [mount(2 + i, 1, BASE_DISK, '/' + d, '/' + d, 'ext4', 'ro,relatime', 'ro')
+                        for i, d in enumerate(('opt', 'usr', 'lib', 'lib64', 'etc'))]
+        self.mounts += [
+            mount(7, 1, RUN_TMPFS, '/' + name + '/.state/tmp', '/tmp', 'tmpfs', 'rw,relatime', 'rw,size=262144k'),
+            mount(8, 1, RUN_TMPFS, '/' + name + '/.state/var', '/var', 'tmpfs', 'rw,relatime', 'rw,size=262144k'),
+            mount(9, 1, RUN_TMPFS, '/' + name + '/.state/run/acceptance/' + name, '/run/acceptance/' + name, 'tmpfs',
+                  'rw,relatime', 'rw,size=262144k'),
+            mount(10, 1, SHM_TMPFS, '/', '/dev/shm', 'tmpfs', 'rw,nosuid,nodev,noexec,relatime',
+                  'rw,size=65536k,mode=700'),
+            mount(11, 1, CRASH_TMPFS, '/' + name, '/run/acceptance/crash', 'tmpfs', 'rw,relatime', 'rw,size=1024k'),
+            mount(12, 1, DEVTMPFS, '/null', '/dev/null', 'devtmpfs', 'rw,relatime', 'rw,size=4096k'),
+            mount(13, 1, PROC, '/', '/proc', 'proc', 'rw,nosuid,nodev,noexec,relatime', 'rw')]
+        run = (RUN_BYTES // PAGE, PAGE, 4096)
+        self.statfs = {'/run/acceptance/' + name: run, '/tmp': run, '/var': run,
+                       '/dev/shm': (SHM_BYTES // PAGE, PAGE, DEFAULT_SHM_INODES),
+                       '/run/acceptance/crash': (CRASH_BYTES // PAGE, PAGE, 4096)}
+        self.files = {'/proc/swaps': SWAPS_HEADER,
+                      '/proc/self/status': 'Name:\tpython3\nUid:\t%d\t%d\t%d\t%d\n' % ((self.uid,) * 4)}
+        self.os = types.SimpleNamespace(
+            open=self._open, fstat=self._fstat, stat=self._stat, listdir=self._listdir, unlink=self._unlink,
+            rmdir=self._rmdir, read=self._read, close=self._close, statvfs=self._statvfs, makedev=makedev)
+
+    # --- the view ---------------------------------------------------------------------------------------------
+    def node(self, path):
+        node = self.tree
+        for part in path.strip('/').split('/'):
+            if part: node = node.children[part]
+        return node
+
+    def place(self, path, node):
+        parent, name = path.rsplit('/', 1)
+        self.node(parent or '/').children[name] = node
+        return node
+
+    def opened(self, name):
+        """The descriptor the one open of NAME returned."""
+        found = [fd for call, fd in self.returned if call[2 if call[0] == 'openat' else 1] == name]
+        assert len(found) == 1, (name, found)
+        return found[0]
+
+    def _need(self, node, bits):
+        granted = (node.mode >> 6) & 7 if node.uid == self.uid else node.mode & 7
+        if granted & bits != bits: raise PermissionError(errno.EACCES, 'view: permission denied')
+
+    def _entry(self, fd):
+        if fd not in self.fds: raise OSError(errno.EBADF, 'view: bad descriptor')
+        return self.fds[fd]
+
+    def _child(self, directory, name):
+        self._need(directory, 1)
+        if name not in directory.children: raise FileNotFoundError(errno.ENOENT, 'view: no entry')
+        return directory.children[name]
+
+    def _result(self, node):
+        return types.SimpleNamespace(st_mode=TYPE_BITS[node.kind] | node.mode, st_uid=node.uid, st_gid=node.gid,
+                                     st_dev=node.device, st_ino=node.inode, st_nlink=node.nlink,
+                                     st_size=node.size, st_blocks=node.blocks)
+
+    # --- LinuxBindings.os -------------------------------------------------------------------------------------
+    def _open(self, path, flags, mode=0o777, *, dir_fd=None):
+        call = ('openat', dir_fd, path, flags) if dir_fd is not None else ('open', path, flags)
+        self.calls.append(call)
+        O_PATH, O_DIRECTORY, O_NOFOLLOW = cov('O_PATH'), cov('O_DIRECTORY'), cov('O_NOFOLLOW')
+        if dir_fd is None:
+            assert path == '/', path  # the port opens only '/' by path
+            node = self.tree
+        else:
+            directory = self._entry(dir_fd)['node']
+            if path == '.':
+                self._need(directory, 1)
+                node = directory
+            else:
+                node = self._child(directory, path)
+        if node.kind == 'SYMLINK' and flags & O_NOFOLLOW:
+            raise OSError(errno.ENOTDIR if flags & O_PATH else errno.ELOOP, 'view: symlink not followed')
+        if flags & O_DIRECTORY and node.kind != 'DIRECTORY':
+            raise NotADirectoryError(errno.ENOTDIR, 'view: not a directory')
+        if flags & O_PATH:
+            entry = dict(node=node, path=True, readable=False)
+        else:
+            assert flags & cov('O_ACCMODE') == cov('O_RDONLY'), flags
+            if node.kind == 'OTHER' and not flags & cov('O_NONBLOCK'):
+                raise AssertionError('a FIFO opened without O_NONBLOCK blocks')
+            self._need(node, 4)
+            entry = dict(node=node, path=False, readable=True)
+        fd, self.next_fd = self.next_fd, self.next_fd + 1
+        self.fds[fd] = entry
+        self.returned.append((call, fd))
+        return fd
+
+    def _fstat(self, fd):
+        return self._result(self._entry(fd)['node'])
+
+    def _stat(self, name, *, dir_fd, follow_symlinks=True):
+        self.calls.append(('fstatat', dir_fd, name, follow_symlinks))
+        if follow_symlinks: raise AssertionError('a path-following stat')
+        return self._result(self._child(self._entry(dir_fd)['node'], name))
+
+    def _listdir(self, fd):
+        self.calls.append(('getdents64', fd))
+        entry = self._entry(fd)
+        if not entry['readable']: raise OSError(errno.EBADF, 'view: O_PATH descriptor')
+        # A raw directory listing names '.' and '..' too; the port must drop both (C10-67).
+        return ['.', '..'] + list(entry['node'].children)
+
+    def _unlink(self, name, *, dir_fd):
+        self.calls.append(('unlinkat', dir_fd, name, 0))
+        directory = self._entry(dir_fd)['node']
+        self._need(directory, 3)
+        if self._child(directory, name).kind == 'DIRECTORY': raise IsADirectoryError(errno.EISDIR, 'view: EISDIR')
+        del directory.children[name]
+
+    def _rmdir(self, name, *, dir_fd):
+        self.calls.append(('unlinkat', dir_fd, name, AT_REMOVEDIR))
+        directory = self._entry(dir_fd)['node']
+        self._need(directory, 3)
+        node = self._child(directory, name)
+        if node.kind != 'DIRECTORY': raise NotADirectoryError(errno.ENOTDIR, 'view: ENOTDIR')
+        if node.children: raise OSError(errno.ENOTEMPTY, 'view: ENOTEMPTY')
+        del directory.children[name]
+
+    def _read(self, fd, count):
+        self.calls.append(('read', fd, count))
+        if not self._entry(fd)['readable']: raise OSError(errno.EBADF, 'view: not open for reading')
+        return b''
+
+    def _close(self, fd):
+        self.calls.append(('close', fd))
+        self._entry(fd)
+        del self.fds[fd]
+
+    def _statvfs(self, path):
+        self.calls.append(('statfs', path))
+        blocks, frsize, files = self.statfs[path]
+        return types.SimpleNamespace(f_blocks=blocks, f_frsize=frsize, f_files=files)
+
+    # --- LinuxBindings.syscall and read_file ------------------------------------------------------------------
+    def syscall(self, nr, *args):
+        if nr != cov('__NR_fchmodat2'): raise AssertionError(('unexpected syscall', nr))
+        fd, path, mode, flags = args
+        self.calls.append(('fchmodat2', fd, path.decode('ascii') if type(path) is bytes else path, mode, flags))
+        # AT_SYMLINK_NOFOLLOW is 0x100 (include/uapi/linux/fcntl.h:99), a test literal.
+        allowed = cov('AT_EMPTY_PATH') | 256
+        if flags & ~allowed: raise OSError(errno.EINVAL, 'view: EINVAL')
+        if path != b'': raise AssertionError('fchmodat2 with a path')
+        if not flags & cov('AT_EMPTY_PATH'): raise FileNotFoundError(errno.ENOENT, 'view: empty path')
+        node = self._entry(fd)['node']
+        if node.uid != self.uid: raise PermissionError(errno.EPERM, 'view: not the owner')
+        node.mode = mode & 0o7777
+        return 0
+
+    def read_file(self, path, limit=65536):
+        self.calls.append(('read_file', path))
+        if path == '/proc/self/mountinfo': return ('\n'.join(self.mounts) + '\n').encode('ascii')
+        if path not in self.files: raise FileNotFoundError(errno.ENOENT, 'view: no file')
+        return self.files[path].encode('ascii')
+
+
+def sealed(view, *, runtime=True, seal=None, kind=None):
+    """LinuxBindings over VIEW, forged with confinement's private seals (test-only), or an unsealed variant."""
+    identity = confinement.GuestRuntimeIdentity(
+        confinement.ProgramPin(confinement.PYTHON, 'a' * 64),
+        confinement.ProgramPin('/usr/lib/aarch64-linux-gnu/libc.so.6', 'b' * 64), 'c' * 64)
+    cls = kind or confinement.LinuxBindings
+    bindings = cls.__new__(cls)
+    if runtime:
+        bindings._runtime = confinement._ValidatedRuntime(identity, confinement._NATIVE_SEAL if seal is None else seal)
+    bindings.os, bindings.syscall, bindings.read_file = view.os, view.syscall, view.read_file
+    return bindings
+
+
+def native_child(view, bindings=None):
+    """The role's NativeChildPort over VIEW's sealed bindings; its storage side needs only the launch role and UID."""
+    launch = types.SimpleNamespace(role=view.role, uid=view.uid)
+    return confinement.NativeChildPort(bindings or sealed(view), launch, {})
+
+
+class NativeStoragePortTests(unittest.TestCase):
+    def need_native(self):
+        self.assertTrue(hasattr(confinement.storage, 'NativeStoragePort'), 'Stage 2 Task 5 native storage port absent')
+
+    def port(self, view):
+        self.need_native()
+        return confinement.storage.NativeStoragePort(sealed(view))
+
+    def flags(self, *names):
+        value = 0
+        for name in names:
+            value |= cov(name)
+        return value
+
+    def cleanup(self, view):
+        """The storage cleanup child's storage steps (_storage_cleanup_child) over the native child port."""
+        child = native_child(view)
+        policy, filesystem = child.storage_ports()
+        proof = confinement.storage.verify_role_scopes(view.role, policy, filesystem, child)
+        aggregate = confinement.storage.crash_aggregate(proof.crash_root_fd, proof=proof)
+        return aggregate, confinement.storage.remove_role_state(proof)
+
+    # --- the brief's three cases ------------------------------------------------------------------------------
+    def test_native_cleanup_of_unreadable_dir_uses_o_path_and_fchmodat2(self):
+        self.need_native()
+        O_PATH, O_DIRECTORY, O_NOFOLLOW, O_CLOEXEC = (cov(n) for n in ('O_PATH', 'O_DIRECTORY', 'O_NOFOLLOW',
+                                                                       'O_CLOEXEC'))
+        AT_EMPTY_PATH = cov('AT_EMPTY_PATH')
+        view = LinuxView('BROWSER')
+        # A role-owned directory its owner cannot read (or list), holding a file: Chromium-style 0000 state.
+        view.place('/run/acceptance/browser/.state', LinuxNode('DIRECTORY', 0o000, view.uid, RUN_TMPFS, children={
+            'Lock': LinuxNode('FILE', 0o600, view.uid, RUN_TMPFS, size=3, blocks=8)}))
+        rec = view
+        aggregate, result = self.cleanup(view)
+        self.assertIn(('openat', ANY, '.state', O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), rec.calls)
+        fd = rec.opened('.state')
+        self.assertIn(('fchmodat2', fd, '', 0o700, AT_EMPTY_PATH), rec.calls)
+        self.assertEqual(result, confinement.storage.CleanupResult(True, False, 'COMPLETE'))
+        self.assertEqual(view.node('/run/acceptance/browser').children, {})
+        self.assertEqual(aggregate.crash_contents_read, False)
+        # Listed only after the change, through a fresh read-only descriptor of the same directory; every descriptor
+        # the port opened is closed; no other chmod path exists.
+        listing = [fd2 for call, fd2 in rec.returned if call[0] == 'openat' and call[1] == fd and call[2] == '.']
+        self.assertEqual(len(listing), 1)
+        self.assertLess(rec.calls.index(('fchmodat2', fd, '', 0o700, AT_EMPTY_PATH)), rec.calls.index(
+            ('openat', fd, '.', O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)))
+        self.assertEqual([c[0] for c in rec.calls if c[0] == 'fchmodat2'], ['fchmodat2'])
+        self.assertEqual(view.fds, {})
+
+    def test_native_list_names_excludes_dot_and_dotdot(self):
+        view = LinuxView('BROWSER')
+        view.place('/tmp/a', LinuxNode('FILE', 0o600, view.uid, RUN_TMPFS))
+        port = self.port(view)
+        parent, fd, name = port.open_root('/tmp')
+        self.assertEqual(port.list_names(fd), ('a',))
+        # The listing descriptor is the same directory reopened read-only ('.'), and it is closed again.
+        listing = [lfd for call, lfd in view.returned if call[:3] == ('openat', fd, '.')]
+        self.assertEqual(len(listing), 1)
+        self.assertEqual(view.calls[-2:], [('getdents64', listing[0]), ('close', listing[0])])
+        self.assertEqual(set(view.fds), {parent, fd})
+        # An empty directory lists nothing, never '.' or '..'.
+        view.node('/tmp').children.clear()
+        self.assertEqual(port.list_names(fd), ())
+
+    def test_native_storage_port_only_from_linux_bindings(self):
+        self.need_native()
+        ConfinementError, NativeStoragePort = confinement.ConfinementError, confinement.storage.NativeStoragePort
+        view = LinuxView('BROWSER')
+        offline_bindings = types.SimpleNamespace(os=view.os, syscall=view.syscall, read_file=view.read_file)
+        self.assertRaisesRegex(ConfinementError, 'NATIVE_GATE_DENIED', NativeStoragePort, offline_bindings)
+        subclass = type('LinuxBindingsDouble', (confinement.LinuxBindings,), {})
+        for name, bindings in (('offline namespace', offline_bindings), ('none', None),
+                               ('LinuxBindings without a validated runtime', sealed(view, runtime=False)),
+                               ('another seal', sealed(view, seal=object())),
+                               ('a LinuxBindings subclass', sealed(view, kind=subclass))):
+            with self.subTest(bindings=name):
+                with self.assertRaisesRegex(ConfinementError, '^NATIVE_GATE_DENIED$'): NativeStoragePort(bindings)
+        self.assertEqual(view.calls, [])
+        # The sealed bindings build it; it is final, and its gate was sealed once, by confinement, at import.
+        self.assertIs(type(NativeStoragePort(sealed(view))), NativeStoragePort)
+        with self.assertRaises(TypeError): type('PortDouble', (NativeStoragePort,), {})
+        with self.assertRaises(TypeError): confinement.storage._seal_native_gate(lambda b: True, ConfinementError)
+        # A storage instance loaded without confinement has no gate: no bindings build a native port there.
+        self.assertTrue(hasattr(storage, 'NativeStoragePort'))
+        with self.assertRaisesRegex(storage.StorageFailure, '^NATIVE_GATE_DENIED$'):
+            storage.NativeStoragePort(sealed(view))
+        # Each confinement instance loads its own storage instance fresh from the file beside it (a module planted
+        # under that name is never used) and seals it with its own LinuxBindings: another instance's sealed bindings
+        # are refused with that instance's own ConfinementError.
+        self.assertIsNot(confinement.storage, storage)
+        planted = types.ModuleType('task5_second_confinement._storage')
+        sys.modules[planted.__name__] = planted
+        spec = importlib.util.spec_from_file_location('task5_second_confinement', ROOT / 'guest/confinement.py')
+        second = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = second
+        spec.loader.exec_module(second)
+        self.assertIsNot(second.storage, planted)
+        self.assertIs(sys.modules[planted.__name__], second.storage)
+        self.assertEqual(pathlib.Path(second.storage.__file__).resolve(), (ROOT / 'guest/storage.py').resolve())
+        self.assertIsNot(second.storage, confinement.storage)
+        with self.assertRaisesRegex(second.ConfinementError, '^NATIVE_GATE_DENIED$'):
+            second.storage.NativeStoragePort(sealed(view))
+        # The child port has no native port over offline bindings (NATIVE_STORAGE_PORT_UNAVAILABLE, unchanged).
+        child = native_child(view, offline_bindings)
+        for method in ('storage_ports', 'observe'):
+            with self.subTest(offline=method):
+                with self.assertRaisesRegex(ConfinementError, '^NATIVE_STORAGE_PORT_UNAVAILABLE$'):
+                    getattr(child, method)()
+
+    # --- wiring, observation and policy ---------------------------------------------------------------------
+    def test_native_child_port_admits_through_the_native_port_and_observer(self):
+        self.need_native()
+        s = confinement.storage
+        view = LinuxView('BROWSER')
+        view.place('/dev/shm/marker', LinuxNode('FILE', 0o600, view.uid, SHM_TMPFS, size=4, blocks=8))
+        child = native_child(view)
+        policy, filesystem = child.storage_ports()
+        self.assertIs(policy, s.NATIVE_POLICY)
+        self.assertIs(type(filesystem), s.NativeStoragePort)
+        state = child.observe()
+        mounts = tuple(s.MountObservation(path, 'tmpfs', makedev(*device), True, capacity, files)
+                       for path, device, capacity, files in (
+                           ('/run/acceptance/browser', RUN_TMPFS, RUN_BYTES, 4096),
+                           ('/tmp', RUN_TMPFS, RUN_BYTES, 4096),
+                           ('/var', RUN_TMPFS, RUN_BYTES, 4096), ('/dev/shm', SHM_TMPFS, SHM_BYTES, DEFAULT_SHM_INODES),
+                           ('/run/acceptance/crash', CRASH_TMPFS, CRASH_BYTES, 4096)))
+        self.assertEqual(state, s.KernelStorageState(True, 0, (), (), False, False, False, (), mounts))
+        digest = confinement._admitted_digest('BROWSER', policy, filesystem, child)
+        identities = tuple((path, view.node(path).device, view.node(path).inode) for path in s.ROLE_SCOPES['BROWSER'])
+        self.assertEqual(digest, s.scope_digest('BROWSER', view.uid, identities))
+        self.assertEqual(view.fds, {})
+        # Every open is O_NOFOLLOW|O_CLOEXEC; a directory is O_DIRECTORY and read-only here (all readable); the one
+        # file is read-only and non-blocking, and readable is a zero-byte read on that descriptor.
+        opens = [call for call in view.calls if call[0] in ('open', 'openat')]
+        self.assertTrue(opens)
+        for call in opens:
+            self.assertEqual(call[-1] & self.flags('O_NOFOLLOW', 'O_CLOEXEC'), self.flags('O_NOFOLLOW', 'O_CLOEXEC'))
+        self.assertEqual(sorted({call[-1] for call in opens}), sorted({
+            self.flags('O_RDONLY', 'O_DIRECTORY', 'O_NOFOLLOW', 'O_CLOEXEC'),
+            self.flags('O_RDONLY', 'O_NOFOLLOW', 'O_NONBLOCK', 'O_CLOEXEC')}))
+        marker = view.opened('marker')
+        self.assertIn(('read', marker, 0), view.calls)
+        self.assertEqual([c for c in view.calls if c[0] == 'fstatat' and c[3] is not False], [])
+        # The scope parents are walked from '/', one component at a time, never through a path.
+        self.assertEqual([c[:3] for c in opens[:4]], [
+            ('open', '/', self.flags('O_DIRECTORY', 'O_NOFOLLOW', 'O_CLOEXEC')), ('openat', ANY, 'run'),
+            ('openat', ANY, 'acceptance'), ('openat', ANY, 'browser')])
+
+    def test_native_observer_reports_view_facts_and_admission_refuses_each_breach(self):
+        self.need_native()
+        s = confinement.storage
+
+        def admit(view):
+            child = native_child(view)
+            policy, filesystem = child.storage_ports()
+            return confinement._admitted_digest(view.role, policy, filesystem, child)
+
+        def swap(view): view.files['/proc/swaps'] += '/dev/vdb\t\t\t\tpartition\t1048572\t\t0\t\t-2\n'
+        def no_swaps(view): del view.files['/proc/swaps']
+        def rw_base(view): view.mounts[1] = view.mounts[1].replace('ext4 ext4 ro', 'ext4 ext4 rw')
+        def share(view): view.mounts.append('14 1 0:30 / /opt/share rw,relatime - virtiofs share rw')
+        def pstore(view): view.mounts.append('15 1 0:31 / /sys/fs/pstore rw,relatime - pstore pstore rw')
+        def default_run_inodes(view):  # the run tmpfs mounted without nr_inodes (mm/shmem.c:4312, :140-146)
+            for path in ('/run/acceptance/browser', '/tmp', '/var'):
+                view.statfs[path] = (RUN_BYTES // PAGE, PAGE, 251658)
+        def read_only_tmp(view): view.mounts[6] = view.mounts[6].replace('/tmp rw,relatime', '/tmp ro,relatime')
+        def missing_var(view): del view.mounts[7]
+        def stacked_tmp(view): view.mounts.append('16 7 0:26 / /tmp rw,relatime - tmpfs tmpfs rw,size=65536k')
+        def bad_major(view): view.mounts[6] = view.mounts[6].replace(' 0:24 ', ' 00:24 ')
+        def short_row(view): view.mounts[6] = '7 1 0:24 /x /tmp rw,relatime'
+        cases = (('an active swap', swap, dict(active_swaps=('/dev/vdb',), hibernation=True)),
+                 ('no /proc/swaps', no_swaps, None),
+                 ('a writable base disk', rw_base, dict(base_read_only=False, writable_disks=1)),
+                 ('a host share', share, dict(base_read_only=False, writable_disks=1, host_shares=('/opt/share',))),
+                 ('a persistent crash store', pstore, dict(base_read_only=False, writable_disks=1,
+                                                          persistent_crash=True, host_shares=('/sys/fs/pstore',))),
+                 ('run tmpfs default inodes', default_run_inodes, {}),
+                 ('read-only /tmp', read_only_tmp, {}),
+                 ('/var not mounted', missing_var, None),
+                 ('/tmp stacked on another device', stacked_tmp, {}),
+                 ('a non-canonical device number', bad_major, None),
+                 ('a short mountinfo row', short_row, None))
+        clean = native_child(LinuxView('BROWSER')).observe()
+        for name, mutate, changes in cases:
+            with self.subTest(breach=name):
+                view = LinuxView('BROWSER')
+                mutate(view)
+                if changes is None:
+                    with self.assertRaisesRegex(s.StorageFailure, '^STORAGE_INVALID$'): native_child(view).observe()
+                elif changes:
+                    self.assertEqual(native_child(view).observe(), dataclasses.replace(clean, **changes))
+                with self.assertRaisesRegex(confinement.ConfinementError, '^STORAGE_INVALID$'): admit(view)
+                self.assertEqual(view.fds, {})
+        # The zram subset of the active swaps.
+        view = LinuxView('BROWSER')
+        view.files['/proc/swaps'] += '/dev/zram0\t\t\t\tpartition\t1048572\t\t0\t\t100\n'
+        self.assertEqual(native_child(view).observe().zram_swaps, ('/dev/zram0',))
+
+    def test_native_port_methods_follow_the_descriptor_contract(self):
+        self.need_native()
+        s = confinement.storage
+        view = LinuxView('BROWSER')
+        port = self.port(view)
+        READ_DIRECTORY = self.flags('O_RDONLY', 'O_DIRECTORY', 'O_NOFOLLOW', 'O_CLOEXEC')
+        PATH_DIRECTORY = self.flags('O_PATH', 'O_DIRECTORY', 'O_NOFOLLOW', 'O_CLOEXEC')
+        parent, root, name = port.open_root('/run/acceptance/browser')
+        self.assertEqual(name, 'browser')
+        inode = view.node('/run/acceptance/browser').inode
+        self.assertEqual(port.stat(root), s.NodeMetadata('DIRECTORY', 0o700, view.uid, view.uid, makedev(*RUN_TMPFS),
+                                                         inode, 1, 0, 0))
+        # Readable directories (owner r) are opened read-only; unreadable ones O_PATH (C10-67).
+        for mode, flags in ((0o700, READ_DIRECTORY), (0o500, READ_DIRECTORY), (0o400, READ_DIRECTORY),
+                            (0o300, PATH_DIRECTORY), (0o100, PATH_DIRECTORY), (0o000, PATH_DIRECTORY)):
+            with self.subTest(directory_mode=oct(mode)):
+                label = 'd%o' % mode
+                view.place('/run/acceptance/browser/' + label, LinuxNode('DIRECTORY', mode, view.uid, RUN_TMPFS))
+                fd = port.open_directory(root, label, port.stat_child(root, label))
+                self.assertEqual(view.returned[-1], (('openat', root, label, flags), fd))
+                port.close(fd)
+        # chmod is one fchmodat2 on the descriptor, empty path, AT_EMPTY_PATH; a bad mode makes no call.
+        fd = port.open_directory(root, 'd0', port.stat_child(root, 'd0'))
+        port.chmod(fd, 0o700)
+        self.assertEqual(view.calls[-1], ('fchmodat2', fd, '', 0o700, cov('AT_EMPTY_PATH')))
+        self.assertEqual(view.node('/run/acceptance/browser/d0').mode, 0o700)
+        before = len(view.calls)
+        for bad in (-1, 0o10000, True, '700', None):
+            with self.subTest(mode=bad), self.assertRaises(s.StorageFailure): port.chmod(fd, bad)
+        self.assertEqual(len(view.calls), before)
+        # O_PATH gives no read or listing: listing reopens the directory itself.
+        self.assertIs(port.readable(fd), False)
+        self.assertEqual(port.list_names(fd), ())
+        port.close(fd)
+        # A symlink is never followed; an identity change closes the descriptor and fails.
+        view.place('/run/acceptance/browser/link', LinuxNode('SYMLINK', 0o777, view.uid, RUN_TMPFS))
+        open_count = len(view.fds)
+        with self.assertRaises(OSError): port.open_directory(root, 'link', port.stat_child(root, 'd0'))
+        expected = port.stat_child(root, 'd700')
+        with self.assertRaises(s.StorageFailure):
+            port.open_directory(root, 'd700', dataclasses.replace(expected, inode=expected.inode + 1))
+        with self.assertRaises(s.StorageFailure):
+            port.open_directory(root, 'd700', dataclasses.replace(expected, kind='FILE'))
+        self.assertEqual(len(view.fds), open_count)
+        # A file is read-only, non-blocking, never followed; readable is a zero-byte read.
+        view.place('/run/acceptance/browser/f', LinuxNode('FILE', 0o600, view.uid, RUN_TMPFS, size=9, blocks=8))
+        meta = port.stat_child(root, 'f')
+        self.assertEqual((meta.kind, meta.logical_bytes, meta.allocated_bytes), ('FILE', 9, 4096))
+        fd = port.open_file(root, 'f', meta)
+        self.assertEqual(view.returned[-1], (('openat', root, 'f', self.flags(
+            'O_RDONLY', 'O_NOFOLLOW', 'O_NONBLOCK', 'O_CLOEXEC')), fd))
+        self.assertIs(port.readable(fd), True)
+        self.assertEqual(view.calls[-1], ('read', fd, 0))
+        port.close(fd)
+        with self.assertRaises(s.StorageFailure): port.open_file(root, 'f', dataclasses.replace(meta, inode=1))
+        # unlink and rmdir are unlinkat on the directory descriptor, without and with AT_REMOVEDIR.
+        port.unlink(root, 'f', port.stat_child(root, 'f'))
+        self.assertEqual(view.calls[-1], ('unlinkat', root, 'f', 0))
+        port.remove_directory(root, 'd700', port.stat_child(root, 'd700'))
+        self.assertEqual(view.calls[-1], ('unlinkat', root, 'd700', AT_REMOVEDIR))
+        with self.assertRaises(s.StorageFailure): port.unlink(root, 'd500', port.stat_child(root, 'd500'))
+        with self.assertRaises(s.StorageFailure): port.remove_directory(root, 'link', port.stat_child(root, 'link'))
+        # Names and paths are checked before any call: never '.', '..', empty, a slash or a relative root.
+        before = len(view.calls)
+        for bad in ('.', '..', '', 'a/b', 'a\x00'):
+            with self.subTest(name=bad), self.assertRaises(s.StorageFailure): port.stat_child(root, bad)
+        for bad in ('tmp', '/', '/tmp/', '/run//acceptance', '/run/../tmp', None):
+            with self.subTest(path=bad), self.assertRaises(s.StorageFailure): port.open_root(bad)
+        self.assertEqual(len(view.calls), before)
+        # A symlinked parent component is never followed, and nothing stays open.
+        view.node('/run').children['acceptance'], saved = (
+            LinuxNode('SYMLINK', 0o777, 0, RUN_TMPFS), view.node('/run/acceptance'))
+        port.close(root); port.close(parent)
+        with self.assertRaises(OSError): port.open_root('/run/acceptance/browser')
+        self.assertEqual(view.fds, {})
+
+    def test_native_policy_is_the_fixed_c7_policy(self):
+        self.need_native()
+        s = confinement.storage
+        policy = s.NATIVE_POLICY
+        fields = dict(base_read_only=True, writable_disks=0, run_state='TMPFS', guest_swap=False, zram_swap=False,
+                      hibernation=False, save_restore=False, persistent_crash=False, host_shares=False,
+                      run_tmpfs_bytes=RUN_BYTES, crash_tmpfs_bytes=CRASH_BYTES, shm_bytes=SHM_BYTES,
+                      tmpfs_inodes=4096)
+        record = json.dumps(fields, sort_keys=True, separators=(',', ':')).encode('ascii')
+        digest = hashlib.sha256(b'acceptance:role-storage-policy:v1\0' + record).hexdigest()
+        self.assertEqual(policy, s.StoragePolicy(digest, **fields))
+        self.assertIs(s._policy(policy), policy)
 
 
 if __name__ == '__main__': unittest.main()
