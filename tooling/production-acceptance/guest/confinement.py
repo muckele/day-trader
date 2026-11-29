@@ -1440,7 +1440,8 @@ def _native_observe(b,pid,launch,digest,pins,waiting,local=False,current_fds=Non
     contract, returned only after the checks below observed each of them;
     filter_digest is the installed program's digest (T8-09). waiting None is
     an unbound runtime's: it is observed as exactly one seccomp filter over
-    the exact inherited descriptor set checked below, never a caller's bool.
+    the exact inherited descriptor set checked below (plus the role's S10 Node
+    profile, empty in Phase 1), never a caller's bool.
     """
     base='/proc/'+str(pid)
     fields={}
@@ -1473,7 +1474,17 @@ def _native_observe(b,pid,launch,digest,pins,waiting,local=False,current_fds=Non
             info=b.read_file(base+'/fdinfo/'+fd).decode('ascii')
             flags=int(next(x.split()[1] for x in info.splitlines() if x.startswith('flags:')),8)
             if (str(metadata.st_dev),str(metadata.st_ino),flags)!=(row['device'],row['inode'],row['flags']): _fail('FD_DENIED')
-    elif listed!=expected: _fail('FD_DENIED')
+            # S10: a Node row's kind is observed again at every check. Its anonymous-inode kinds share one inode, so
+            # device, inode and flags alone cannot tell an epoll instance from a timerfd at the same FD.
+            if row['kind'] in NODE_RUNTIME_KINDS and _node_runtime_kind(b.os.readlink(base+'/fd/'+fd),flags)!=row['kind']:
+                _fail('FD_DENIED')
+    else:
+        # S10 (S2-D11 A): unbound, a role holds exactly FD0..4 plus its Node profile's descriptors, each of the
+        # profile's kind and exact flags. PROXY has no profile, and while every profile is empty this is FD0..4.
+        profile=_node_profile(launch.role)
+        expected.update(str(fd) for fd,_,_ in profile)
+        if listed!=expected: _fail('FD_DENIED')
+        _require_node_profile(launch.role,[(fd,)+_node_runtime_row(b,base,fd)[:2] for fd,_,_ in profile])
     for fd in (0,1,2):
         if b.os.readlink(base+'/fd/'+str(fd))!='/dev/null': _fail('FD_DENIED')
     links=[b.os.readlink(base+'/fd/'+str(fd)) for fd in (3,4)]
@@ -1540,13 +1551,66 @@ def _native_fd_exists(b,base,fd):
     except FileNotFoundError: return False
 
 
+# Contract S10 (S2-D11 A): the closed vocabulary of a Node role's descriptor kinds above FD4 (CONTROLLER, BROWSER and
+# VERIFIER run Node), and each Node role's exact profile of ordered (fd, kind, flags) rows. Phase 1: every profile is
+# empty, so a Node role holds exactly FD0..4 as before. Task 23 pins the measured profiles (M12), each one approved by
+# the owner. The host compiles the same table (VMHost.swift), checked against this export (NODE_PROFILE_INPUT).
+NODE_RUNTIME_KINDS=('NODE_EPOLL','NODE_EVENTFD','NODE_PIPE_READ','NODE_PIPE_WRITE','NODE_SIGNALFD','NODE_TIMERFD')
+NODE_RUNTIME_PROFILES=MappingProxyType({'CONTROLLER':(),'BROWSER':(),'VERIFIER':()})
+_NODE_ROLES=('CONTROLLER','BROWSER','VERIFIER')
 _RUNTIME_FD_KINDS={
     'NULL','COMMAND','RESULT','PROXY_LISTENER','PROXY_STOP_SELECTOR',
     'PROXY_ACCEPTED_STREAM','PROXY_VSOCK_STREAM','PROXY_CONNECT_SELECTOR',
-}
-# The only kinds above FD4, and only in PROXY's inventory (compB M-2).
+}|set(NODE_RUNTIME_KINDS)
+# Above FD4 PROXY holds only its own kinds (compB M-2), and a Node role only its S10 profile's.
 _PROXY_RUNTIME_KINDS=frozenset(kind for kind in _RUNTIME_FD_KINDS if kind.startswith('PROXY_'))
 _SELECTOR_KINDS=frozenset(('PROXY_STOP_SELECTOR','PROXY_CONNECT_SELECTOR'))
+# Kinds whose device:inode may repeat, each only within its class: distinct epoll selectors may share one anonymous
+# inode; every anonymous-inode Node kind is the one singleton anon inode (linux-6.8 fs/anon_inodes.c:97, :147, :237);
+# a pipe's two ends are one inode (fs/pipe.c:947-958).
+_SHARED_IDENTITY_CLASSES=MappingProxyType(dict(
+    {kind:'SELECTOR' for kind in _SELECTOR_KINDS},
+    NODE_EPOLL='ANON_INODE',NODE_EVENTFD='ANON_INODE',NODE_SIGNALFD='ANON_INODE',NODE_TIMERFD='ANON_INODE',
+    NODE_PIPE_READ='PIPE',NODE_PIPE_WRITE='PIPE'))
+# R13 kernel text formats: the /proc/<pid>/fd/N link of each anonymous-inode Node kind. fs/anon_inodes.c:33-37 prints
+# 'anon_inode:%s' of the name passed at fs/eventpoll.c:2055, fs/eventfd.c:406, fs/signalfd.c:278, fs/timerfd.c:446.
+_NODE_RUNTIME_LINKS={'anon_inode:[eventpoll]':'NODE_EPOLL','anon_inode:[eventfd]':'NODE_EVENTFD',
+                     'anon_inode:[signalfd]':'NODE_SIGNALFD','anon_inode:[timerfd]':'NODE_TIMERFD'}
+
+
+def _node_runtime_kind(link,flags):
+    """S10: one Node descriptor's kind from its /proc/<pid>/fd/N link and fdinfo flags; anything else is FD_DENIED.
+
+    An anonymous inode's link names its class. A pipe end (fs/pipe.c:879-882 'pipe:[%lu]') is the read end when
+    flags & O_ACCMODE is O_RDONLY and the write end when it is O_WRONLY (fs/pipe.c:947-958).
+    """
+    if type(link) is str and link in _NODE_RUNTIME_LINKS: return _NODE_RUNTIME_LINKS[link]
+    if type(link) is str and type(flags) is int and re.fullmatch(r'pipe:\[\d+\]',link):
+        for mode,kind in ((0,'NODE_PIPE_READ'),(1,'NODE_PIPE_WRITE')):
+            if flags&3==mode: return kind
+    _fail('FD_DENIED')
+
+
+def _node_runtime_row(b,base,fd):
+    """(kind, flags, device, inode) of descriptor FD of the process whose /proc directory is BASE, from its link,
+    its fdinfo and its own stat, never a fstat in this process."""
+    path=base+'/fd/'+str(fd)
+    flags,_=fdinfo_facts(b.read_file(base+'/fdinfo/'+str(fd),4096))
+    metadata=b.os.stat(path)
+    return _node_runtime_kind(b.os.readlink(path),flags),flags,str(metadata.st_dev),str(metadata.st_ino)
+
+
+def _node_profile(role):
+    """S10: ROLE's exact Node descriptor profile above FD4; none for PROXY or any role but the three Node roles."""
+    return tuple(NODE_RUNTIME_PROFILES.get(role,())) if role in _NODE_ROLES else ()
+
+
+def _require_node_profile(role,observed):
+    """FD_DENIED unless OBSERVED, the (fd, kind, flags) rows above FD4 in FD order, equal ROLE's profile exactly:
+    order, kind, flags and count."""
+    if list(observed)!=list(_node_profile(role)): _fail('FD_DENIED')
+
+
 _DECIMAL=re.compile('0|[1-9][0-9]{0,19}')
 _FD_NAME=re.compile('0|[1-9][0-9]{0,3}')
 _U64_MAX=18446744073709551615
@@ -1618,16 +1682,23 @@ def runtime_rows(value,role,lifecycle,*,_allow_proxy_pre_listener=False):
     if len({(row['device'],row['inode'])
             for row in value['currentFDs'][3:5]})!=2:
         _fail('FD_DENIED')
-    if lifecycle=='WAITING' and len(value['currentFDs'])!=5:
+    # S10: with an empty profile a WAITING role holds exactly FD0..4, and unknown Node internals stay unavailable;
+    # with a pinned profile its rows above FD4 must equal that profile exactly (below).
+    profile=_node_profile(role)
+    if lifecycle=='WAITING' and not profile and len(value['currentFDs'])!=5:
         _fail('NATIVE_CURRENT_INVENTORY_UNAVAILABLE')
     if role!='PROXY' and any(
             row['kind'].startswith('PROXY_') for row in value['currentFDs']):
         _fail('FD_DENIED')
-    # compB M-2, T10 divergences: above FD4 only PROXY's own runtime kinds, never
-    # a NULL/COMMAND/RESULT row and never another role's extra descriptor.
-    if any(row['fd']>=5 and (role!='PROXY' or row['kind'] not in _PROXY_RUNTIME_KINDS)
-           for row in value['currentFDs']):
-        _fail('FD_DENIED')
+    # compB M-2, T10 divergences: above FD4 PROXY holds only its own runtime kinds, never
+    # a NULL/COMMAND/RESULT row and never another role's extra descriptor. S10: a Node
+    # role holds exactly its own profile's rows there (none while the profiles are empty),
+    # and a Node kind is never PROXY's.
+    above=[row for row in value['currentFDs'] if row['fd']>=5]
+    if role=='PROXY':
+        if any(row['kind'] not in _PROXY_RUNTIME_KINDS for row in above): _fail('FD_DENIED')
+    else:
+        _require_node_profile(role,[(row['fd'],row['kind'],row['flags']) for row in above])
     if role=='PROXY':
         counts={kind:sum(row['kind']==kind for row in value['currentFDs'])
                 for kind in _RUNTIME_FD_KINDS}
@@ -1640,13 +1711,19 @@ def runtime_rows(value,role,lifecycle,*,_allow_proxy_pre_listener=False):
                 or counts['PROXY_VSOCK_STREAM']>counts['PROXY_ACCEPTED_STREAM']
                 or counts['PROXY_CONNECT_SELECTOR']>counts['PROXY_ACCEPTED_STREAM']):
             _fail('FD_DENIED')
-    # From FD3 on, pipe and socket identities are unique and an epoll selector
-    # (whose anonymous inode distinct selectors may share) never aliases one.
+    # From FD3 on, pipe and socket identities are unique and a shared-identity row never
+    # aliases one. A shared identity repeats only within its class: an epoll selector
+    # (whose anonymous inode distinct selectors may share) only with a selector, an S10
+    # anonymous-inode kind only with another, a Node pipe end only with a pipe end.
     plain=[(row['device'],row['inode']) for row in value['currentFDs'][3:]
-           if row['kind'] not in _SELECTOR_KINDS]
-    selectors={(row['device'],row['inode']) for row in value['currentFDs'][3:]
-               if row['kind'] in _SELECTOR_KINDS}
-    if len(set(plain))!=len(plain) or selectors&set(plain): _fail('FD_DENIED')
+           if row['kind'] not in _SHARED_IDENTITY_CLASSES]
+    shared={}
+    for row in value['currentFDs'][3:]:
+        identity_class=_SHARED_IDENTITY_CLASSES.get(row['kind'])
+        if (identity_class is not None
+                and shared.setdefault((row['device'],row['inode']),identity_class)!=identity_class):
+            _fail('FD_DENIED')
+    if len(set(plain))!=len(plain) or set(shared)&set(plain): _fail('FD_DENIED')
     return {key:([dict(row) for row in value[key]] if key=='currentFDs'
                  else list(value[key]) if key=='inheritedFDs' else value[key])
             for key in ('role','childId','pipeId','lifecycle','inheritedFDs','currentFDs')}
@@ -1816,12 +1893,14 @@ class _KernelPortCore:
         """Trusted acquisition handoff; never populated from a runtime report.
 
         Capture inherited identities while the original child is still waiting.
-        That check is observed (exactly one filter over exactly FD0..4, T8-09).
-        PROXY is bound before its initializer; CONTROLLER after its BOOTSTRAP_INIT,
-        which holds because a non-PROXY SERVICE inventory is exactly FD0..4 too.
-        PROXY runtime descriptors are never registered: each bracketed observation
-        of the child (`_adopt_child_inventory`) carries its complete inventory.
-        Unknown Node/Chromium internals remain unavailable.
+        That check is observed (exactly one filter over exactly FD0..4 plus the
+        role's S10 Node profile, T8-09). PROXY is bound before its initializer;
+        CONTROLLER after its BOOTSTRAP_INIT, which holds because a non-PROXY SERVICE
+        inventory is exactly FD0..4 plus its profile too. A Node role's profile
+        descriptors are captured here as observed acquisitions, each kind read from
+        its link and flags. PROXY runtime descriptors are never registered: each
+        bracketed observation of the child (`_adopt_child_inventory`) carries its
+        complete inventory. Unknown Node/Chromium internals remain unavailable.
         """
         if type(handoff) is not RoleHandoff or handoff._kernel is not self or handoff._owned not in self._owned or id(handoff) in self._runtime_owners or runtime_owner is None or not _run(child_id) or not _run(pipe_id): _fail('AUTHORITY_LOST')
         expected='SERVICE' if handoff.launch.role in ('CONTROLLER','PROXY') else 'WAITING'
@@ -1833,6 +1912,10 @@ class _KernelPortCore:
             info=self.b.read_file('/proc/'+str(handoff.attestation.pid)+'/fdinfo/'+str(fd)).decode('ascii')
             flags=int(next(x.split()[1] for x in info.splitlines() if x.startswith('flags:')),8)
             rows.append(dict(fd=fd,kind='NULL' if fd<3 else 'COMMAND' if fd==3 else 'RESULT',device=str(metadata.st_dev),inode=str(metadata.st_ino),flags=flags,ownerId=secrets.token_hex(16),acquiredGeneration=1))
+        for fd,_,_ in _node_profile(handoff.launch.role):
+            kind,flags,device,inode=_node_runtime_row(self.b,'/proc/'+str(handoff.attestation.pid),fd)
+            rows.append(dict(fd=fd,kind=kind,device=device,inode=inode,flags=flags,ownerId=secrets.token_hex(16),acquiredGeneration=1))
+        _require_node_profile(handoff.launch.role,[(row['fd'],row['kind'],row['flags']) for row in rows[5:]])
         self._runtime_owners[id(handoff)]=dict(handoff=handoff,owner=runtime_owner,lifecycle=lifecycle,childId=child_id,pipeId=pipe_id,rows=rows,targets={},facts=_ownership_facts(handoff._owned))
 
     def observe_child_descriptors(self,handoff):

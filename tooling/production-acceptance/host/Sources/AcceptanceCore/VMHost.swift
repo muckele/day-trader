@@ -428,11 +428,29 @@ enum BootstrapHandoff {
         // proves CONTROLLER/PROXY have since entered their fixed SERVICE state.
         try validateRoles(value,runID:runID,programPins:programPins)
     }
+    // Contract S10 (S2-D11 A): one row of a Node role's exact descriptor profile above FD4.
+    struct NodeRuntimeRow: Equatable { let fd:Int; let kind:String; let flags:Int }
+    // The closed Node kind vocabulary and each Node role's exact profile of ordered (fd, kind, flags) rows,
+    // compiled here and compared with the Python producer's export (guest/confinement.py NODE_RUNTIME_KINDS
+    // and NODE_RUNTIME_PROFILES, NODE_PROFILE_INPUT) by v1_node_profile_vectors_match_python, as `roles` is
+    // with the filter digests (scan X35). Phase 1: every profile is empty, so a Node role holding any
+    // descriptor above FD4 is denied exactly as before. Task 23 pins the measured profiles (M12).
+    static let nodeRuntimeKinds = ["NODE_EPOLL","NODE_EVENTFD","NODE_PIPE_READ","NODE_PIPE_WRITE","NODE_SIGNALFD","NODE_TIMERFD"]
+    static let nodeRuntimeProfiles:[(role:String,rows:[NodeRuntimeRow])] = [
+        (role:"CONTROLLER",rows:[]),(role:"BROWSER",rows:[]),(role:"VERIFIER",rows:[])]
+    // A Node row's device:inode may repeat only within its class: every anonymous-inode Node kind is the one
+    // singleton anon inode (linux-6.8 fs/anon_inodes.c:97, :147, :237), and a pipe's two ends are one inode
+    // (fs/pipe.c:947-958). It never aliases an inherited pipe.
+    private static let nodeIdentityClasses = [
+        "NODE_EPOLL":"ANON_INODE","NODE_EVENTFD":"ANON_INODE","NODE_SIGNALFD":"ANON_INODE","NODE_TIMERFD":"ANON_INODE",
+        "NODE_PIPE_READ":"PIPE","NODE_PIPE_WRITE":"PIPE"]
     // Pure v2 evidence comparison, not an authority constructor. `originals` must
     // come from the composition's retained original observer/serving owners. The
     // native composition constructor remains unavailable; literal test rows do
     // not acquire child, pipe, runtime or launch authority by passing this check.
-    static func validateRoleRuntimeV1(_ value:Any, originals:[[String:Any]], generation:Int) throws {
+    // `nodeProfiles` is the compiled table; only tests pass another (P3).
+    static func validateRoleRuntimeV1(_ value:Any, originals:[[String:Any]], generation:Int,
+                                      nodeProfiles:[(role:String,rows:[NodeRuntimeRow])] = BootstrapHandoff.nodeRuntimeProfiles) throws {
         guard generation > 0, generation <= 9007199254740991 else { throw VMFailure.admissionUnavailable }
         let rows = try array(value)
         guard rows.count == roles.count, originals.count == roles.count else { throw VMFailure.admissionUnavailable }
@@ -462,7 +480,7 @@ enum BootstrapHandoff {
             let current = try array(row["currentFDs"])
             guard current.count >= 5, current.count <= 55 else { throw VMFailure.admissionUnavailable }
             var previous = -1, owners = Set<String>(), counts:[String:Int] = [:], runtimeIdentities = Set<String>()
-            var selectorIdentities = Set<String>()
+            var selectorIdentities = Set<String>(), nodeRows:[NodeRuntimeRow] = [], nodeIdentities:[String:String] = [:]
             for (offset,rawFD) in current.enumerated() {
                 let fd = try object(rawFD), kind = try string(fd["kind"]), owner = try string(fd["ownerId"])
                 guard Set(fd.keys) == ["fd","kind","device","inode","flags","ownerId","acquiredGeneration"],
@@ -476,8 +494,16 @@ enum BootstrapHandoff {
                         guard exactInteger(fd["flags"])! & 3 == offset - 3,
                               runtimeIdentities.insert("\(fd["device"]!):\(fd["inode"]!)").inserted else { throw VMFailure.admissionUnavailable }
                     }
+                } else if role != "PROXY" {
+                    // S10: above FD4 a Node role holds its profile's rows, collected here and compared with
+                    // the profile, in FD order, after this loop. Never a PROXY kind or an unknown kind.
+                    let identity = "\(fd["device"]!):\(fd["inode"]!)"
+                    guard let identityClass = nodeIdentityClasses[kind], !runtimeIdentities.contains(identity),
+                          nodeIdentities[identity,default:identityClass] == identityClass else { throw VMFailure.admissionUnavailable }
+                    nodeIdentities[identity] = identityClass
+                    nodeRows.append(NodeRuntimeRow(fd:number,kind:kind,flags:exactInteger(fd["flags"])!))
                 } else {
-                    guard role == "PROXY", let limit = limits[kind] else { throw VMFailure.admissionUnavailable }
+                    guard let limit = limits[kind] else { throw VMFailure.admissionUnavailable }
                     let identity = "\(fd["device"]!):\(fd["inode"]!)"
                     if kind == "PROXY_STOP_SELECTOR" || kind == "PROXY_CONNECT_SELECTOR" {
                         // Distinct epoll selectors may share one anonymous inode, so
@@ -502,6 +528,8 @@ enum BootstrapHandoff {
             guard role != "PROXY" || counts["PROXY_LISTENER"] == 1,
                   counts["PROXY_VSOCK_STREAM",default:0] <= counts["PROXY_ACCEPTED_STREAM",default:0],
                   counts["PROXY_CONNECT_SELECTOR",default:0] <= counts["PROXY_ACCEPTED_STREAM",default:0] else { throw VMFailure.admissionUnavailable }
+            // PROXY kinds for PROXY, or the role's exact Node profile: order, kind, flags and count.
+            guard role == "PROXY" || nodeRows == nodeProfiles.first(where:{ $0.role == role })?.rows else { throw VMFailure.admissionUnavailable }
         }
     }
     private static let maxBytes = 131072

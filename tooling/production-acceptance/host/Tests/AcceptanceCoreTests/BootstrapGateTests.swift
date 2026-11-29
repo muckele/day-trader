@@ -1010,6 +1010,116 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
             }
         }
     }
+    // Stage 2 Task 7 (contract S10, S2-D11 A; scan X35). Node rows above FD4 as (fd, kind, device, inode, flags).
+    // The two anonymous-inode rows share the one singleton anon inode and the two pipe rows are one pipe's two ends,
+    // as Linux shows them. The profiles here are test data, never measured values.
+    private static let nodeTestRows:[(Int,String,String,String,Int)] = [
+        (5,"NODE_EPOLL","14","1",0o2000002),(6,"NODE_EVENTFD","14","1",0o2004002),
+        (7,"NODE_PIPE_READ","13","70",0o2004000),(8,"NODE_PIPE_WRITE","13","70",0o2004001)]
+    private func nodeRuntimeRows(_ index:Int,_ extras:[(Int,String,String,String,Int)]) -> [[String:Any]] {
+        var rows = runtimeRows(), fds = rows[index]["currentFDs"] as! [[String:Any]]
+        for (fd,kind,device,inode,flags) in extras {
+            fds.append(["fd":fd,"kind":kind,"device":device,"inode":inode,"flags":flags,
+                        "ownerId":String(format:"%032x",0xd00 + fd),"acquiredGeneration":1])
+        }
+        rows[index]["currentFDs"] = fds; return rows
+    }
+    private func nodeProfiles(_ role:String,_ rows:[(Int,String,String,String,Int)]) -> [(role:String,rows:[BootstrapHandoff.NodeRuntimeRow])] {
+        BootstrapHandoff.nodeRuntimeProfiles.map { entry in
+            (role:entry.role, rows:entry.role == role ? rows.map { BootstrapHandoff.NodeRuntimeRow(fd:$0.0,kind:$0.1,flags:$0.4) } : [])
+        }
+    }
+    @Test func v1_node_profile_vectors_match_python() throws {
+        // S10 (scan X35): the host's compiled Node profile table and kind vocabulary equal the Python producer's
+        // export (NODE_PROFILE_INPUT), as the role table's filter digests do. Phase 1: every profile is empty.
+        let path = try #require(ProcessInfo.processInfo.environment["NODE_PROFILE_INPUT"])
+        let value = try #require(try JSONSerialization.jsonObject(
+            with:Data(contentsOf:URL(fileURLWithPath:path))) as? [String:Any])
+        #expect(Set(value.keys) == ["version","kinds","profiles"])
+        #expect((value["version"] as? NSNumber)?.intValue == 1)
+        let kinds = try #require(value["kinds"] as? [String])
+        #expect(kinds == BootstrapHandoff.nodeRuntimeKinds)
+        #expect(kinds == ["NODE_EPOLL","NODE_EVENTFD","NODE_PIPE_READ","NODE_PIPE_WRITE","NODE_SIGNALFD","NODE_TIMERFD"])
+        var pythonTable:[(String,[BootstrapHandoff.NodeRuntimeRow])] = []
+        for profile in try #require(value["profiles"] as? [[String:Any]]) {
+            #expect(Set(profile.keys) == ["role","rows"])
+            var rows:[BootstrapHandoff.NodeRuntimeRow] = []
+            for row in try #require(profile["rows"] as? [[String:Any]]) {
+                #expect(Set(row.keys) == ["fd","kind","flags"])
+                rows.append(BootstrapHandoff.NodeRuntimeRow(fd:try #require((row["fd"] as? NSNumber)?.intValue),
+                    kind:try #require(row["kind"] as? String),flags:try #require((row["flags"] as? NSNumber)?.intValue)))
+            }
+            pythonTable.append((try #require(profile["role"] as? String),rows))
+        }
+        let swiftTable = BootstrapHandoff.nodeRuntimeProfiles
+        #expect(pythonTable.map { $0.0 } == swiftTable.map { $0.role })
+        #expect(pythonTable.map { $0.1 } == swiftTable.map { $0.rows })
+        #expect(swiftTable.map { $0.role } == ["CONTROLLER","BROWSER","VERIFIER"])
+        #expect(swiftTable.allSatisfy { $0.rows.isEmpty })
+    }
+    @Test func v1_node_rows_for_unknown_kind_or_wrong_role_denied() throws {
+        let rows = runtimeRows()
+        #expect(throws:Never.self) { try BootstrapHandoff.validateRoleRuntimeV1(rows,originals:rows,generation:1) }
+        // The compiled (empty) table: no role, PROXY included, holds any Node or unknown kind above FD4.
+        for index in 0...3 {
+            for kind in BootstrapHandoff.nodeRuntimeKinds + ["NODE_INOTIFY","RUNTIME_INTERNAL"] {
+                let changed = nodeRuntimeRows(index,[(index == 3 ? 9:5,kind,"14","1",0o2000002)])
+                #expect(throws:VMFailure.admissionUnavailable, "role \(index) \(kind)") {
+                    try BootstrapHandoff.validateRoleRuntimeV1(changed,originals:changed,generation:1) }
+            }
+        }
+        // A CONTROLLER profile admits its exact row for CONTROLLER only: never for another Node role or PROXY.
+        let epoll = Array(Self.nodeTestRows.prefix(1)), profiles = nodeProfiles("CONTROLLER",epoll)
+        let admitted = nodeRuntimeRows(0,epoll)
+        #expect(throws:Never.self) {
+            try BootstrapHandoff.validateRoleRuntimeV1(admitted,originals:admitted,generation:1,nodeProfiles:profiles) }
+        for index in [1,2,3] {
+            let changed = nodeRuntimeRows(index,[(index == 3 ? 9:5,"NODE_EPOLL","14","1",0o2000002)])
+            #expect(throws:VMFailure.admissionUnavailable, "role \(index)") {
+                try BootstrapHandoff.validateRoleRuntimeV1(changed,originals:changed,generation:1,nodeProfiles:profiles) }
+        }
+        // A profile row of a kind outside the vocabulary, and a PROXY entry, admit nothing.
+        let unknown = [(5,"NODE_INOTIFY","14","1",0o2000002)], unknownRows = nodeRuntimeRows(0,unknown)
+        #expect(throws:VMFailure.admissionUnavailable) {
+            try BootstrapHandoff.validateRoleRuntimeV1(unknownRows,originals:unknownRows,generation:1,
+                                                       nodeProfiles:nodeProfiles("CONTROLLER",unknown)) }
+        let proxyRows = nodeRuntimeRows(3,[(9,"NODE_EPOLL","14","1",0o2000002)])
+        let proxyProfile:[(role:String,rows:[BootstrapHandoff.NodeRuntimeRow])] = BootstrapHandoff.nodeRuntimeProfiles
+            + [(role:"PROXY",rows:[BootstrapHandoff.NodeRuntimeRow(fd:9,kind:"NODE_EPOLL",flags:0o2000002)])]
+        #expect(throws:VMFailure.admissionUnavailable) {
+            try BootstrapHandoff.validateRoleRuntimeV1(proxyRows,originals:proxyRows,generation:1,nodeProfiles:proxyProfile) }
+        // A PROXY kind above FD4 stays PROXY's, whatever a Node role's profile says.
+        let listener = [(5,"PROXY_LISTENER","9","905",2)], listenerRows = nodeRuntimeRows(0,listener)
+        #expect(throws:VMFailure.admissionUnavailable) {
+            try BootstrapHandoff.validateRoleRuntimeV1(listenerRows,originals:listenerRows,generation:1,
+                                                       nodeProfiles:nodeProfiles("CONTROLLER",listener)) }
+    }
+    @Test func v1_node_profile_rows_exact_in_order_flags_count_and_identity_class() throws {
+        let base = Self.nodeTestRows
+        for (index,role) in ["CONTROLLER","BROWSER","VERIFIER"].enumerated() {
+            let profiles = nodeProfiles(role,base), exact = nodeRuntimeRows(index,base)
+            #expect(throws:Never.self, "\(role)") {
+                try BootstrapHandoff.validateRoleRuntimeV1(exact,originals:exact,generation:1,nodeProfiles:profiles) }
+            var reordered = base; reordered[0] = (5,base[1].1,base[1].2,base[1].3,base[1].4)
+            reordered[1] = (6,base[0].1,base[0].2,base[0].3,base[0].4)
+            var flags = base; flags[1].4 = 0o2000002
+            // runtimeRows() gives the inherited FD3 and FD4 pipes device "1", inodes index*100+4 and index*100+5.
+            var aliasCommand = base; aliasCommand[0].2 = "1"; aliasCommand[0].3 = String(index * 100 + 4)
+            var aliasResult = base; aliasResult[2].2 = "1"; aliasResult[2].3 = String(index * 100 + 5)
+            var anonOnPipe = base; anonOnPipe[1].2 = "13"; anonOnPipe[1].3 = "70"
+            var pipeOnAnon = base; pipeOnAnon[3].2 = "14"; pipeOnAnon[3].3 = "1"
+            let cases:[(String,[(Int,String,String,String,Int)])] = [
+                ("reordered",reordered),("missing",Array(base.prefix(3))),
+                ("extra",base + [(9,"NODE_TIMERFD","14","1",0o2004002)]),("flags",flags),
+                ("anonymous aliases FD3",aliasCommand),("pipe aliases FD4",aliasResult),
+                ("anonymous on the pipe inode",anonOnPipe),("pipe on the anon inode",pipeOnAnon)]
+            for (name,extras) in cases {
+                let changed = nodeRuntimeRows(index,extras)
+                #expect(throws:VMFailure.admissionUnavailable, "\(role) \(name)") {
+                    try BootstrapHandoff.validateRoleRuntimeV1(changed,originals:changed,generation:1,nodeProfiles:profiles) }
+            }
+        }
+    }
     @Test func t4_r1_distinct_original_selectors_can_share_anonymous_inode() throws {
         for shared in [false,true] {
             let original = selectorRuntimeRows(sharedInode:shared)

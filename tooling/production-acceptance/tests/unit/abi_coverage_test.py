@@ -1160,6 +1160,26 @@ TOPOLOGY_PORT_BODY_INTS = {
     'NativeTopologyObservationPort._bounded': [0, 1],  # 0 bytes read so far; one byte past the limit is an overrun
 }
 
+# Stage 2 Task 7 (contract S10; scan X1, X35): the Node runtime kind classifier in confinement.py, _node_runtime_kind,
+# which _native_observe and bind_runtime_owner call. Kernel text formats (R13, cited): each anonymous-inode Node kind's
+# /proc/<pid>/fd/N link, and the pipe link's form. A pipe end's kind is its fdinfo access mode: flags & O_ACCMODE is
+# O_RDONLY for the read end and O_WRONLY for the write end (fs/pipe.c:947-958).
+NODE_RUNTIME_LINK_LITERALS = {
+    'anon_inode:[eventpoll]': ('NODE_EPOLL', 'R13: fs/anon_inodes.c:33-37 anon_inodefs_dname prints "anon_inode:%s" '
+                                             'of the name fs/eventpoll.c:2055 passes to anon_inode_getfile'),
+    'anon_inode:[eventfd]': ('NODE_EVENTFD', 'R13: fs/anon_inodes.c:33-37 "anon_inode:%s" of the name fs/eventfd.c:406 '
+                                             'passes to anon_inode_getfile'),
+    'anon_inode:[signalfd]': ('NODE_SIGNALFD', 'R13: fs/anon_inodes.c:33-37 "anon_inode:%s" of the name '
+                                               'fs/signalfd.c:278 passes to anon_inode_getfd'),
+    'anon_inode:[timerfd]': ('NODE_TIMERFD', 'R13: fs/anon_inodes.c:33-37 "anon_inode:%s" of the name fs/timerfd.c:446 '
+                                             'passes to anon_inode_getfd'),
+}
+NODE_RUNTIME_PIPE_LINK = (r'pipe:\[\d+\]', 'R13: fs/pipe.c:879-882 pipefs_dname prints "pipe:[%lu]" of the pipe '
+                                           'inode number, the same text _native_observe requires of FD3 and FD4')
+NODE_RUNTIME_PIPE_MODES = (('O_RDONLY', 'NODE_PIPE_READ'), ('O_WRONLY', 'NODE_PIPE_WRITE'))
+# The classifier spells no other int: the two access modes, then the O_ACCMODE mask, in source order.
+NODE_RUNTIME_KIND_BODY_INTS = ('O_RDONLY', 'O_WRONLY', 'O_ACCMODE')
+
 
 def _coverage():
     data = json.loads(COVERAGE_V2.read_bytes())
@@ -1227,7 +1247,8 @@ class CodeBindingTests(unittest.TestCase):
     has the same value. Syscall numbers are bound here (ruling R14). Stage 2 Task 5 binds the native storage port's
     constants, open flags and fchmodat2 site in guest/storage.py (STORAGE_PORT_*). Stage 2 Task 6 binds the native
     topology port's open flags (TOPOLOGY_ABI_CONSTANTS), its one flag set, its one open call and the ints of the port
-    and device source bodies in guest/topology.py (TOPOLOGY_PORT_*).
+    and device source bodies in guest/topology.py (TOPOLOGY_PORT_*). Stage 2 Task 7 binds the Node runtime kind
+    classifier in guest/confinement.py: its anonymous-inode links, pipe link form and access modes (NODE_RUNTIME_*).
 
     Known uncovered ABI surface (ruling R13), deliberately NOT derived here: the capset structs (only divisibility of
     bytearray(24) by _LINUX_CAPABILITY_U32S_3 is checked; the 12-byte element size is not derivable), struct
@@ -2105,6 +2126,39 @@ class CodeBindingTests(unittest.TestCase):
         checks = [ast.unparse(n) for n in self.nodes('confinement.py', '_native_observe', ast.Compare)
                   if ast.unparse(n.comparators[0]) == 'direction']
         self.assertEqual(len(checks), 1)
+
+    def test_node_runtime_kind_literals_match_named_symbols(self):
+        """Stage 2 Task 7 (S10; scan X1): _native_observe and bind_runtime_owner classify a Node role's descriptor above
+        FD4 only through _node_runtime_kind (so _native_observe keeps its one access-mode mask above). Each link of
+        _NODE_RUNTIME_LINKS is a cited R13 kernel text format naming exactly one anonymous-inode kind; a pipe link
+        matches the pipefs form, and its end is flags & O_ACCMODE, O_RDONLY the read end and O_WRONLY the write end."""
+        qual = '_node_runtime_kind'
+        found = [n.value for q, n in self.scoped['confinement.py'] if q == '<module>' and isinstance(n, ast.Assign)
+                 and [ast.unparse(t) for t in n.targets] == ['_NODE_RUNTIME_LINKS']]
+        self.assertEqual(len(found), 1)
+        self.assertIsInstance(found[0], ast.Dict)
+        self.assertTrue(all(isinstance(n, ast.Constant) for n in found[0].keys + found[0].values))
+        self.assertEqual([(k.value, v.value) for k, v in zip(found[0].keys, found[0].values)],
+                         [(link, kind) for link, (kind, _) in NODE_RUNTIME_LINK_LITERALS.items()])
+        for link, (kind, reason) in NODE_RUNTIME_LINK_LITERALS.items():
+            with self.subTest(link=link):
+                self.assertGreater(len(reason), 30, link)
+                self.assertTrue(link.startswith('anon_inode:[') and link.endswith(']'), link)
+        self.assertGreater(len(NODE_RUNTIME_PIPE_LINK[1]), 30)
+        self.assertEqual([n.value for n in self.nodes('confinement.py', qual, ast.Constant)
+                          if isinstance(n.value, str) and n.value.startswith('pipe:')], [NODE_RUNTIME_PIPE_LINK[0]])
+        masks = [_eval_int(n.right) for n in self.nodes('confinement.py', qual, ast.BinOp)
+                 if isinstance(n.op, ast.BitAnd) and ast.unparse(n.left) == 'flags']
+        self.assertEqual(masks, [self.resolve('O_ACCMODE')])
+        loops = [n for n in self.nodes('confinement.py', qual, ast.For) if ast.unparse(n.target) == '(mode, kind)']
+        self.assertEqual(len(loops), 1)
+        self.assertIsInstance(loops[0].iter, ast.Tuple)
+        self.assertEqual([(_eval_int(pair.elts[0]), pair.elts[1].value) for pair in loops[0].iter.elts],
+                         [(self.resolve(symbol), kind) for symbol, kind in NODE_RUNTIME_PIPE_MODES])
+        self.assertEqual(len([n for n in self.nodes('confinement.py', qual, ast.Compare)
+                              if ast.unparse(n.comparators[0]) == 'mode']), 1)
+        self.assertEqual(_int_constants(_function(self.trees['confinement.py'], qual)),
+                         [self.resolve(symbol) for symbol in NODE_RUNTIME_KIND_BODY_INTS])
 
     def test_proxy_nonblocking_flag_literals_match_named_symbol(self):
         """finalize_nonblocking: the one permitted fdinfo flags change is exactly O_NONBLOCK."""
