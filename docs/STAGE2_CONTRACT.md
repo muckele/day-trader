@@ -6,7 +6,7 @@ Additive to the design, the original plan, the composition amendment, `docs/STAG
 - **What it restates:**
   - owner decisions S2-D1–S2-D21 (`docs/STAGE2_DECISIONS.md`, APPROVED 2026-11-25, "Approve all": every recommended option);
   - the Stage 2 plan's rulings Q1–Q12;
-  - the controller's rulings S2-R1–S2-R11 (SDD ledger, 2026-11-28 and 2026-11-29), cited in the clauses they touch.
+  - the controller's rulings S2-R1–S2-R11, S2-R14 and S2-R15 (SDD ledger, 2026-11-28 and 2026-11-29), cited in the clauses they touch.
 - **What it does not change:** it widens no decision. Unchanged are the threat model (trusted host, hypervisor, guest kernel, bootstrap, controller, proxy and broker; untrusted webpage and Chromium family: AMEND:23-29), the PAPER-only and no-live-trading rules, decisions E1–E7, contract C1–C9, and the accepted M2 code (`EgressBroker.swift` as accepted at `35daf35`).
 - **What it does not approve:** every real action (push, construction, download, signing, VM start) stays its own owner-approval stop in the session where it runs (plan stops A1–A7; RELPLAN:13). So does any Phase 4 contract amendment (`docs/STAGE2_DECISIONS.md:6`; ruling S2-R6, recorded in S11).
 - **Form:** each clause S1–S14 has four parts: old requirement, decision, reconciliation, owning task. "Owning task" means a Stage 2 plan task.
@@ -181,18 +181,19 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
   - **How the guest recognises v2:** by `manifest.policy.bootstrapComposition.referenceDigest`, sent in INIT and checked against the manifest digest the host verified. No digest literal is added in `guest/topology.py` (S2-R1, scan X38).
   - **v1 is untouched:** the file and its five pin *values*. Pin line numbers may move: Q4 records that they are at schema `:524` and test `:35` today (S2-R1, scan X23).
   - **A v1 composition never admits natively.** That check sits in `InstalledExecutableInventory.native` or the native composition, not in the shared `requireComposition()` (scan X26).
-  - **Owner decisions at the Task 2 stops** (2026-11-28 and 2026-11-29; recorded here by rulings S2-R9 and S2-R11). Task 2's derivation stopped on two F6 conditions (S2), and its adversarial reference review raised two more questions. The owner answered all four:
+  - **Owner decisions at the Task 2 stops** (recorded here by ruling S2-R9). Task 2's derivation stopped on two F6 conditions (S2), which the owner answered on 2026-11-28; its adversarial reference review raised conditions C6 and C7, which the owner answered on 2026-11-29. All four answers:
     - **Member allowlist extension.** The owner chose "Allow the 9 files (Recommended)".
       - Beyond AMEND:166's finite member allowlist, the v2 derivation may cite these members of the same pinned archive: `net/core/link_watch.c`, `net/ipv6/ip6_fib.c`, `net/ipv6/ndisc.c`, `drivers/base/dd.c`, `drivers/block/virtio_blk.c`, `block/genhd.c`, `drivers/char/virtio_console.c`, `drivers/net/loopback.c` and `net/sched/sch_generic.c`.
       - Every deferred route and uevent producer is classified from source in v2's producer table. A `CAN_DROP_SILENTLY` producer, other than the limit below, is still a stop (S2 F6).
       - `kernel/seccomp.c`, `fs/coredump.c`, `arch/arm64/kernel/ptrace.c`, `net/core/sock.c` and `net/core/datagram.c` are cited under S2-D2 and S2-D3, which name them (ruling S2-R8).
+      - `include/linux/coredump.h` and `fs/Kconfig.binfmt` are cited for the `CONFIG_COREDUMP` precondition of S4's AUDIT_ANOM_ABEND record, under S2-R8's scope (ruling S2-R14). `net/ipv4/nexthop.c` is cited under the same scope for a trust-model limit, not as a producer: deleting a nexthop object flushes routes with a notice only on RTNLGRP_NEXTHOP, which needs CAP_NET_ADMIN that no role holds (ruling S2-R15).
     - **Residual `R-UEVENT-PRE-SEQNUM-DROP`.** The owner chose "Residual + device checks (Recommended)" (2026-11-28) and then "Extend the residual (Recommended)" (2026-11-29).
       - `kobject_uevent_env` can return before a SEQNUM is assigned, with no ENOBUFS and no SEQNUM gap, for two causes: an environment or path allocation failure, or a kset `uevent()` failure (`lib/kobject_uevent.c:523-533`, `:555-564`, `:624-627`); and `add_uevent_var` overflowing the fixed 2048-byte, 64-key environment buffer while adding ACTION, DEVPATH, SUBSYSTEM or a caller key (`:536-553`).
       - A kobject with no kset up its parent chain also returns early (`:485-490`); that is unreachable for `struct device` kobjects, which all join `devices_kset`.
       - v2 records this as a named coverage limit of UEVENT_NOTIFICATION, like v1's `uevent_suppress` and kset-filter limits. It is not a reason to mark uevent delivery UNAVAILABLE.
       - **Mitigation:** every current check independently re-reads the guest device set (Task 6's `NativeGuestDeviceSource.observe(expected)`, scan X13), so a device change the event stream missed is caught at the next check.
     - **AUDIT_RULE_ENUMERATION and residual `R-RULE-ENUMERATION-NOT-EXHAUSTIVE`.** The owner chose "Supported, with limit (Recommended)" (2026-11-29).
-      - v2 marks AUDIT_RULE_ENUMERATION SUPPORTED: coexistence with the event stream, demultiplexing and loss handling are source-supported, which is AMEND:155's condition for native admission.
+      - v2 marks AUDIT_RULE_ENUMERATION SUPPORTED: coexistence with the event stream, demultiplexing and loss handling are source-supported, which is AMEND:156's condition for native admission.
       - **Limit:** under an allocation failure the enumeration is not exhaustive (`kernel/auditfilter.c:1079-1105`); a matching list ending in NLMSG_DONE cannot certify that no extra rule is installed. Completeness rests on AMEND:152's trust model: only the bootstrap holds CAP_AUDIT_CONTROL.
       - The receipt carries `R-RULE-ENUMERATION-NOT-EXHAUSTIVE` (S12, Appendix B).
     - **Carried to Task 3:** the list at `guest/topology.py:311-313` of ids whose UNAVAILABLE status keeps the native source closed follows v2's statuses (AUDIT_RULE_ENUMERATION SUPPORTED with its limit; COMBINED_EFFECT_FENCE stays UNAVAILABLE for the worker's final effect only).
@@ -617,7 +618,7 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
     - This widens Q11 by exactly these items.
     - **Why:** the guest bootstrap is inside the trust model (AMEND:23-29), and the host has no independent source for guest-minted values.
     - **Cost if wrong:** a guest-chosen expectation is accepted once, bounded by the MAC and the current checks.
-    - **Status:** a controller ruling, not an owner decision; the controller surfaces it to the owner at the next stop.
+    - **Status:** a controller ruling, surfaced to the owner and kept on 2026-11-28 ("Keep it (Recommended)").
   - **`activateBrowser` guard.** The legacy `activateBrowser` (`VMHost.swift:933`) gets its `composition != nil` guard with the native constructor, and it is rejected without a composition or a native constructor (C10-60).
   - **Residual:** `R-POPULATION-BY-BUILD-READBACK`. Static ownership rests on the construction environment, reduced by S5's two-run reproduction.
   - **Cost if wrong:** about 4–5 days for S2-D20 option A (a repository ext4 reader), if the owner wants Mac-side independence.
@@ -654,15 +655,17 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
 | S2-R4 | Scans X3 and X19: Phase 1 runs strictly sequentially, in the order 1–13, 15, 14, 16, 17, with one Swift build at a time. | — |
 | S2-R5 | Each implementer and reviewer reads the scan findings that name their task, with the matching §6 rulings. | — |
 | S2-R6 | Task 1 review I-1: every Phase 4 contract amendment needs separate owner approval, tightenings included. The owner's approval record outranks the plan's "tighten freely; widen only with the owner". | Preamble, S11, Amendments from measurement |
-| S2-R7 | Task 1 review m-1: the P15 bullet names S2-R2's widening of Q11, pending owner surfacing. | Scope and no-weakening |
+| S2-R7 | Task 1 review m-1: the P15 bullet names S2-R2's widening of Q11, which the owner surfaced and kept on 2026-11-28 ("Keep it (Recommended)"). | Scope and no-weakening |
 | S2-R8 | Task 2 stop: the spans in `kernel/seccomp.c`, `fs/coredump.c`, `arch/arm64/kernel/ptrace.c`, `net/core/sock.c` and `net/core/datagram.c` are covered by the owner's approval of S2-D2 and S2-D3, which name them. | S3 |
 | S2-R9 | Task 2 records the owner's two Task 2 stop decisions (the member allowlist extension and `R-UEVENT-PRE-SEQNUM-DROP`) in this contract; owner-approved text, not a Phase 4 amendment. | S3, Appendix B |
 | S2-R10 | The Task 1 contract check is copied for Task 2 with only its expected Appendix B list updated to the owner-approved residuals; the Task 1 copy stays as its evidence. | Appendix B |
 | S2-R11 | The reference review's conditions C1–C5, C8, C9 and C11 are applied as text changes to v2; C5 also pins `COREDUMP=y` with `EXPERT` unset in the kernel fragment. | S3, S5 |
+| S2-R14 | The `include/linux/coredump.h` and `fs/Kconfig.binfmt` citations stand under S2-R8's scope: they substantiate S2-D4's 1701 record. Producer-classification members stay under AMEND:166 and the owner. | S3 |
+| S2-R15 | The nexthop-object flush is a trust-model limit, not a relevant AMEND:166 producer: it needs CAP_NET_ADMIN, which no role holds, and the bootstrap creates no nexthop objects; `net/ipv4/nexthop.c` is cited under S2-R14's scope. | S3 |
 
 ## Scope and no-weakening
 
-- **P15.** CONTRACT's no-weakening exception scope (P15) is extended only by S2-D1–S2-D21 and Q1–Q12 (Q11 as widened by S2-R2, pending owner surfacing) (Stage 2 plan, Global Constraints; ruling S2-R7). Nothing else may remove or loosen an existing binding, seal, exact-key check or fail-closed path.
+- **P15.** CONTRACT's no-weakening exception scope (P15) is extended only by S2-D1–S2-D21 and Q1–Q12 (Q11 as widened by S2-R2, which the owner kept on 2026-11-28: "Keep it (Recommended)") (Stage 2 plan, Global Constraints; ruling S2-R7). Nothing else may remove or loosen an existing binding, seal, exact-key check or fail-closed path.
 - **P14, restated for Stage 2** (S2-R1, scan X1):
   - a task that edits a `GUEST_MODULES` file, or a file in the probe binding, may adjust the per-site tables in `tests/unit/abi_coverage_test.py`, and lists each edit for its reviewer;
   - inventory, oracle and coverage-digest changes happen only through ABI-PIPELINE, in P44's three dispatches.

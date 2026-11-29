@@ -616,7 +616,7 @@ extension VMConfigurationTests {
 
 // Stage 2 Task 2 (contract S3; scan X9, X26): composition version 2 by extended enums, the v1/v2 correlation enforced
 // in decode as .policy, and a v1 composition kept away from native admission. The v2 digest is one of its five pins.
-let eventReferenceV2Digest = "a995abb9cbdf48803c5185951261b65063b436373c096f8a77f31c6b7b221b71"
+let eventReferenceV2Digest = "b2afa2eb4239d275e6a310167057ecb26dceb1d22daa4a3baf014fb0513fed6d"
 extension ApplianceFixture {
     func composition(_ changes:[String:Any]) -> [String:Any] {
         var x = object, policy = x["policy"] as! [String:Any], record = policy["bootstrapComposition"] as! [String:Any]

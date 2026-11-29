@@ -30,7 +30,7 @@ FEATURES = sorted(FEATURES + ['CONFIG_AUDIT', 'CONFIG_AUDITSYSCALL', 'CONFIG_INO
 PAYLOAD = sorted(PAYLOAD + ['browserWorker'])
 REFERENCE_DIGEST = 'a2e1be5762976e07f270c6646ce5e4d94c48efcc2c78dacaf29ed3e32471be7d'
 # Stage 2 Task 2: the event reference v2 digest (one of its five pins; contract S3).
-REFERENCE_V2_DIGEST = 'a995abb9cbdf48803c5185951261b65063b436373c096f8a77f31c6b7b221b71'
+REFERENCE_V2_DIGEST = 'b2afa2eb4239d275e6a310167057ecb26dceb1d22daa4a3baf014fb0513fed6d'
 MEMBER_MAPPING = {
     'browserWorker':('', '/opt/acceptance/guest/browser-worker.cjs'),
     'controller':('', '/opt/acceptance/guest/controller.cjs'),
@@ -645,5 +645,23 @@ class ApplianceTests(unittest.TestCase):
         self.denied('SYNTHETIC_ONLY',lambda:a.require_qualified(result))
         native=copy.deepcopy(result); native['provenance']['assemblyMode']='NATIVE_ARM64_LINUX'
         self.denied('SIGNING_UNAVAILABLE',lambda:a.require_qualified(native))
+        # v2 control (fix round 1, m2). The difference between the versions is the reference each record names: the
+        # decoded record's referenceDigest selects the committed reference, and only v2's has a SUPPORTED
+        # ADMISSION_FENCE. require_qualified refuses every manifest, v2 included, so it is not the v1 gate; the hard
+        # v1-never-native refusal is Swift's requireNativeComposition (wired into the native constructors in Task 14)
+        # and the guest's digest check (Tasks 3 and 12).
+        references={sha(path.read_bytes()):json.loads(path.read_bytes()) for path in
+                    [ROOT/'appliance/bootstrap-event-reference.json',ROOT/'appliance/bootstrap-event-reference-v2.json']}
+        def fence(manifest):
+            record=a.decode_inputs(wire(manifest))['policy']['bootstrapComposition']
+            rows={row['id']:row['status'] for row in references[record['referenceDigest']]['semantics']}
+            return rows.get('ADMISSION_FENCE')
+        self.assertIsNone(fence(self.f.manifest))
+        v2_manifest=self.v2_composition()
+        self.assertEqual(fence(v2_manifest),'SUPPORTED')
+        v2_result=a.assemble(self.f.validate(v2_manifest),self.root/'v2-out',image_tool=FakeImageTool())
+        self.denied('SYNTHETIC_ONLY',lambda:a.require_qualified(v2_result))
+        v2_native=copy.deepcopy(v2_result); v2_native['provenance']['assemblyMode']='NATIVE_ARM64_LINUX'
+        self.denied('SIGNING_UNAVAILABLE',lambda:a.require_qualified(v2_native))
 
 if __name__=='__main__': unittest.main()

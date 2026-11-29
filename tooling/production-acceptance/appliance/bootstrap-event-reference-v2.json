@@ -1776,7 +1776,7 @@
         "Dummy context: a masked syscall, including exit_group's final record, entered while no rule existed is never recorded and counts no loss (kernel/auditsc.c:2031, :2064-2066, :1843); install assumes every role is blocked in an unmasked syscall when the rule is installed, a trusted-order assumption, not an observation.",
         "Receiver exemption: once a rule exists, no syscall of any thread of the registered thread group is audited, so the fence never covers the bootstrap's own effects; a child the bootstrap forks is not exempt and is audited from an unknown pid; the backlog exemption at kernel/audit.c:1882 also covers any holder of audit_cmd_mutex.",
         "Synchronous route, uevent and inotify producers make their effect before they queue its notification (for example __inet_del_ifa unlinks the address before RTM_DELADDR, net/ipv4/devinet.c:418-431), so a notification for an effect made just before the drain can arrive after it (R-INFLIGHT-PRODUCER).",
-        "The owner's sendto of the marker, or of any audit request, can sleep uninterruptibly for up to audit_backlog_wait_time after queuing while the main queue exceeds the backlog limit (kernel/audit.c:1582-1594); the 100 ms budget is checked when sendto returns, so such a sleep ends the run.",
+        "The owner's sendto of the marker, or of any audit request, can sleep uninterruptibly for up to audit_backlog_wait_time after queuing when the main queue exceeds the backlog limit (kernel/audit.c:1582-1594); kauditd's wake after each pass can end it early (:905). The 100 ms budget is checked when sendto returns, so only a sleep longer than the remaining budget ends the run.",
         "Uevent coverage keeps R-UEVENT-PRE-SEQNUM-DROP (UEVENT_NOTIFICATION).",
         "The worker's final launch effect stays outside this fence (COMBINED_EFFECT_FENCE)."
       ],
@@ -2077,7 +2077,7 @@
       "limits": [
         "Serial and timestamp identify a group; they are not a contiguous delivery sequence, and EOE ends one group only.",
         "The kill pair: AUDIT_SECCOMP is queued before AUDIT_ANOM_ABEND for the same task, but the source does not make them adjacent; another producer's record can be queued between them.",
-        "ip= and exe are printed by the kernel and are never compared; exe is bound only after measurement M07 (Task 23).",
+        "ip= is printed by the kernel and never compared; exe is not compared until measurement M07 shows its exact text and Task 23 binds it (contract S4).",
         "Before AUDIT_SET raises it, the backlog and hold limit is the default 64 (kernel/audit.c:119); hold overflow is a loss and terminal.",
         "kauditd_printk_skb prints held or failed records at KERN_NOTICE; audit status does not show console silence.",
         "Any loss, ENOBUFS, or ECONNREFUSED or EPERM reset is terminal; nothing is retried away.",
@@ -2165,7 +2165,7 @@
       "status": "SUPPORTED"
     },
     {
-      "claim": "Re-derived for v2. AUDIT_LIST_RULES is separate from AUDIT_GET. audit_list_rules_send snapshots every filter list under audit_filter_mutex and hands the records to audit_send_list_thread, which unicasts them with NLM_F_MULTI, the request sequence and kernel nlmsg_pid 0, ending in NLMSG_DONE (kernel/auditfilter.c:1079-1105, :1172-1204; kernel/audit.c:918-960). audit_krule_to_data zeroes the fixed structure and exports flags, action, field_count, fields, values, fieldflags and the 64-word mask. The bootstrap compares one AUDIT_FILTER_EXIT/AUDIT_ALWAYS rule with field_count=1, AUDIT_ARCH equal to AUDIT_ARCH_AARCH64, no key, zero unused slots and exactly the native bind/listen/clone/clone3/execve/execveat/exit/exit_group/setns/unshare/mount/umount2/pivot_root/chroot/mknodat mask, within 16 records, 65536 bytes and 100ms per enumeration. AUDIT_WORD(nr)=nr/32 and AUDIT_BIT(nr)=1U<<(nr%32); no fork/vfork entries exist in this native table. What changes from v1: list and status replies share the owner's socket with records, but every reply carries the request sequence and kernel sender 0 (the list adds NLM_F_MULTI) while records carry sequence 0, and a reply that cannot be placed overruns the socket with ENOBUFS like a record (kernel/audit.c:970-1024; net/netlink/af_netlink.c:1241-1279, :350-360). Demultiplexing on the original stream is therefore lossless or terminal, and ADMISSION_FENCE supplies the drain v1 lacked. A reply that is never built (audit_send_reply allocation failure) leaves the request unanswered, which the 100ms bound makes terminal. A sequence-0 kernel message of type AUDIT_REPLACE reaches the current receiver when another AUDIT_SET pid request arrives (kernel/audit.c:1202-1212, :1286); that needs CAP_AUDIT_CONTROL, and an unknown type is terminal. Status SUPPORTED by owner decision 2026-11-29, \"Supported, with limit (Recommended)\": coexistence with the event stream, demultiplexing and loss handling are source-supported, which is AMEND:155's condition. Not supported: completeness under an allocation failure. audit_krule_to_data allocation failure breaks a filter-list iteration and audit_make_reply failure skips a record, yet NLMSG_DONE can still follow, so a matching list cannot certify that no extra rule is installed. Rule changes need CAP_AUDIT_CONTROL in the initial PID namespace (kernel/audit.c:1053-1072); completeness rests on AMEND:152's trust model, that only the bootstrap holds it, not on a source fact, and is recorded as residual R-RULE-ENUMERATION-NOT-EXHAUSTIVE.",
+      "claim": "Re-derived for v2. AUDIT_LIST_RULES is separate from AUDIT_GET. audit_list_rules_send snapshots every filter list under audit_filter_mutex and hands the records to audit_send_list_thread, which unicasts them with NLM_F_MULTI, the request sequence and kernel nlmsg_pid 0, ending in NLMSG_DONE (kernel/auditfilter.c:1079-1105, :1172-1204; kernel/audit.c:918-960). audit_krule_to_data zeroes the fixed structure and exports flags, action, field_count, fields, values, fieldflags and the 64-word mask. The bootstrap compares one AUDIT_FILTER_EXIT/AUDIT_ALWAYS rule with field_count=1, AUDIT_ARCH equal to AUDIT_ARCH_AARCH64, no key, zero unused slots and exactly the native bind/listen/clone/clone3/execve/execveat/exit/exit_group/setns/unshare/mount/umount2/pivot_root/chroot/mknodat mask, within 16 records, 65536 bytes and 100ms per enumeration. AUDIT_WORD(nr)=nr/32 and AUDIT_BIT(nr)=1U<<(nr%32); no fork/vfork entries exist in this native table. What changes from v1: list and status replies share the owner's socket with records, but every reply carries the request sequence and kernel sender 0 (the list adds NLM_F_MULTI) while records carry sequence 0, and a reply that cannot be placed overruns the socket with ENOBUFS like a record (kernel/audit.c:970-1024; net/netlink/af_netlink.c:1241-1279, :350-360). Demultiplexing on the original stream is therefore lossless or terminal, and ADMISSION_FENCE supplies the drain v1 lacked. A reply that is never built (audit_send_reply allocation failure) leaves the request unanswered, which the 100ms bound makes terminal. A sequence-0 kernel message of type AUDIT_REPLACE reaches the current receiver when another AUDIT_SET pid request arrives (kernel/audit.c:1202-1212, :1286); that needs CAP_AUDIT_CONTROL, and an unknown type is terminal. Status SUPPORTED by owner decision 2026-11-29, \"Supported, with limit (Recommended)\": coexistence with the event stream, demultiplexing and loss handling are source-supported, which is AMEND:156's condition. Not supported: completeness under an allocation failure. audit_krule_to_data allocation failure breaks a filter-list iteration and audit_make_reply failure skips a record, yet NLMSG_DONE can still follow, so a matching list cannot certify that no extra rule is installed. Rule changes need CAP_AUDIT_CONTROL in the initial PID namespace (kernel/audit.c:1053-1072); completeness rests on AMEND:152's trust model, that only the bootstrap holds it, not on a source fact, and is recorded as residual R-RULE-ENUMERATION-NOT-EXHAUSTIVE.",
       "evidence": [
         {
           "firstLine": 634,
@@ -2745,6 +2745,27 @@
           "memberPath": "linux-6.8/drivers/net/loopback.c",
           "memberSHA256": "47f110aa94b4c4cc4273c5175124ec2e1e3457e830fb2642b6c49304808fa69f",
           "text": "\t\t| NETIF_F_NETNS_LOCAL"
+        },
+        {
+          "firstLine": 1866,
+          "lastLine": 1886,
+          "memberPath": "linux-6.8/net/ipv4/nexthop.c",
+          "memberSHA256": "106c921099026b165d32e346b71d08213fdd1d1461c5ac7d59524dabaaaf6b79",
+          "text": "static void __remove_nexthop_fib(struct net *net, struct nexthop *nh)\n{\n\tstruct fib6_info *f6i, *tmp;\n\tbool do_flush = false;\n\tstruct fib_info *fi;\n\n\tlist_for_each_entry(fi, &nh->fi_list, nh_list) {\n\t\tfi->fib_flags |= RTNH_F_DEAD;\n\t\tdo_flush = true;\n\t}\n\tif (do_flush)\n\t\tfib_flush(net);\n\n\t/* ip6_del_rt removes the entry from this list hence the _safe */\n\tlist_for_each_entry_safe(f6i, tmp, &nh->f6i_list, nh_list) {\n\t\t/* __ip6_del_rt does a release, so do a hold here */\n\t\tfib6_info_hold(f6i);\n\t\tipv6_stub->ip6_del_rt(net, f6i,\n\t\t\t\t      !READ_ONCE(net->ipv4.sysctl_nexthop_compat_mode));\n\t}\n}"
+        },
+        {
+          "firstLine": 850,
+          "lastLine": 865,
+          "memberPath": "linux-6.8/net/ipv4/nexthop.c",
+          "memberSHA256": "106c921099026b165d32e346b71d08213fdd1d1461c5ac7d59524dabaaaf6b79",
+          "text": "\t\tgoto errout;\n\n\terr = nh_fill_node(skb, nh, event, info->portid, seq, nlflags);\n\tif (err < 0) {\n\t\t/* -EMSGSIZE implies BUG in nh_nlmsg_size() */\n\t\tWARN_ON(err == -EMSGSIZE);\n\t\tkfree_skb(skb);\n\t\tgoto errout;\n\t}\n\n\trtnl_notify(skb, info->nl_net, info->portid, RTNLGRP_NEXTHOP,\n\t\t    info->nlh, gfp_any());\n\treturn;\nerrout:\n\tif (err < 0)\n\t\trtnl_set_sk_err(info->nl_net, RTNLGRP_NEXTHOP, err);"
+        },
+        {
+          "firstLine": 6537,
+          "lastLine": 6538,
+          "memberPath": "linux-6.8/net/core/rtnetlink.c",
+          "memberSHA256": "41cefef67c319102b8413e5ab603f984219630b5660fe5fa86304db99c3fb742",
+          "text": "\tif (kind != RTNL_KIND_GET && !netlink_net_capable(skb, CAP_NET_ADMIN))\n\t\treturn -EPERM;"
         }
       ],
       "id": "ROUTE_DELIVERY",
@@ -2755,7 +2776,8 @@
         "Reachability of each deferred producer in the guest's loopback-only initial network namespace is INFERENCE, not a source fact; role network namespaces are invisible to this socket.",
         "Any ENOBUFS, other socket error or truncation is terminal; nothing is retried away.",
         "Namespace visibility for all original roles must be established independently.",
-        "Some IPv4 route removals are never notified: the dead-nexthop flush sends RTM_DELROUTE only when the preferred source was removed (net/ipv4/fib_trie.c:2074-2101, read, not cited: outside both allowlists), reached from fib_disable_ip (net/ipv4/fib_frontend.c:1422-1430); it follows a notified link change or RTM_DELADDR in the same namespace and needs CAP_NET_ADMIN there.",
+        "Some route removals are never notified on the subscribed groups. The dead-nexthop flush sends RTM_DELROUTE only if the preferred source was removed (net/ipv4/fib_trie.c:2074-2101, read, not cited). It follows a notified link change or RTM_DELADDR (fib_disable_ip, net/ipv4/fib_frontend.c:1422-1430), or a nexthop-object deletion (net/ipv4/nexthop.c:1866-1877), whose only notice goes to RTNLGRP_NEXTHOP (:860), not subscribed.",
+        "Nexthop deletion also removes IPv6 routes silently when nexthop_compat_mode is 0 (net/ipv4/nexthop.c:1879-1885; default 1, read, not cited). Both need CAP_NET_ADMIN over the namespace (net/core/rtnetlink.c:6537), which in the initial namespace only the bootstrap holds, and it creates no nexthop objects: a trust-model limit (ruling S2-R15), not a producer.",
         "IPv6 skips RTM_DELROUTE on device down when net.ipv6.route.skip_notify_on_dev_down is set (net/ipv6/route.c:4889-4890; default 0 at :6523); it must stay 0, and setting it needs CAP_NET_ADMIN in the initial namespace."
       ],
       "producers": [

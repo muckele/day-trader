@@ -35,7 +35,7 @@ EVENT_REFERENCE = ROOT / 'appliance/bootstrap-event-reference.json'
 EVENT_REFERENCE_SHA = 'a2e1be5762976e07f270c6646ce5e4d94c48efcc2c78dacaf29ed3e32471be7d'
 # Stage 2 Task 2: the event reference v2 (contract S3), one of its five digest pins.
 EVENT_REFERENCE_V2 = ROOT / 'appliance/bootstrap-event-reference-v2.json'
-EVENT_REFERENCE_V2_SHA = 'a995abb9cbdf48803c5185951261b65063b436373c096f8a77f31c6b7b221b71'
+EVENT_REFERENCE_V2_SHA = 'b2afa2eb4239d275e6a310167057ecb26dceb1d22daa4a3baf014fb0513fed6d'
 # The v2 reference's five new records, all in coverage v2 (Task 2 ABI-PIPELINE adds AUDIT_FIRST_USER_MSG, AUDIT_SECCOMP,
 # SO_RCVBUF and SO_RCVBUFFORCE; AUDIT_ANOM_ABEND was covered already); each must have one value in both.
 EVENT_V2_ABI_IDS = frozenset(('AUDIT_ANOM_ABEND', 'AUDIT_FIRST_USER_MSG', 'AUDIT_SECCOMP', 'SO_RCVBUF', 'SO_RCVBUFFORCE'))

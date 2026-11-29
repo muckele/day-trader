@@ -7,12 +7,14 @@ derivation or the record under test. A missing or changed retained input is an e
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import tarfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+REPOSITORY = Path(__file__).resolve().parents[4]
 V1_PATH = ROOT / 'appliance/bootstrap-event-reference.json'
 V2_PATH = ROOT / 'appliance/bootstrap-event-reference-v2.json'
 BUNDLE = Path.home() / 'day-trader-references/m4-linux-aarch64-offline-repair-20261002T181543Z'
@@ -120,6 +122,9 @@ REQUIRED = {
     'ROUTE_DELIVERY': [
         ('net/ipv6/route.c', 4889, 4890), ('net/ipv6/route.c', 6523, 6523), ('net/core/dev.c', 11544, 11545),
         ('net/ipv4/fib_frontend.c', 1422, 1430),
+        # Fix round 1, N1: nexthop-object deletion flushes routes, notified only on RTNLGRP_NEXTHOP; CAP_NET_ADMIN.
+        ('net/ipv4/nexthop.c', 1866, 1877), ('net/ipv4/nexthop.c', 1883, 1884), ('net/ipv4/nexthop.c', 860, 860),
+        ('net/core/rtnetlink.c', 6537, 6537),
     ],
     # Review C7: what coexistence rests on.
     'AUDIT_RULE_ENUMERATION': [
@@ -150,6 +155,8 @@ MEMBERS = frozenset(AMEND_ALLOWLIST | {'linux-6.8/' + p for p in _V1_MEMBERS | {
     'kernel/seccomp.c', 'fs/coredump.c', 'arch/arm64/kernel/ptrace.c', 'net/core/sock.c', 'net/core/datagram.c',
     # Review C5 (ruling S2-R11): the COREDUMP configuration dependency of the AUDIT_ANOM_ABEND record.
     'include/linux/coredump.h', 'fs/Kconfig.binfmt',
+    # Fix round 1, N1 (rulings S2-R15 and S2-R14): the nexthop flush is cited as a trust-model limit, not a producer.
+    'net/ipv4/nexthop.c',
 }} | OWNER_EXTENSION)
 
 
@@ -335,6 +342,12 @@ class BootstrapReferenceV2Tests(unittest.TestCase):
         delivery = self.sem(ref, 'AUDIT_DELIVERY')
         for word in KILL_PAIR_WORDS:
             self.assertIn(word, delivery['claim'])
+        # Contract S4: exe is not compared until M07 shows it and Task 23 binds it; ip= is never compared.
+        self.assertTrue(any('exe is not compared until measurement M07' in limit for limit in delivery['limits']))
+        self.assertFalse(any('exe are' in limit for limit in delivery['limits']))
+        route = self.sem(ref, 'ROUTE_DELIVERY')
+        self.assertTrue(any('RTNLGRP_NEXTHOP' in limit and 'not subscribed' in limit for limit in route['limits']))
+        self.assertTrue(any('trust-model limit' in limit and 'S2-R15' in limit for limit in route['limits']))
         self.assertTrue([p for row in ref['semantics'] for p in row.get('producers', ())])
         # Owner decisions 2026-11-28 recorded with their words (contract S3).
         self.assertIn(OWNER_ALLOW_WORDS, self.sem(ref, 'ROUTE_DELIVERY')['claim'])
@@ -351,6 +364,7 @@ class BootstrapReferenceV2Tests(unittest.TestCase):
         row = self.sem(ref, 'AUDIT_RULE_ENUMERATION')
         if row['status'] == 'SUPPORTED':
             self.assertIn(OWNER_RULES_WORDS, row['claim'])
+            self.assertIn("AMEND:156's condition", row['claim'])
             self.assertIn('R-RULE-ENUMERATION-NOT-EXHAUSTIVE', row['claim'])
             self.assertTrue(any('R-RULE-ENUMERATION-NOT-EXHAUSTIVE' in limit and 'allocation failure' in limit
                                 and 'not exhaustive' in limit and OWNER_RULES_WORDS in limit
@@ -427,7 +441,7 @@ class BootstrapReferenceV2Tests(unittest.TestCase):
         self.assertEqual(self.sem(self.v2, 'COMBINED_EFFECT_FENCE')['status'], 'UNAVAILABLE')
 
     def test_v2_kill_pair_claim_cites_seccomp_and_coredump_records(self):
-        """Scan X10: AUDIT_SECCOMP then AUDIT_ANOM_ABEND; ip= and exe are never compared."""
+        """Scan X10: AUDIT_SECCOMP then AUDIT_ANOM_ABEND; ip= is never compared, exe only after M07 (contract S4)."""
         self.validate(self.v2)
         covered = self.covered_lines(self.v2, 'AUDIT_DELIVERY')
         for path, line in (('kernel/seccomp.c', 1307), ('fs/coredump.c', 548), ('kernel/auditsc.c', 3011),
@@ -440,19 +454,30 @@ class BootstrapReferenceV2Tests(unittest.TestCase):
             self.assertEqual((ROOT / path).read_text().count(V1_SHA), 1, path)
 
     def test_v2_digest_has_exactly_five_pins(self):
-        """Scan X38: the v2 digest is pinned in exactly the five pin files, once each, and nowhere else."""
-        v2_sha = digest(self.v2_bytes)
-        self.assertNotEqual(v2_sha, V1_SHA)
+        """Scan X38 (fix round 1, m5): the v2 digest is pinned in exactly the five pin files, once each, and nowhere else
+        in the repository, docs/ included. Skipped: .git, dependency and build caches, and directories whose .gitignore
+        ignores everything (the git-ignored SDD workspace, whose reports quote the digest), which are not repository
+        content."""
+        v2_sha = digest(self.v2_bytes).encode()
+        self.assertNotEqual(v2_sha.decode(), V1_SHA)
+        self.assertTrue((REPOSITORY / 'docs').is_dir() and (REPOSITORY / 'tooling/production-acceptance').is_dir())
+        skip_names = {'.git', 'node_modules', '.build', '__pycache__'}
         found = {}
-        for path in ROOT.rglob('*'):
-            if any(part in ('.build', 'node_modules', '__pycache__') for part in path.parts) or not path.is_file():
+        for directory, subdirs, files in os.walk(REPOSITORY):
+            path = Path(directory)
+            ignore = path / '.gitignore'
+            if path != REPOSITORY and ignore.is_file() and '*' in ignore.read_text().split():
+                subdirs[:] = []
                 continue
-            if path.suffix not in ('.py', '.json', '.md', '.swift', '.cjs', '.js', '.sh', '.txt', '.yml'):
-                continue
-            count = path.read_text(errors='replace').count(v2_sha)
-            if count:
-                found[path.relative_to(ROOT).as_posix()] = count
-        self.assertEqual(found, {path: 1 for path in PIN_FILES})
+            subdirs[:] = [d for d in subdirs if d not in skip_names]
+            for name in files:
+                file = path / name
+                if file.is_symlink() or file.stat().st_size > 16777216:
+                    continue
+                count = file.read_bytes().count(v2_sha)
+                if count:
+                    found[file.relative_to(REPOSITORY).as_posix()] = count
+        self.assertEqual(found, {'tooling/production-acceptance/' + path: 1 for path in PIN_FILES})
 
     def test_v2_reference_mutations_denied(self):
         """Step 5 reference mutants: a shifted span line, a SUPPORTED fence without the exemption span, a producer
