@@ -4355,8 +4355,13 @@ class NativeEventOwnerTests(unittest.TestCase):
 # virtio_pci_common.c:567, virtio_mmio.c:626), so '<device>/../driver' is the
 # transport's link. /sys/class/net holds one link per netdev name (drivers/base/
 # core.c:3398; net/core/net-sysfs.c:1969, :2042), and 'lo' always exists
-# (drivers/net/loopback.c:214). Values are test literals, never topology.py
-# constants. Nothing here is native evidence.
+# (drivers/net/loopback.c:214). Ruling S2-R24: the virtio_blk device's disk
+# "vd<letters>" (drivers/block/virtio_blk.c:1340, :1054-1072) sits in the block
+# class glue directory '<device>/block' (virtio_blk.c:1544; block/genhd.c:453,
+# :1205; drivers/base/core.c:3182, :3192-3214), and its regular 'ro' attribute
+# (genhd.c:1054, :1097; fs/kernfs/file.c:1025) prints "%d\n" of get_disk_ro
+# (genhd.c:939-944). Values are test literals, never topology.py constants.
+# Nothing here is native evidence.
 FIXED_OBSERVATION_PATHS = (
     '/proc/net/dev', '/proc/net/route', '/proc/net/ipv6_route', '/etc/resolv.conf',
     '/proc/net/tcp', '/proc/net/tcp6', '/proc/net/udp', '/proc/net/udp6', '/proc/net/unix')
@@ -4380,7 +4385,7 @@ class SysfsOS:
         rec.opens.append((path, flags))
         if rest or keywords: raise AssertionError('open takes exactly (path, flags)')
         if path in rec.open_errors: raise rec.open_errors[path]
-        data = b'7' * rec.size[path] if path in rec.size else rec.proc[path]
+        data = b'7' * rec.size[path] if path in rec.size else dict(rec.proc, **rec.sys_files())[path]
         fd = rec.allocate()
         rec.files[fd] = [path, data, 0]
         return fd
@@ -4405,6 +4410,9 @@ class SysfsOS:
         self.rec.listed.append(path)
         if path == SYS_NET: return list(self.rec.nics)
         if path == SYS_VIRTIO: return list(self.rec.virtio_entries())
+        block = self.rec.block_device()
+        if block is not None and path == block + '/block' and self.rec.disks is not None:
+            return list(self.rec.disks)
         raise FileNotFoundError(2, 'No such file or directory', path)
 
     def readlink(self, path):
@@ -4427,7 +4435,9 @@ class SysfsOS:
 class SysfsKernel(event_port_fixture.Recorder):
     """Task 3's recorder with SysfsOS as its os. virtio_drivers names one device per
     entry, in index order (None: a device with no driver bound); transport is the
-    (bus, driver) of every device's parent; links overrides single readlink answers."""
+    (bus, driver) of every device's parent; links overrides single readlink answers.
+    The first virtio_blk device lists disks in its 'block' directory (None: no such
+    directory), and each disk's 'ro' attribute reads ro."""
     def __init__(self):
         super().__init__()
         self.os = SysfsOS(self)
@@ -4439,9 +4449,22 @@ class SysfsKernel(event_port_fixture.Recorder):
         self.nics, self.virtio_drivers, self.extra_entries = ('lo',), EXPECTED_DRIVERS, ()
         self.transport, self.links = ('pci', 'virtio-pci'), {}
         self.listed, self.readlinks = [], []
+        self.disks, self.ro = ('vda',), b'1\n'
 
     def virtio_entries(self):
         return tuple('virtio%d' % index for index in range(len(self.virtio_drivers))) + tuple(self.extra_entries)
+
+    def block_device(self):
+        for name, driver in zip(self.virtio_entries(), self.virtio_drivers):
+            if driver == 'virtio_blk':
+                return SYS_VIRTIO + '/' + name
+        return None
+
+    def sys_files(self):
+        block = self.block_device()
+        if block is None or self.disks is None:
+            return {}
+        return {block + '/block/' + disk + '/ro': self.ro for disk in self.disks if type(disk) is str}
 
 
 def native_topology(rec=None):
@@ -4551,10 +4574,13 @@ class NativeTopologyPortTests(unittest.TestCase):
         source = port.devices
         self.assertIs(type(source), topology.NativeGuestDeviceSource)
         self.assertEqual(source.observe(authority()), DEVICES)
-        self.assertEqual(rec.listed, [SYS_NET, SYS_VIRTIO])
+        self.assertEqual(rec.listed, [SYS_NET, SYS_VIRTIO, SYS_VIRTIO + '/virtio0/block'])
         self.assertEqual(rec.readlinks, [SYS_VIRTIO + '/virtio%d/%s' % (index, link)
                                          for index in range(4) for link in ('driver', '../driver')])
-        self.assertEqual(rec.opens, [])
+        # Ruling S2-R24: the one read beyond the fixed paths, with the port's exact flags, closed.
+        self.assertEqual(rec.opens, [(SYS_VIRTIO + '/virtio0/block/vda/ro', self.observation_flags())])
+        self.assertEqual(rec.closed, [SYS_VIRTIO + '/virtio0/block/vda/ro'])
+        self.assertEqual(rec.files, {})
         # The device order is not the label order; virtio-mmio is the other Phase 1 transport.
         rec.virtio_drivers = tuple(reversed(EXPECTED_DRIVERS))
         rec.transport = ('platform', 'virtio-mmio')
@@ -4604,6 +4630,44 @@ class NativeTopologyPortTests(unittest.TestCase):
             with self.subTest(expected=expected):
                 self.assertRaisesRegex(topology.TopologyError, '^DEVICE_DENIED$', port.devices.observe, expected)
         self.assertEqual((rec.listed, rec.readlinks), ([], []))
+
+    def test_guest_device_source_requires_the_block_disk_read_only(self):
+        """Ruling S2-R24 (review I1): VIRTIO_BLOCK_READ_ONLY needs the guest kernel's own read-only state. The
+        virtio_blk device holds exactly one disk vd<letters>, and its 'ro' attribute reads exactly "1\\n"; anything else
+        is DEVICE_DENIED, with an opened descriptor always closed."""
+        self.need_native()
+        ro = SYS_VIRTIO + '/virtio0/block/vda/ro'
+        for name, change, opened in (
+                ('ro reads 0', lambda rec: setattr(rec, 'ro', b'0\n'), True),
+                ('ro without its newline', lambda rec: setattr(rec, 'ro', b'1'), True),
+                ('ro with extra bytes', lambda rec: setattr(rec, 'ro', b'1\n\n'), True),
+                ('ro reads 11', lambda rec: setattr(rec, 'ro', b'11\n'), True),
+                ('ro empty', lambda rec: setattr(rec, 'ro', b''), True),
+                ('ro over the read limit', lambda rec: rec.size.update({ro: 65537}), True),
+                ('no block directory', lambda rec: setattr(rec, 'disks', None), False),
+                ('no disk', lambda rec: setattr(rec, 'disks', ()), False),
+                ('two disks', lambda rec: setattr(rec, 'disks', ('vda', 'vdb')), False),
+                ('a non-vd disk name', lambda rec: setattr(rec, 'disks', ('sda',)), False),
+                ('a numbered name', lambda rec: setattr(rec, 'disks', ('vda1',)), False),
+                ('a name with no letter', lambda rec: setattr(rec, 'disks', ('vd',)), False),
+                ('ro is a symlink (ELOOP)', lambda rec: rec.open_errors.update({ro: OSError(40, 'ELOOP')}), False),
+                ('ro is missing', lambda rec: rec.open_errors.update({ro: FileNotFoundError(2, 'ENOENT')}), False),
+                ('ro is not a regular file', lambda rec: rec.modes.update({ro: S_IFIFO_0444}), True),
+                ('a read error', lambda rec: rec.read_errors.update({ro: OSError(5, 'EIO')}), True),
+                ('a close error', lambda rec: rec.close_errors.update({ro: OSError(5, 'EIO')}), True)):
+            with self.subTest(case=name):
+                port, rec, _ = native_topology()
+                change(rec)
+                self.assertRaisesRegex(topology.TopologyError, '^DEVICE_DENIED$', port.devices.observe, authority())
+                self.assertEqual(rec.closed, [ro] if opened else [])
+                self.assertEqual(rec.files, {})
+                self.assertTrue(all(flags == self.observation_flags() for _, flags in rec.opens))
+        # Every observe re-reads it: a disk that turns writable is refused on the next call.
+        port, rec, _ = native_topology()
+        self.assertEqual(port.devices.observe(authority()), DEVICES)
+        rec.ro = b'0\n'
+        self.assertRaisesRegex(topology.TopologyError, '^DEVICE_DENIED$', port.devices.observe, authority())
+        self.assertEqual([path for path, _ in rec.opens], [ro, ro])
 
     def test_select_native_topology_port_requires_native_kernel(self):
         self.need_native()

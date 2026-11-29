@@ -1141,14 +1141,22 @@ TOPOLOGY_PORT_POLICY_LITERALS = {
     'NATIVE_OBSERVATION_LIMIT': (65536, 'contract S6: the native topology port reads at most 65536 bytes of one fixed '
                                         'path, the same bound NativeTopologyBindings._read applies to what it reads'),
 }
-# Every open(...) call in topology.py, in source order per enclosing qualname: (path, flags) unparsed.
-TOPOLOGY_PORT_OPEN_CALLS = {'NativeTopologyObservationPort._read_fixed': [('path', '_OBSERVATION_FLAGS')]}
+# Kernel text formats (R13, cited): name -> (value, justification). Ruling S2-R24: the disk's 'ro' attribute.
+TOPOLOGY_PORT_TEXT_LITERALS = {
+    '_DISK_READ_ONLY': (b'1\n', 'R13: block/genhd.c:939-944 disk_ro_show prints sprintf("%d\\n", get_disk_ro(disk) ? '
+                                '1 : 0), the ro attribute of genhd.c:1054, :1097; a read-only disk reads exactly "1\\n"'),
+}
+# Every open(...) call in topology.py, in source order per enclosing qualname: (path, flags) unparsed. Ruling S2-R24
+# adds the device source's one read beyond NATIVE_OBSERVATION_PATHS, the virtio_blk disk's 'ro', with the same flags.
+TOPOLOGY_PORT_OPEN_CALLS = {'NativeTopologyObservationPort._read_fixed': [('path', '_OBSERVATION_FLAGS')],
+                            'NativeGuestDeviceSource._read_only': [('path', '_OBSERVATION_FLAGS')]}
 # The port's classes and module functions; with no Linux value spelled in them, their bodies hold only these ints.
 TOPOLOGY_PORT_CLASSES = ('_ObservedBytes', 'NativeTopologyObservationPort', 'NativeGuestDeviceSource')
 TOPOLOGY_PORT_FUNCTIONS = ('select_native_topology_port',)
 TOPOLOGY_PORT_BODY_INTS = {
     '_ObservedBytes.__init__': [0],                    # reading starts at offset 0
     '_ObservedBytes.read': [0],                        # a read size is a non-negative int
+    'NativeGuestDeviceSource._read_only': [1],         # S2-R24: exactly one disk in the virtio_blk device
     'NativeTopologyObservationPort._bounded': [0, 1],  # 0 bytes read so far; one byte past the limit is an overrun
 }
 
@@ -2642,10 +2650,19 @@ class CodeBindingTests(unittest.TestCase):
                 self.assertGreater(len(reason), 30, name)
                 self.assertEqual(_eval_int(self.module_assign(name)), value, name)
                 self.assertNotIn(name, self.V)
+        # Ruling S2-R24: the 'ro' text is a cited R13 kernel text format, a bytes literal, never a coverage symbol.
+        for name, (value, reason) in TOPOLOGY_PORT_TEXT_LITERALS.items():
+            with self.subTest(text=name):
+                self.assertGreater(len(reason), 30, name)
+                node = self.module_assign(name)
+                self.assertIsInstance(node, ast.Constant, name)
+                self.assertEqual(node.value, value, name)
+                self.assertNotIn(name, self.V)
 
     def test_topology_port_opens_pass_the_named_flag_set(self):
         """Every open(...) call in topology.py passes the named flag set (never an int) and no keyword, exactly as
-        TOPOLOGY_PORT_OPEN_CALLS lists: the port's one open of a fixed path."""
+        TOPOLOGY_PORT_OPEN_CALLS lists: the port's one open of a fixed path, and the device source's one open of the
+        virtio_blk disk's 'ro' attribute (ruling S2-R24)."""
         found = {}
         for qual, node in self.scoped['topology.py']:
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'open':

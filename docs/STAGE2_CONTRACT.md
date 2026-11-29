@@ -364,6 +364,14 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
   - **Native topology port and device source:**
     - `select_native_topology_port(platform_name, machine, *, kernel)` opens only `NATIVE_OBSERVATION_PATHS`, with `O_RDONLY|O_CLOEXEC|O_NOFOLLOW`, reading at most 65536 bytes.
     - `NativeGuestDeviceSource.observe(expected)` maps the observed drivers to the five `HOST_DEVICES` labels and fails `DEVICE_DENIED` on any extra device or any NIC (S2-R1, scan X13). M20 measures the list.
+    - **The disk's read-only state** (ruling S2-R24; Task 6 review I1). `VIRTIO_BLOCK_READ_ONLY` claims a read-only disk, and the guest kernel shows it, so the device source makes one read beyond `NATIVE_OBSERVATION_PATHS`:
+      - it lists the `virtio_blk` device's `block` directory, which must hold exactly one disk named `vd[a-z]+` (`drivers/block/virtio_blk.c:1340`, `:1054-1072`, `:1544`; `block/genhd.c:453`, `:1205`; `drivers/base/core.c:3182`, `:3192-3214`);
+      - it opens that disk's `ro` attribute with `O_RDONLY|O_CLOEXEC|O_NOFOLLOW`, reads it through the port's bounded reader (a regular file, at most 65536 bytes) and closes it;
+      - the attribute must read exactly `1\n`, the `%d\n` text of `get_disk_ro` (`block/genhd.c:939-944`, `:1054`, `:1097`; `include/linux/blkdev.h:719-722`), which virtio_blk sets exactly when the host offers `VIRTIO_BLK_F_RO` (`drivers/block/virtio_blk.c:1353-1354`). A read-only mount sets neither flag;
+      - anything else is `DEVICE_DENIED`: no `block` directory, no disk or two, a non-`vd` name, `0`, extra bytes, an open, type, read or close failure. Every current check re-reads it.
+      - The path is not added to `NATIVE_OBSERVATION_PATHS`, which `_read_topology` indexes by position.
+      - M20 records the `ro` value. That VZ's read-only attachment offers `VIRTIO_BLK_F_RO` is an INFERENCE until then. If `ro` reads 0 at measurement, that is an owner stop, never a reason to drop the check.
+      - **Accepted limit:** `ro` cannot tell the host's flag from a `BLKROSET`, which needs `CAP_SYS_ADMIN` (`block/ioctl.c:388-398`); only the trusted bootstrap holds it.
   - **The bootstrap as PID 1:**
     - it reaps only the pids it owns (Q10);
     - at each current check, `/proc/1/task/*/children` must equal the owned set, otherwise the run ends terminal `ORPHAN_REPARENTED` (Q10);
@@ -681,6 +689,7 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
 | S2-R21 | Task 5 concern C2: the native storage policy's `tmpfs_inodes` is 4096, and init mounts `/run` and the crash tmpfs with exactly `nr_inodes=4096`; provisional and unmeasured, Phase 3 measures it and Task 23 may tighten it with owner approval. | S6 |
 | S2-R22 | Task 5 concern C3: the kernel fragment adds `CONFIG_SWAP=y` with no swap device configured (`swapon` needs `CAP_SYS_ADMIN`, which no role holds), so `/proc/swaps` exists and the unchanged no-swap checks can pass; neither check accepts a missing file. Task 18 carries it. | S5 |
 | S2-R23 | Task 5 review I1, M1, M2, M4, M5 and M6: the gated storage qualification takes the storage module from the harness confinement (`port.storage is topology._CONFINEMENT.storage`) and loads none, with an offline wiring test; S6 names the two facts the observer does not observe (`save_restore`, host authority; `hibernation`, a swsusp proxy whose authority is `CONFIG_HIBERNATION` unset); `HIBERNATION` joins S5's not-set list (a tightening); the gated unreadable-directory case lists that directory through the native port; the port contract says chmod is natively `fchmodat2` with `AT_EMPTY_PATH`; over the sealed bindings the cleanup frame's `policyDigest` must equal `NATIVE_POLICY`'s (a tightening). Review M3 (the manifest's `tmpfsInodes` equal to 4096) is carried to Tasks 11 and 18. | S5, S6 |
+| S2-R24 | Task 6 review I1: `NativeGuestDeviceSource` attests `VIRTIO_BLOCK_READ_ONLY` only when the `virtio_blk` device holds exactly one `vd[a-z]+` disk whose `ro` attribute reads exactly `1\n`, opened with the port's flags and read through its bounded reader; anything else is `DEVICE_DENIED`. It is the device source's one read beyond `NATIVE_OBSERVATION_PATHS` (not added to that position-indexed tuple). M20 records `ro`; `ro` reading 0 at measurement is an owner stop, never a reason to drop the check. A tightening. | S6, Appendix A |
 
 ## Scope and no-weakening
 
@@ -766,7 +775,7 @@ Task 16's fixed items, in run order. "C10 ids" lists the Stage 2 items whose onl
 | M17 | CPython `listdir` dup | C10-58 | — | S11 |
 | M18 | PROXY READY and TERMINAL latency | C10-59 | — | S11 |
 | M19 | `lo` routes | C10-61 | — | S6 |
-| M20 | Device and driver list against `HOST_DEVICES` | — | T10-14; S2-D6 | S6 |
+| M20 | Device and driver list against `HOST_DEVICES`, and the `virtio_blk` disk's `ro` value (S2-R24) | — | T10-14; S2-D6 | S6 |
 | M21 | Forks from the threaded bootstrap before install | C10-04 | — | S10 |
 | M22 | Routine-step clock delta | C10-46 | — | S11 |
 | M23 | Capability sets | — (observes a carried item: the carried-list row that names M23) | — | Carried list |

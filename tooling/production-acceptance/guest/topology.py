@@ -3534,6 +3534,16 @@ EXPECTED_VIRTIO_DRIVERS = tuple(sorted(driver for driver, _ in VIRTIO_DEVICE_LAB
 # follows every earlier path component but not the last (fs/stat.c:493-499; fs/namei.c:1849), and '..' steps up from
 # the directory a followed link reached (fs/namei.c:1918-1950), so '<device>/../driver' is the transport's link.
 TRANSPORT_DRIVERS = (('pci', 'virtio-pci'), ('platform', 'virtio-mmio'))
+# The block disk's read-only state (ruling S2-R24; Task 6 review I1), the one read the device source makes beyond
+# NATIVE_OBSERVATION_PATHS. virtio_blk names its disk "vd" plus letters (drivers/block/virtio_blk.c:1340, :1054-1072)
+# and adds it with the virtio device as parent (:1544; block/genhd.c:453, :458), so it sits in the block class's glue
+# directory '<device>/block' (drivers/base/core.c:3563, :3192-3214, :3182; block/genhd.c:1205). Its 'ro' attribute
+# (genhd.c:1054, :1097), a regular kernfs file (fs/kernfs/file.c:1025), prints get_disk_ro(disk) as "%d\n"
+# (genhd.c:939-944): 1 when the disk is read-only (include/linux/blkdev.h:719-722), which virtio_blk sets exactly when
+# the host offers VIRTIO_BLK_F_RO (virtio_blk.c:1353-1354). A read-only mount sets neither flag.
+_BLOCK_DRIVER = ('virtio', 'virtio_blk')
+_VIRTIO_DISK = re.compile('vd[a-z]+')
+_DISK_READ_ONLY = b'1\n'  # R13: the "%d\n" text of get_disk_ro(disk) ? 1 : 0 (block/genhd.c:944)
 
 
 class _ObservedBytes:
@@ -3568,7 +3578,10 @@ class NativeGuestDeviceSource:
     - /sys/class/net to list exactly the loopback device: any other entry is a NIC;
     - /sys/bus/virtio/devices to list only virtio<index> devices, each bound to a virtio-bus driver, the drivers
       being exactly EXPECTED_VIRTIO_DRIVERS, once each: an extra, unbound, duplicate or missing device fails;
-    - each device's parent, its transport device, to be bound to a TRANSPORT_DRIVERS driver on that driver's bus.
+    - each device's parent, its transport device, to be bound to a TRANSPORT_DRIVERS driver on that driver's bus;
+    - the virtio_blk device to hold exactly one disk, vd<letters>, whose 'ro' attribute reads exactly "1\\n" (ruling
+      S2-R24): VIRTIO_BLOCK_READ_ONLY claims a read-only disk, and the guest kernel shows it. The attribute opens with
+      the port's flags and is read through its bounded reader; the descriptor is always closed.
     It then maps the drivers to their HOST_DEVICES labels. LINUX_BOOT names the host's boot loader, which has no guest
     device: the guest reports it only beside an exact device set, and the host half attests the loader. Any failure
     is DEVICE_DENIED, raised outside any handler.
@@ -3600,7 +3613,7 @@ class NativeGuestDeviceSource:
         os_api = self._kernel.b.os
         if sorted(os_api.listdir(_SYS_NET)) != list(_NETDEVS):
             return None
-        drivers, transports = [], set()
+        drivers, transports, devices = [], set(), {}
         for name in sorted(os_api.listdir(_SYS_VIRTIO)):
             if type(name) is not str or _VIRTIO_DEVICE.fullmatch(name) is None:
                 return None
@@ -3610,8 +3623,11 @@ class NativeGuestDeviceSource:
                 return None
             drivers.append(driver)
             transports.add(transport)
+            devices[driver] = device
         if (sorted(drivers) != [('virtio', driver) for driver in EXPECTED_VIRTIO_DRIVERS]
                 or not transports <= set(TRANSPORT_DRIVERS)):
+            return None
+        if not self._read_only(os_api, devices[_BLOCK_DRIVER]):
             return None
         labels = dict(VIRTIO_DEVICE_LABELS)
         observed = {'LINUX_BOOT'} | {labels[driver] for _, driver in drivers}
@@ -3623,6 +3639,34 @@ class NativeGuestDeviceSource:
         target = os_api.readlink(path)
         match = _DRIVER_LINK.fullmatch(target) if type(target) is str else None
         return None if match is None else match.groups()
+
+    @staticmethod
+    def _read_only(os_api, device):
+        """True only when the virtio_blk DEVICE holds exactly one disk, vd<letters>, whose 'ro' attribute is exactly
+        "1\\n" (ruling S2-R24). It opens like a fixed path, with _OBSERVATION_FLAGS, and reads through the port's
+        bounded reader (a regular file, at most NATIVE_OBSERVATION_LIMIT bytes); the descriptor is always closed."""
+        names = tuple(os_api.listdir(device + '/block'))
+        if len(names) != 1:
+            return False
+        name, = names
+        if type(name) is not str or _VIRTIO_DISK.fullmatch(name) is None:
+            return False
+        path = device + '/block/' + name + '/ro'
+        try:
+            fd = os_api.open(path, _OBSERVATION_FLAGS)
+        except Exception:
+            return False
+        data = None
+        try:
+            data = NativeTopologyObservationPort._bounded(os_api, fd)
+        except Exception:
+            data = None
+        finally:
+            try:
+                os_api.close(fd)
+            except Exception:
+                data = None
+        return data == _DISK_READ_ONLY
 
 
 class NativeTopologyObservationPort:

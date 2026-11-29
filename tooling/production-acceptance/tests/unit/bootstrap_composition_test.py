@@ -1287,11 +1287,14 @@ class BootstrapOwnedCompositionTests(unittest.TestCase):
         checks = [lambda: composition.begin(TEST_HOST_CHALLENGE)]
         checks += [lambda index=index: composition.host_current('%032x' % (0x200 + index)) for index in range(15)]
         checks += [composition.require_current]
+        ro = topology_fixture.SYS_VIRTIO + '/virtio0/block/vda/ro'
         with stack:
             for number, check in enumerate(checks, 1):
                 check()
                 self.assertEqual((number, len(calls)), (number, number))
                 self.assertEqual(sysfs.listed.count(topology_fixture.SYS_VIRTIO), number)
+                # Ruling S2-R24: each check also re-reads the disk's read-only state.
+                self.assertEqual([path for path, _ in sysfs.opens], [ro] * number)
             self.assertTrue(all(value is h.expected for value in calls))
             sysfs.virtio_drivers += ('virtio_net',)  # no event is queued for it
             with self.assertRaisesRegex(t.TopologyError, '^DEVICE_DENIED$'):
@@ -1301,6 +1304,24 @@ class BootstrapOwnedCompositionTests(unittest.TestCase):
             with self.assertRaisesRegex(t.TopologyError, '^TOPOLOGY_FAILED$'):
                 composition.require_current()
             self.assertEqual(len(calls), len(checks) + 1)
+
+    def test_a_disk_turned_writable_fails_the_next_current_check(self):
+        """Ruling S2-R24 (Task 6 review I1): the read-only label rests on the guest kernel's 'ro' state, re-read at
+        every current check. A disk whose 'ro' turns 0 between checks, with no event, fails the next check
+        DEVICE_DENIED and ends the composition."""
+        h = self.Harness(self); composition, stack = h.build()
+        sysfs = topology_fixture.SysfsKernel()
+        h.host.observe = t.select_native_topology_port(
+            'linux', 'aarch64', kernel=topology_fixture.event_port_fixture.native_kernel(sysfs)).devices.observe
+        ro = topology_fixture.SYS_VIRTIO + '/virtio0/block/vda/ro'
+        with stack:
+            composition.begin(TEST_HOST_CHALLENGE)
+            composition.host_current('%032x' % 0x400)
+            sysfs.ro = b'0\n'
+            with self.assertRaisesRegex(t.TopologyError, '^DEVICE_DENIED$'):
+                composition.host_current('%032x' % 0x401)
+            self.assertTrue(composition._terminal)
+            self.assertEqual([path for path, _ in sysfs.opens], [ro] * 3)
 
     def test_begin_binds_the_factory_after_roles_waiting_and_passes_the_epoch_kills(self):
         """Scan X27: the 'event' acquisition calls factory.bind(self._roles) once the roles wait, and passes the result
