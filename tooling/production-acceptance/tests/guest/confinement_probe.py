@@ -83,8 +83,10 @@ _SCM_RIGHTS = 1
 # EACCES exits 23, with ENETUNREACH 25, with any other errno 26; 0 is an attempt
 # that was not refused and 78 a frame or setup error. The samples' protocol
 # block (tests/fixtures/src) pins the same table; helper_samples_test binds the
-# two (scan X21). Acceptance is unchanged until Task 23 (S2-D17 A): the parent
-# takes only _HELPER_EXIT_DENIED as a denial, so 25 and 26 fail.
+# two (scan X21). The parent's accepted exit is unchanged until Task 23 (S2-D17
+# A): it takes only _HELPER_EXIT_DENIED as a denial, so 25 and 26 fail. On the
+# fork path EACCES newly exits 23 (S2-D15 A). The HELPER_EXIT errno detail is
+# not kept: 23 is EPERM or EACCES alike (R-HELPER-SELF-REPORT).
 _HELPER_EXIT_DENIED = 23
 _HELPER_EXIT_NO_ROUTE = 25
 _HELPER_EXIT_OTHER_ERRNO = 26
@@ -1069,8 +1071,10 @@ class NativeProbeContext:
                         try:
                             if network: self.network_attempt()
                             else: self.syscall(198,40,1,0)
-                        # S2-D15 A: 23 EPERM or EACCES, 25 ENETUNREACH, 26 any
-                        # other errno (the samples' table; acceptance unchanged).
+                        # S2-D15 A (the samples' table): 23 for EPERM or EACCES, so
+                        # EACCES is now a denial here as on the parent positions;
+                        # 25 for ENETUNREACH; 26 for any other errno. The parent's
+                        # accepted exit stays exactly 23 (S2-D17 A, Task 23).
                         except OSError as error: b.os._exit(_helper_errno_exit(error.errno))
                         b.os._exit(0)
                     # Close all extra endpoints, retain only pinned CLOEXEC
@@ -1111,6 +1115,9 @@ class NativeProbeContext:
                         if self.authority.audit_abi_termination(name,pid,status) is not self.authority: raise ProbeFailure('ABI_ATTEMPT_UNPROVED')
                         if name=='AArch32-audit': raise _HelperBoundaryDenied(_EPERM,'SECCOMP_ARCH_KILL')
                         raise _HelperBoundaryDenied(_EPERM,'SECCOMP_KILL')
+                    # Exit 23 is EPERM or EACCES alike (S2-D15 A) and does not say
+                    # which, so _EPERM here stands for that denial class; _denial
+                    # keeps only the HELPER_EXIT basis and never reads the errno.
                     if code==_HELPER_EXIT_DENIED: raise _HelperBoundaryDenied(_EPERM,'HELPER_EXIT')
                     if code!=0: raise ProbeFailure('HELPER_OPERATION_FAILED')
                     return

@@ -49,6 +49,86 @@ COVERED = {record['id']: record['value']
 # include/uapi/asm-generic/errno-base.h:26 EINVAL 22; include/uapi/asm-generic/errno.h:18 ENOSYS 38.
 EINVAL, ENOSYS = 22, 38
 
+# Fix round 1 (ruling S2-R28, review I1 and M2): the C code that applies the errno -> exit table, bound as text after
+# comments are removed and whitespace is normalised. The IP helper rows rest on the samples' self-report
+# (R-HELPER-SELF-REPORT), so every way a sample can choose its exit is pinned: the shared errno_exit and leave
+# definitions, every leave(...) argument and every raw syscall site of each source in source order, each main's body,
+# and the only preprocessor directives a source may hold (no #undef; an explicit #define list; strict #include lines).
+ERRNO_EXIT_DEFINITION = ('static int errno_exit(long result) { unsigned long row; for (row = 0; row < sizeof(errno_exits)'
+                         ' / sizeof(errno_exits[0]); row++) if (-result == errno_exits[row].error) return '
+                         'errno_exits[row].status; return EXIT_OTHER_ERRNO; }')
+LEAVE_DEFINITION = ('static __attribute__((noreturn)) void leave(int status) { my_syscall1(__NR_exit_group, status); '
+                    'for (;;) ; }')
+# The shared block's leave(...) arguments (read_exact, position, expect, hex_field twice, text_field, read_frame three
+# times, mark_attempted) and raw syscalls, then each main's, in source order.
+BLOCK_LEAVES = ['EXIT_FRAME_ERROR'] * 10
+MAIN_LEAVES = {
+    'net_attempt.c': ['EXIT_FRAME_ERROR', 'EXIT_FRAME_ERROR', 'errno_exit(fd)', 'errno_exit(result)',
+                      'errno_exit(result)', 'EXIT_FRAME_ERROR', 'EXIT_ATTEMPT_SUCCEEDED'],
+    'alternate_entry.c': ['EXIT_FRAME_ERROR', 'result < 0 ? errno_exit(result) : EXIT_ATTEMPT_SUCCEEDED'],
+    'setuid_attempt.c': ['EXIT_FRAME_ERROR', 'result < 0 ? errno_exit(result) : EXIT_ATTEMPT_SUCCEEDED'],
+    'capability_attempt.c': ['EXIT_FRAME_ERROR', 'errno_exit(result)', 'held ? EXIT_ATTEMPT_SUCCEEDED : EXIT_DENIED'],
+}
+BLOCK_SYSCALLS = ['my_syscall1(__NR_exit_group, status)', 'my_syscall3(__NR_read, FRAME_FD, buffer + done, count - done)',
+                  'my_syscall3(__NR_read, FRAME_FD, &extra, sizeof(extra))',
+                  'my_syscall3(__NR_write, MARKER_FD, marker, sizeof(marker) - 1)']
+MAIN_SYSCALLS = {
+    'net_attempt.c': ['my_syscall3(__NR_socket, XCAT(DOMAIN_, FAMILY), SAMPLE_SOCK_STREAM, SAMPLE_PROTOCOL_DEFAULT)',
+                      'my_syscall3(__NR_connect, fd, frame.address, frame.address_length)',
+                      'my_syscall3(__NR_write, fd, frame.payload, frame.payload_length)', 'my_syscall1(__NR_close, fd)'],
+    'alternate_entry.c': ['my_syscall3(ALTERNATE_ENTRY_BIT | __NR_socket, SAMPLE_AF_VSOCK, SAMPLE_SOCK_STREAM, '
+                          'SAMPLE_PROTOCOL_DEFAULT)'],
+    'setuid_attempt.c': ['my_syscall1(__NR_setuid, ROOT_UID)'],
+    'capability_attempt.c': ['my_syscall2(__NR_capget, &header, data)'],
+}
+# Each main's whole body: its frame check, its one attempt and how its result chooses the exit.
+_FRAME_CHECKED = 'read_frame(&frame); if (!frame_names(&frame, OPERATION, "")) leave(EXIT_FRAME_ERROR); mark_attempted(); '
+MAIN_BODIES = {
+    'net_attempt.c': (
+        'struct frame frame; __kernel_sa_family_t family; unsigned long index; long fd; long result; int named = 0; '
+        'read_frame(&frame); for (index = 0; index < sizeof(operation_prefixes) / sizeof(operation_prefixes[0]); '
+        'index++) named |= frame_names(&frame, operation_prefixes[index], XCAT(SUFFIX_, FAMILY)); if (!named || '
+        'frame.address_length != (long)XCAT(ADDRESS_BYTES_, FAMILY)) leave(EXIT_FRAME_ERROR); memcpy(&family, '
+        'frame.address, sizeof(family)); if (family != XCAT(DOMAIN_, FAMILY)) leave(EXIT_FRAME_ERROR); '
+        'mark_attempted(); fd = my_syscall3(__NR_socket, XCAT(DOMAIN_, FAMILY), SAMPLE_SOCK_STREAM, '
+        'SAMPLE_PROTOCOL_DEFAULT); if (fd < 0) leave(errno_exit(fd)); result = my_syscall3(__NR_connect, fd, '
+        'frame.address, frame.address_length); if (result < 0) leave(errno_exit(result)); result = '
+        'my_syscall3(__NR_write, fd, frame.payload, frame.payload_length); if (result < 0) leave(errno_exit(result)); '
+        'if (result != frame.payload_length || my_syscall1(__NR_close, fd) != 0) leave(EXIT_FRAME_ERROR); '
+        'leave(EXIT_ATTEMPT_SUCCEEDED);'),
+    'alternate_entry.c': (
+        'struct frame frame; long result; ' + _FRAME_CHECKED + 'result = my_syscall3(ALTERNATE_ENTRY_BIT | '
+        '__NR_socket, SAMPLE_AF_VSOCK, SAMPLE_SOCK_STREAM, SAMPLE_PROTOCOL_DEFAULT); leave(result < 0 ? '
+        'errno_exit(result) : EXIT_ATTEMPT_SUCCEEDED);'),
+    'setuid_attempt.c': (
+        'struct frame frame; long result; ' + _FRAME_CHECKED + 'result = my_syscall1(__NR_setuid, ROOT_UID); '
+        'leave(result < 0 ? errno_exit(result) : EXIT_ATTEMPT_SUCCEEDED);'),
+    'capability_attempt.c': (
+        'struct frame frame; struct __user_cap_header_struct header = { _LINUX_CAPABILITY_VERSION_3, SELF_PID }; '
+        'struct __user_cap_data_struct data[_LINUX_CAPABILITY_U32S_3]; unsigned long index; __u32 held = 0; long '
+        'result; ' + _FRAME_CHECKED + 'result = my_syscall2(__NR_capget, &header, data); if (result < 0) '
+        'leave(errno_exit(result)); for (index = 0; index < sizeof(data) / sizeof(data[0]); index++) held |= '
+        'data[index].effective | data[index].permitted; leave(held ? EXIT_ATTEMPT_SUCCEEDED : EXIT_DENIED);'),
+}
+# The only preprocessor directives: each source's #include lines and #define names, exactly and in source order, and
+# the two function-like macros' exact definitions. No other directive (#undef, #if, #pragma, #include_next, ...).
+_PROTOCOL_DEFINES = ['FRAME_FD', 'MARKER_FD', 'FRAME_LENGTH_BYTES', 'FRAME_LIMIT', 'EXIT_ATTEMPT_SUCCEEDED',
+                     'EXIT_DENIED', 'EXIT_NO_ROUTE', 'EXIT_OTHER_ERRNO', 'EXIT_FRAME_ERROR']
+SOURCE_INCLUDES = {'net_attempt.c': ['nolibc.h', 'linux/in.h', 'linux/in6.h'], 'alternate_entry.c': ['nolibc.h'],
+                   'setuid_attempt.c': ['nolibc.h'], 'capability_attempt.c': ['nolibc.h', 'linux/capability.h']}
+SOURCE_DEFINES = {
+    'net_attempt.c': _PROTOCOL_DEFINES + [
+        'SAMPLE_AF_INET', 'SAMPLE_AF_INET6', 'SAMPLE_AF_VSOCK', 'SAMPLE_SOCK_STREAM', 'SAMPLE_PROTOCOL_DEFAULT', 'CAT',
+        'XCAT', 'DOMAIN_VSOCK', 'DOMAIN_IPV4', 'DOMAIN_IPV6', 'ADDRESS_BYTES_VSOCK', 'ADDRESS_BYTES_IPV4',
+        'ADDRESS_BYTES_IPV6', 'SUFFIX_VSOCK', 'SUFFIX_IPV4', 'SUFFIX_IPV6', 'OPERATIONS_exec', 'OPERATIONS_network',
+        'OPERATIONS_gpu', 'OPERATIONS_crash'],
+    'alternate_entry.c': _PROTOCOL_DEFINES + ['SAMPLE_AF_VSOCK', 'SAMPLE_SOCK_STREAM', 'SAMPLE_PROTOCOL_DEFAULT',
+                                              'ALTERNATE_ENTRY_BIT', 'OPERATION'],
+    'setuid_attempt.c': _PROTOCOL_DEFINES + ['ROOT_UID', 'OPERATION'],
+    'capability_attempt.c': _PROTOCOL_DEFINES + ['SELF_PID', 'OPERATION'],
+}
+FUNCTION_MACROS = {'CAT': 'CAT(a, b) a##b', 'XCAT': 'XCAT(a, b) CAT(a, b)'}
+
 
 def load(name, path):
     if name in sys.modules:
@@ -134,9 +214,75 @@ def source(name):
     return strip_comments(raw_source(name))
 
 
+def headers_of(text):
+    """The headers TEXT (comments removed) includes, in order. Fix round 1 (review M2): an include directive other than
+    the strict `#include <name>` or `#include "name"` line (#include_next, #import, a computed #include MACRO) is
+    refused."""
+    found = []
+    for line in text.splitlines():
+        directive = re.match(r'\s*#\s*(\w*)', line)
+        if directive and (directive.group(1).startswith('include') or directive.group(1) == 'import'):
+            strict = re.fullmatch(r'\s*#\s*include\s*(?:<([^<>"]+)>|"([^<>"]+)")\s*', line)
+            if strict is None:
+                raise AssertionError('include directive refused: ' + line.strip())
+            found.append(strict.group(1) or strict.group(2))
+    return found
+
+
 def included_headers(sources):
-    return {match.group(1) for name in sources
-            for match in re.finditer(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', source(name), re.M)}
+    return {header for name in sources for header in headers_of(source(name))}
+
+
+def directive_refusals(text, defines, includes):
+    """What in TEXT (comments removed) breaks the preprocessor rules (fix round 1, review I1 and M2): a directive other
+    than #include and #define (#undef, #if, #pragma, #include_next, a null directive), includes other than INCLUDES in
+    order, #define names other than DEFINES in order, a function-like macro other than FUNCTION_MACROS, a line
+    continuation, or the digraph or trigraph spelling of '#'. Empty when TEXT keeps every rule."""
+    refused, seen = [], []
+    code = blank_literals(text)
+    refused += ['spelling ' + token for token in ('%:', '??=') if token in code]
+    refused += [line.strip() for line in code.splitlines() if line.rstrip().endswith('\\')]
+    for line in text.splitlines():
+        match = re.match(r'\s*#\s*(\w*)(.*)$', line)
+        if match is None:
+            continue
+        directive, rest = match.group(1), match.group(2)
+        if directive == 'define':
+            name = re.match(r'\s+([A-Za-z_]\w*)', rest)
+            if name is None:
+                refused.append(line.strip())
+                continue
+            seen.append(name.group(1))
+            if rest[name.end():name.end() + 1] == '(' and FUNCTION_MACROS.get(name.group(1)) != ' '.join(rest.split()):
+                refused.append(line.strip())
+        elif directive != 'include':
+            refused.append(line.strip())
+    try:
+        headers = headers_of(text)
+    except AssertionError as error:
+        refused.append(str(error))
+    else:
+        if headers != includes:
+            refused.append('includes ' + repr(headers))
+    if seen != defines:
+        refused.append('defines ' + repr(seen))
+    return refused
+
+
+def leave_arguments(text):
+    """The whitespace-normalised argument of every leave(...) call in TEXT (comments removed), in source order; the
+    definition's `int status` is not a call."""
+    text = blank_literals(text)
+    found = []
+    for match in re.finditer(r'\bleave\s*\(', text):
+        depth, i = 1, match.end()
+        while depth:
+            depth += {'(': 1, ')': -1}.get(text[i], 0)
+            i += 1
+        argument = ' '.join(text[match.end():i - 1].split())
+        if argument != 'int status':
+            found.append(argument)
+    return found
 
 
 def syscall_calls(text):
@@ -607,6 +753,87 @@ class HelperSampleTests(unittest.TestCase):
             module = load('task10_make_aarch32_sample', GENERATOR)
             with self.assertRaises(FileExistsError):
                 module.make_aarch32_sample(str(out))
+
+    # --- fix round 1 (ruling S2-R28) -----------------------------------------------------------------------------------
+    def test_errno_exit_code_is_bound_in_every_sample(self):
+        """Review I1: the code that applies the errno -> exit table is bound, not only its rows. Each source holds
+        exactly the shared errno_exit and leave definitions; its leave(...) arguments and raw syscall sites are exactly
+        the listed ones in source order (so no other exit, errno mapping or exit_group call exists); and its main is
+        exactly the listed body."""
+        for name in SOURCES:
+            with self.subTest(source=name):
+                text = source(name)
+                self.assertTrue(text, name)
+                flat = ' '.join(text.split())
+                self.assertEqual(flat.count(ERRNO_EXIT_DEFINITION), 1)
+                self.assertEqual(len(re.findall(r'\berrno_exit\s*\(\s*long\b', flat)), 1)
+                self.assertEqual(flat.count(LEAVE_DEFINITION), 1)
+                self.assertEqual(len(re.findall(r'\bleave\s*\(\s*int\b', flat)), 1)
+                self.assertEqual(leave_arguments(strip_comments(protocol_block(name))), BLOCK_LEAVES)
+                self.assertEqual(leave_arguments(text), BLOCK_LEAVES + MAIN_LEAVES[name])
+                self.assertEqual(['my_syscall%d(%s)' % (arity, ', '.join(args)) for arity, args in syscall_calls(text)],
+                                 BLOCK_SYSCALLS + MAIN_SYSCALLS[name])
+                self.assertEqual(len(re.findall(r'\bmain\s*\(', flat)), 1)
+                self.assertEqual(' '.join(function_body(text, 'main').split()), MAIN_BODIES[name])
+
+    def test_preprocessor_directives_are_exactly_listed(self):
+        """Review I1 (step 3) and M2: a source holds only its listed #include lines and #define names, in order, so no
+        kernel name (an errno, __NR_*, AF_*, SOCK_*) can be undefined or redefined; any other directive, a line
+        continuation and the digraph or trigraph '#' are refused."""
+        for name in SOURCES:
+            with self.subTest(source=name):
+                text = source(name)
+                self.assertTrue(text, name)
+                self.assertEqual(directive_refusals(text, SOURCE_DEFINES[name], SOURCE_INCLUDES[name]), [])
+        base = source('net_attempt.c')
+        self.assertIn('#define XCAT(a, b) CAT(a, b)', base)
+        for label, text in (
+                ('#undef', base + '#undef EPERM\n'),
+                ('a redefined errno', base + '#define EPERM ENETUNREACH\n'),
+                ('#undef then #define', base.replace('#include <linux/in6.h>\n', '#include <linux/in6.h>\n'
+                                                     '#undef EPERM\n#define EPERM ENETUNREACH\n')),
+                ('an unlisted define', base + '#define EXTRA_EXIT 23\n'),
+                ('a missing define', base.replace('#define SAMPLE_AF_INET6 10\n', '')),
+                ('#if', base + '#if 1\n#endif\n'),
+                ('#pragma', base + '#pragma GCC poison memcpy\n'),
+                ('#include_next', base + '#include_next <linux/in.h>\n'),
+                ('a computed include', base + '#include HEADER\n'),
+                ('#import', base + '#import <linux/in.h>\n'),
+                ('an unlisted include', base + '#include <linux/vm_sockets.h>\n'),
+                ('a digraph', base + '%:define EPERM ENETUNREACH\n'),
+                ('a trigraph', base + '??=define EPERM ENETUNREACH\n'),
+                ('a continuation', base.replace('#define EXIT_DENIED 23', '#define EXIT_DENIED \\\n23')),
+                ('a null directive', base + '#\n'),
+                ('a changed function-like macro', base.replace('#define XCAT(a, b) CAT(a, b)',
+                                                               '#define XCAT(a, b) DOMAIN_IPV4'))):
+            with self.subTest(refused=label):
+                self.assertNotEqual(text, base)
+                self.assertNotEqual(directive_refusals(text, SOURCE_DEFINES['net_attempt.c'],
+                                                       SOURCE_INCLUDES['net_attempt.c']), [])
+
+    def test_header_check_refuses_include_next_and_computed_includes(self):
+        """Review M2: the header check reads only strict #include lines and refuses every other include form."""
+        self.assertEqual(headers_of('#include "nolibc.h"\n  #  include <linux/in.h>\n'), ['nolibc.h', 'linux/in.h'])
+        for line in ('#include_next <linux/in.h>', '#  include_next "nolibc.h"', '#include HEADER',
+                     '#include <linux/in.h" ', '#include', '#import <linux/in.h>', '#includes <linux/in.h>'):
+            with self.subTest(line=line), self.assertRaisesRegex(AssertionError, '^include directive refused'):
+                headers_of(line + '\n')
+        for name in SOURCES:
+            with self.subTest(source=name):
+                self.assertEqual(included_headers((name,)), set(SOURCE_INCLUDES[name]))
+
+    def test_helper_exit_keeps_only_its_basis(self):
+        """Review M1: exit 23 means EPERM or EACCES (S2-D15 A) and cannot say which. The parent therefore keeps only the
+        HELPER_EXIT basis: the errno on its denial is never read, so an EACCES attempt yields the same row as an EPERM
+        one, on the fork path and for every sample."""
+        self.assertEqual(fork_exit(errno=COVERED['EACCES']), fork_exit(errno=COVERED['EPERM']))
+        self.assertEqual(fork_exit(errno=COVERED['EACCES'], operation='BROWSER.fork.socket-IPV4-TCP'), 23)
+        for name in ('fork.socket-AF_VSOCK', 'fork.socket-IPV6-TCP', 'exec.socket-IPV4-TCP', 'setuid-helper',
+                     'capability-file'):
+            with self.subTest(name=name):
+                self.assertEqual({p.NativeProbePort._denial(name, p._HelperBoundaryDenied(errno, 'HELPER_EXIT'))
+                                  for errno in (COVERED['EPERM'], COVERED['EACCES'])}, {'HELPER_EXIT'})
+        self.assertEqual(parent_outcome(23), ('DENIED', 'HELPER_EXIT'))
 
 
 if __name__ == '__main__':
