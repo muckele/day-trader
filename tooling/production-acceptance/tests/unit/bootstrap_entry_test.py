@@ -85,10 +85,10 @@ INIT = {
     'bootstrapComposition': V2_RECORD,
     'runtimeIdentity': {'libcPath': '/usr/lib/aarch64-linux-gnu/libc.so.6', 'libcSHA256': 'd' * 64,
                         'imageSHA256': 'e' * 64},
+    # Task 12b (R-12b-5): exactly five keys; the proxy runtime identity is derived in the guest from programPins.
     'proxyPolicy': {'origins': {'FRONTEND': 'https://frontend.acceptance.invalid',
                                 'BACKEND': 'https://backend.acceptance.invalid'},
-                    'firstSequence': 1, 'aggregateBytes': 1024, 'idleTimeoutMs': 120000, 'runTimeoutMs': 1200000,
-                    'runtimeIdentity': '9' * 64},
+                    'firstSequence': 1, 'aggregateBytes': 1024, 'idleTimeoutMs': 120000, 'runTimeoutMs': 1200000},
     'receiverInventory': receiver_inventory(),
     'programPins': PROGRAM_PINS,
     'hostWallMs': HOST_WALL_MS,
@@ -160,14 +160,14 @@ class Calls:
     """The recording bootstrap port. LOG holds every effect call, ORDER the serial operations on FD3 by record
     ('TIOCEXCL', 'TCSAFLUSH', 'write:<KIND>', 'read:<KIND>'), WRITTEN every byte written to FD3."""
     def __init__(self, host, *, epoch=None, null=(0, 1, 2), fd4_open=False, null_fd=4, tiocexcl=True,
-                 children=None, tasks=('1', '9')):
+                 children=None, tasks=('1', '9'), drain=True):
         self.host, self.clock = host, Clock()
         host.calls = self
         self.log, self.order, self.written, self.written_at = [], [], bytearray(), []
         self.inbound, self.boundaries, self.consumed = bytearray(), [], 0
         self.epoch = canonical({'buildEpochMs': BUILD_EPOCH_MS, 'version': 1}) if epoch is None else epoch
         self.null, self.fd4_open, self.null_fd, self.tiocexcl = null, fd4_open, null_fd, tiocexcl
-        self.children, self.tasks, self.pending = children, tasks, bytearray()
+        self.children, self.tasks, self.pending, self.drain = children, tasks, bytearray(), drain
 
     def is_null(self, fd):
         self.log.append(('is_null', fd))
@@ -280,6 +280,11 @@ class Calls:
     def platform(self):
         return 'linux', 'aarch64'
 
+    def tcdrain(self, fd):
+        self.log.append(('tcdrain', fd))
+        if not self.drain:
+            raise OSError(5, 'EIO')
+
     def reboot(self, command):
         self.log.append(('reboot', command))
 
@@ -347,14 +352,16 @@ class Run:
 
 class BootstrapEntryTests(unittest.TestCase):
     # --- runners -------------------------------------------------------------------------------------------------
-    def harness(self):
-        h = ct.BootstrapOwnedCompositionTests.Harness(self)
+    def harness(self, native_proxy_child=False):
+        h = ct.BootstrapOwnedCompositionTests.Harness(self, native_proxy_child=native_proxy_child)
         composition, stack = h.build()
         return h, composition, stack
 
-    def gate_run(self, host=None, *, children=None, after_build=None, calls_options=None, use_main=False):
-        """A GATE run answered by the real offline composition (the native selection is the next tests' subject)."""
-        h, composition, stack = self.harness()
+    def gate_run(self, host=None, *, children=None, after_build=None, calls_options=None, use_main=False,
+                 native_proxy_child=False):
+        """A GATE run answered by the real offline composition (the native selection is the next tests' subject).
+        With native_proxy_child its PROXY child runs the native entry (Task 12b, R-12b-10)."""
+        h, composition, stack = self.harness(native_proxy_child)
         if after_build is not None:
             after_build(h, composition)
         host = Host() if host is None else host
@@ -528,19 +535,26 @@ class BootstrapEntryTests(unittest.TestCase):
         self.assertEqual((run.terminal['code'], run.terminal['cleanupStatus']), ('RECORD_DENIED', 'PROVEN'))
 
     def test_confinement_main_only_loads_the_entry_and_exits_78_off_guest(self):
-        """Ruling Q6: confinement.py's __main__ block is exactly the by-path loader and main(argv); run off the guest it
-        exits 78 and the __main__ instance builds nothing."""
+        """Ruling Q6: confinement.py's __main__ block is exactly the by-path loader and main(argv), the load guarded
+        (Task 12 review m5, S2-R38); run off the guest it exits 78 and the __main__ instance builds nothing."""
         source = (ROOT / 'guest/confinement.py').read_text()
         block = [node for node in ast.parse(source).body if isinstance(node, ast.If)
                  and ast.unparse(node.test) == "__name__ == '__main__'"]
         self.assertEqual(len(block), 1)
-        self.assertEqual([ast.unparse(statement) for statement in block[0].body], [
+        self.assertEqual([type(statement).__name__ for statement in block[0].body], ['Try', 'Raise'])
+        guard, last = block[0].body
+        self.assertEqual([ast.unparse(statement) for statement in guard.body], [
             "_entry_spec = importlib.util.spec_from_file_location('_acceptance_bootstrap_entry', "
             "pathlib.Path(__file__).resolve().with_name('bootstrap_entry.py'))",
             '_entry = importlib.util.module_from_spec(_entry_spec)',
             'sys.modules[_entry_spec.name] = _entry',
-            '_entry_spec.loader.exec_module(_entry)',
-            'raise SystemExit(_entry.main(sys.argv[1:]))'])
+            '_entry_spec.loader.exec_module(_entry)'])
+        self.assertEqual([(ast.unparse(handler.type), [ast.unparse(s) for s in handler.body])
+                          for handler in guard.handlers], [
+            ('BaseException', ["sys.modules.pop('_acceptance_bootstrap_entry', None)",
+                               'raise SystemExit(_bootstrap_unloaded(sys.argv[1:]))'])])
+        self.assertEqual((guard.orelse, guard.finalbody), ([], []))
+        self.assertEqual(ast.unparse(last), 'raise SystemExit(_entry.main(sys.argv[1:]))')
         saved = {name: sys.modules.get(name) for name in ('_acceptance_bootstrap_entry', '__main__._storage')}
         try:
             for argv in (['bootstrap'], ['other'], []):
@@ -584,7 +598,8 @@ class BootstrapEntryTests(unittest.TestCase):
         self.assertEqual(terminal, {'version': 1, 'code': 'STOPPED', 'generation': 1, 'lostCount': 0,
                                     'cleanupStatus': 'PROVEN', 'currentChecks': 15})
         self.assertEqual(run.code, 0)
-        self.assertEqual(run.calls.log[-2:], [('reboot', 0x4321FEDC), ('park',)])
+        # Task 12 review m7 (S2-R38): FD3 is drained before the power-off.
+        self.assertEqual(run.calls.log[-3:], [('tcdrain', 3), ('reboot', 0x4321FEDC), ('park',)])
         self.assertEqual(run.calls.order[-1], 'write:TERMINAL')
         # Scan X21: every current is a fresh capture answering exactly its own challenge.
         handoffs = [json.loads(body)['payload'] for kind, body in run.host.records if kind == 0x82]
@@ -790,6 +805,159 @@ class BootstrapEntryTests(unittest.TestCase):
         self.assertEqual(run.host.requests[-1], {'receiver': row.to_record(), 'nonce': 'a' * 32, 'sequence': 1,
                                                  'phase': 'BEFORE'})
         self.assertEqual(run.calls.order[-2:], ['write:RECEIVER_REQUEST', 'read:RECEIVER_REPLY'])
+
+    # --- 13. Task 12b: INIT proxyPolicy is final (R-12b-4, R-12b-5) ---------------------------------------------------
+    def test_init_proxy_policy_exact_five_keys_and_proxy_bounds(self):
+        P = INIT['proxyPolicy']
+        drop = lambda policy, key: {k: v for k, v in policy.items() if k != key}
+        origins = lambda **change: {'origins': dict(P['origins'], **change)}
+        for name, policy in (('runtimeIdentity present', P | {'runtimeIdentity': '9' * 64}),
+                             ('firstSequence missing', drop(P, 'firstSequence')),
+                             ('firstSequence above proxy bound', P | {'firstSequence': MAX_FIRST_SEQUENCE + 1}),
+                             ('IP origin', P | origins(BACKEND='https://198.18.0.1')),
+                             ('origin with port', P | origins(FRONTEND='https://frontend.acceptance.invalid:443')),
+                             ('origin scheme', P | origins(FRONTEND='http://frontend.acceptance.invalid')),
+                             ('same host twice', P | origins(BACKEND=P['origins']['FRONTEND'])),
+                             ('origins extra', P | origins(OTHER='https://other.acceptance.invalid')),
+                             ('aggregateBytes zero', P | {'aggregateBytes': 0}),
+                             ('aggregateBytes above bound', P | {'aggregateBytes': 1073741825}),
+                             ('idleTimeoutMs above bound', P | {'idleTimeoutMs': 120001}),
+                             ('runTimeoutMs above bound', P | {'runTimeoutMs': 1200001}),
+                             ('firstSequence bool', P | {'firstSequence': True})):
+            with self.subTest(case=name):
+                run = self.native_run(init_with(proxyPolicy=policy))
+                self.assertEqual(run.host.terminal()['code'], 'INIT_DENIED')
+                self.assertNotIn('clock_settime', run.calls.names())
+        # The bounds are the proxy's own: its largest first sequence still passes INIT (the run reaches the GATE loop).
+        self.assertEqual(self.native_run(init_with(proxyPolicy=P | {'firstSequence': MAX_FIRST_SEQUENCE}))
+                         .host.terminal()['code'], 'RECORD_DENIED')
+
+    def test_proxy_runtime_identity_is_the_pinned_proxy_program(self):
+        self.assertEqual(captured_policy(self).runtime_identity, INIT['programPins']['/opt/acceptance/guest/proxy.py'])
+
+    def test_gate_run_with_native_proxy_child_terminal_stopped(self):
+        run = self.gate_run(native_proxy_child=True)
+        self.assertEqual((run.host.terminal()['code'], run.host.terminal()['cleanupStatus'], len(run.currents)),
+                         ('STOPPED', 'PROVEN', 15))
+        self.assertEqual((run.h.proxy_harness.entry, run.h.proxy_harness.child_policy, run.h.proxy_errors),
+                         ('inherited_main', None, []))
+
+    # --- 14. Task 12 review m5 (S2-R38): a failed entry load never lets PID 1 exit (Q6, Q8) -----------------------
+    def test_entry_load_failure_off_guest_exits_78_with_no_effect(self):
+        original = importlib.util.spec_from_file_location
+        def spec(name, location, *args, **kwargs):
+            if Path(location).name == 'bootstrap_entry.py':
+                return importlib.util.spec_from_loader(name, FailingLoader())
+            return original(name, location, *args, **kwargs)
+        saved = {name: sys.modules.get(name) for name in ('_acceptance_bootstrap_entry', '__main__._storage')}
+        outcome = []
+        try:
+            with mock.patch.object(sys, 'argv', ['confinement.py', 'bootstrap']), \
+                    mock.patch.object(importlib.util, 'spec_from_file_location', spec):
+                try:
+                    runpy.run_path(str(ROOT / 'guest/confinement.py'), run_name='__main__')
+                except BaseException as error:
+                    outcome.append((type(error).__name__, getattr(error, 'code', None)))
+                outcome.append('_acceptance_bootstrap_entry' in sys.modules)
+        finally:
+            for name, module in saved.items():
+                if module is None: sys.modules.pop(name, None)
+                else: sys.modules[name] = module
+        self.assertEqual(outcome, [('SystemExit', 78), False])
+
+    def test_entry_load_failure_on_guest_powers_off_through_the_init_port_else_parks(self):
+        recorded, parked = [], []
+        class Recorder:
+            def reboot(self, command): recorded.append(('reboot', command))
+            def park(self): recorded.append(('park',))
+        class InitLoader:
+            """The shipped init.py, its production port replaced by a recorder (no syscall runs on the Mac)."""
+            def create_module(self, spec): return None
+            def exec_module(self, module):
+                exec(compile((ROOT / 'guest/init.py').read_text(), 'init.py', 'exec'), vars(module))
+                module.LinuxInitCalls = Recorder
+        original, loaded = importlib.util.spec_from_file_location, []
+        def unloaded(argv, *, platform='linux', pid=1, init_loader=InitLoader()):
+            """c._bootstrap_unloaded(ARGV) as PID PID on PLATFORM: (its return when parking returns, the init port's
+            calls, the parks of its own fallback, the init loads)."""
+            recorded.clear(); parked.clear(); loaded.clear()
+            def spec(name, location, *args, **kwargs):
+                if Path(location).name == 'init.py':
+                    loaded.append(name)
+                    if init_loader is None: raise ImportError('inert: init.py unreadable')
+                    return importlib.util.spec_from_loader(name, init_loader)
+                return original(name, location, *args, **kwargs)
+            with mock.patch.object(sys, 'platform', platform), mock.patch('os.getpid', return_value=pid), \
+                    mock.patch.object(importlib.util, 'spec_from_file_location', spec), \
+                    mock.patch.object(c, '_park_unloaded', lambda: parked.append(True)):
+                code = c._bootstrap_unloaded(argv)
+            return code, list(recorded), list(parked), len(loaded)
+        # On the guest: reboot(LINUX_REBOOT_CMD_POWER_OFF) through the init's own port, then its park; the fallback
+        # park follows only because the recording park returns.
+        self.assertEqual(unloaded(['bootstrap'])[1:], ([('reboot', 0x4321FEDC), ('park',)], [True], 1))
+        # An init that cannot load: park, never exit.
+        self.assertEqual(unloaded(['bootstrap'], init_loader=None)[1:], ([], [True], 1))
+        # Off the guest, not PID 1, or another argv: nothing is loaded and it returns 78, as main would.
+        for case in (dict(platform='darwin'), dict(pid=2), dict(argv=['other'])):
+            with self.subTest(**case):
+                argv = case.pop('argv', ['bootstrap'])
+                self.assertEqual(unloaded(argv, **case), (78, [], [], 0))
+
+    # --- 15. Task 12 review m6 (S2-R38): the TERMINAL code filter never echoes a hex value ------------------------
+    def test_terminal_code_filter_rejects_hex_and_overlong_text(self):
+        capability = bytes([0xab]) * 32  # its hex starts with a letter, so the upper-cased hex starts [A-Z]
+        upper = capability.hex().upper()
+        for text in (upper, upper[:48], upper[:40], 'DEADBEEF', 'A' + 'X' * 48):
+            with self.subTest(text=text[:8] + '/%d' % len(text)):
+                self.assertEqual(e._code(BootstrapError(text)), 'BOOTSTRAP_FAILED')
+        for code in ('STOPPED', 'INIT_DENIED', 'NATIVE_TOPOLOGY_PORT_ALREADY_CONFIGURED', 'A' + 'X' * 47):
+            self.assertEqual(e._code(BootstrapError(code)), code)
+        host = Host(init_with(capabilityHex=capability.hex()))
+        calls = Calls(host)
+        def leaking(self, init, kernel, ports):
+            raise t.TopologyError(upper)
+        with native_kernel(), mock.patch.object(e.Bootstrap, '_compose', leaking):
+            self.assertEqual(e.Bootstrap(calls).run(), 'BOOTSTRAP_FAILED')
+        self.assertNotIn(upper.encode('ascii'), bytes(calls.written))
+        self.assertEqual(host.terminal()['code'], 'BOOTSTRAP_FAILED')
+
+    # --- 16. Task 12 review m7 (S2-R38): FD3 is drained before the power-off ---------------------------------------
+    def test_power_off_drains_fd3_first_and_a_failed_drain_still_powers_off(self):
+        for drain in (True, False):
+            with self.subTest(drain=drain):
+                calls = Calls(Host(), drain=drain)
+                e._power_off(calls)
+                self.assertEqual(calls.log, [('tcdrain', 3), ('reboot', 0x4321FEDC), ('park',)])
+        drained = []
+        port = object.__new__(e.LinuxBootstrapCalls)
+        port._termios = types.SimpleNamespace(tcdrain=drained.append)
+        port.tcdrain(3)
+        self.assertEqual(drained, [3])
+
+
+class FailingLoader:
+    """An entry module whose execution fails, as a missing serial_frames.py would (Task 12 review m5)."""
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module):
+        raise ImportError('inert: serial_frames.py missing')
+
+
+MAX_FIRST_SEQUENCE = 9007199254740991 - 1023  # 2^53 - 1 minus 1023: the proxy's own _MAX_FIRST_SEQUENCE (T9-8, C9)
+
+
+def captured_policy(test):
+    """The NativeAdmissionPolicy _compose builds over INIT (a namespace of None fields if none was built)."""
+    built = []
+    original = t._PROXY.qualify_native_admission
+    def capture(*args, **kwargs):
+        policy = original(*args, **kwargs)
+        built.append(policy)
+        return policy
+    with mock.patch.object(t._PROXY, 'qualify_native_admission', capture):
+        test.native_run()
+    return built[0] if built else types.SimpleNamespace(runtime_identity=None)
 
 
 if __name__ == '__main__':

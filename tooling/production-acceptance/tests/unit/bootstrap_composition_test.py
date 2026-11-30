@@ -1352,9 +1352,12 @@ class BootstrapOwnedCompositionTests(unittest.TestCase):
     """Task 9 public boundary; full inert integration is built below this API."""
 
     class Harness:
-        def __init__(self, test, *, expires_at=190, real_clock=None):
+        def __init__(self, test, *, expires_at=190, real_clock=None, native_proxy_child=False):
             # expires_at/real_clock are local test bindings; the exporters keep
             # the default 190 ms binding and the default real clock.
+            # Task 12b (R-12b-10): native_proxy_child runs the PROXY child through the native entry,
+            # proxy.inherited_main, which adopts its policy from the bootstrap's initializer bytes alone.
+            self.native_proxy_child=native_proxy_child
             self.test=test;self.timeline=[];self.clock=Clock()
             self.clock.wall,self.clock.mono=100,10
             self.binding=c.CompositionBinding(
@@ -1453,9 +1456,13 @@ class BootstrapOwnedCompositionTests(unittest.TestCase):
             self.proxy_run=run
             # Long-lived local bindings let the shared clock advance past a minute.
             self.proxy_limits=(1000,10000) if expires_at==190 else (120000,1200000)
+            # Task 12b (R-12b-4): the native child requires the runtime identity to be its own program's digest,
+            # which the bootstrap takes from the proxy program pin; the stand-in keeps its fixed test value.
+            runtime_identity=(hashlib.sha256(proxy_fixture.PROGRAM_BYTES).hexdigest() if native_proxy_child
+                              else 'e'*64)
             policy=t._PROXY.qualify_native_admission(run,
                 {'FRONTEND':'frontend.example','BACKEND':'backend.example'},1024,*self.proxy_limits,
-                runtime_identity='e'*64,role_policy_identity=self.binding.rolePolicyDigest,
+                runtime_identity=runtime_identity,role_policy_identity=self.binding.rolePolicyDigest,
                 handoff_validator=lambda value:value)
             self.expected=t.qualify_topology_authority(run_id=self.binding.runId,
                 manifest_identity=self.binding.manifestDigest,config_identity=self.binding.configIdentity,
@@ -1531,11 +1538,17 @@ class BootstrapOwnedCompositionTests(unittest.TestCase):
                 # the bootstrap's FD3 bytes. It returns no proxy object (E4, R11).
                 self.proxy_entry_args=(roles,binding,budget,vsock_key)
                 row=roles._map['PROXY']
-                child=proxy_fixture.CompositionHarness(self.test,commands=[],channel=self.proxy_channel,
-                    clock=self.clock,limits=self.proxy_limits,vsock_key=vsock_key,
-                    sink=lambda harness,owner:self.timeline.append('proxy-loop-owner'),
-                    child_policy=(binding.to_record(),row['childId'],row['pipeId'],
-                                  roles._keys['PROXY'],self.child_admission(vsock_key)))
+                if self.native_proxy_child:
+                    # Task 12b: the native entry over an inert OS and its own /proc/self table. Its FD3 holds
+                    # only the bootstrap's initializer bytes; no policy, key or binding object crosses.
+                    child=proxy_fixture.NativeChild(self.test,commands=[],channel=self.proxy_channel,
+                                                    clock=self.clock)
+                else:
+                    child=proxy_fixture.CompositionHarness(self.test,commands=[],channel=self.proxy_channel,
+                        clock=self.clock,limits=self.proxy_limits,vsock_key=vsock_key,
+                        sink=lambda harness,owner:self.timeline.append('proxy-loop-owner'),
+                        child_policy=(binding.to_record(),row['childId'],row['pipeId'],
+                                      roles._keys['PROXY'],self.child_admission(vsock_key)))
                 def serve():
                     try:child.run()
                     except BaseException as error:self.proxy_errors.append(error)
@@ -2708,6 +2721,29 @@ class BootstrapOwnedCompositionTests(unittest.TestCase):
             live=h.proxy_harness.live
             self.assertEqual([(r['fd'],r['device'],r['inode'],r['flags']) for r in rows],
                              [(fd,str(live[fd][0]),str(live[fd][1]),live[fd][2]) for fd in sorted(live)])
+        self.assertEqual(h.proxy_errors,[])
+
+    def test_v1_native_proxy_child_admits_from_initializer_bytes_only(self):
+        """Task 12b (R-12b-10; owner decision 2026-11-30): the composition admits with the PROXY child on the native
+        entry, which audits its own /proc/self before WAITING and adopts its policy from the bootstrap's initializer
+        bytes; no in-memory child policy exists."""
+        h = self.Harness(self, native_proxy_child=True); composition, stack = h.build()
+        with stack:
+            try:
+                composition.begin(TEST_HOST_CHALLENGE); failure = None
+            except Exception as error:
+                failure = '%s: %s' % (type(error).__name__, error)
+            self.assertEqual((failure, composition._state, h.proxy_harness.child_policy, h.proxy_harness.entry),
+                             (None, 'ADMITTED', None, 'inherited_main'))
+            # The child's first FD4 frame after WAITING (its loop still runs, so frames are read from its output).
+            data = bytes(h.proxy_harness.output)
+            self.assertEqual(data[:8], b'WAITING\n')
+            ready = json.loads(data[10:10+int.from_bytes(data[8:10], 'big')])
+            self.assertEqual((ready['kind'], ready['binding']), ('PROXY_READY', h.binding.to_record()))
+            # The audit ran before WAITING and the child read FD3 only after it.
+            log = h.proxy_harness.log
+            self.assertLess(log.index(('listdir', '/proc/self/fd')), log.index(('write', 4, b'WAITING\n')))
+            self.assertLess(log.index(('write', 4, b'WAITING\n')), log.index(('read', 3)))
         self.assertEqual(h.proxy_errors,[])
 
     def literal_child(self,rows=None):

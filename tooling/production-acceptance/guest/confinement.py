@@ -2623,13 +2623,52 @@ class OfflineKernelPort(_KernelPortCore):
     composition only. Never native evidence; no consumer counts it as native."""
 
 
+def _bootstrap_unloaded(argv):
+    """Task 12 review m5 (ruling S2-R38; Q6, Q8): bootstrap_entry.py could not be loaded by the __main__ block below.
+    Off the guest, as another pid than 1, or with any argv but ('bootstrap',), return 78 with no effect, as the
+    entry's main would. As PID 1 of a Linux guest, never exit (that panics the kernel): power off through the
+    appliance init's own port (init.py beside this file: reboot(LINUX_REBOOT_CMD_POWER_OFF), the reboot(2) site
+    abi_coverage_test binds, then its park), and park here if even that port cannot be built. Nothing is written."""
+    import os
+    if tuple(argv) != ('bootstrap',) or sys.platform != 'linux' or os.getpid() != 1:
+        return 78
+    try:
+        spec = importlib.util.spec_from_file_location(
+            '_acceptance_unloaded_init', pathlib.Path(__file__).resolve().with_name('init.py'))
+        init = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(init)
+        calls = init.LinuxInitCalls()
+    except BaseException:
+        return _park_unloaded()
+    try:
+        init._power_off(calls)
+    except BaseException:
+        pass
+    return _park_unloaded()
+
+
+def _park_unloaded():
+    """Block forever: PID 1 must not exit (ruling Q8)."""
+    import select
+    while True:
+        try:
+            select.select([], [], [])
+        except BaseException:
+            pass
+
+
 if __name__ == '__main__':
     # Ruling Q6 (Stage 2 Task 12): this __main__ instance is never used. It only loads bootstrap_entry.py by path
     # and calls main(argv); every module there is topology's own (topology._CONFINEMENT). Off the guest, or with
     # any other argv, main exits 78 with no effect: the CLI cannot fall back to the macOS host or manufacture proof.
-    _entry_spec = importlib.util.spec_from_file_location(
-        '_acceptance_bootstrap_entry', pathlib.Path(__file__).resolve().with_name('bootstrap_entry.py'))
-    _entry = importlib.util.module_from_spec(_entry_spec)
-    sys.modules[_entry_spec.name] = _entry
-    _entry_spec.loader.exec_module(_entry)
+    # Task 12 review m5 (S2-R38; Q8): a failure to load the entry never lets PID 1 exit (_bootstrap_unloaded).
+    try:
+        _entry_spec = importlib.util.spec_from_file_location(
+            '_acceptance_bootstrap_entry', pathlib.Path(__file__).resolve().with_name('bootstrap_entry.py'))
+        _entry = importlib.util.module_from_spec(_entry_spec)
+        sys.modules[_entry_spec.name] = _entry
+        _entry_spec.loader.exec_module(_entry)
+    except BaseException:
+        sys.modules.pop('_acceptance_bootstrap_entry', None)
+        raise SystemExit(_bootstrap_unloaded(sys.argv[1:]))
     raise SystemExit(_entry.main(sys.argv[1:]))

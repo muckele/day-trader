@@ -844,7 +844,15 @@ SECCOMP_MODE_SITES = {
     ('confinement.py', '_family_member_status'): 1,
     ('topology.py', '_role'): 1,
     ('topology.py', '_validate_payload'): 1,
+    # Stage 2 Task 12b (R-12b-3): the native PROXY child's own /proc/self/status Seccomp, audited before WAITING.
+    ('proxy.py', '_provenance_status'): 1,
 }
+
+# Stage 2 Task 12b (R-12b-3): the native PROXY child's provenance audit reads each inherited pipe end's access mode from
+# its own /proc/self/fdinfo flags. Module constant -> coverage v2 symbol; _PROVENANCE_PIPE_MODES pairs FD3 with
+# O_RDONLY and FD4 with O_WRONLY (confinement.role_fds: command FD3, result FD4).
+PROXY_PROVENANCE_ABI_CONSTANTS = {'_O_ACCMODE': 'O_ACCMODE', '_O_RDONLY': 'O_RDONLY', '_O_WRONLY': 'O_WRONLY'}
+PROXY_PROVENANCE_QUAL = 'audit_inherited_provenance'
 
 # Interface-name length bounds _ascii(name, IFNAMSIZ - 1) (IFNAMSIZ counts the terminating NUL): qualname -> count.
 IFNAME_BOUND_SITES = {'_interfaces': 1, '_routes4': 1, '_routes6': 1}
@@ -1580,8 +1588,8 @@ BOOTSTRAP_STRUCTURAL = {
     '_INIT_KEYS': ("frozenset(('version', 'mode', 'profile', 'capabilityHex', 'binding', 'bootstrapComposition', "
                    "'runtimeIdentity', 'proxyPolicy', 'receiverInventory', 'programPins', 'hostWallMs'))"),
     '_RUNTIME_KEYS': "frozenset(('libcPath', 'libcSHA256', 'imageSHA256'))",
-    '_PROXY_KEYS': ("frozenset(('origins', 'firstSequence', 'aggregateBytes', 'idleTimeoutMs', 'runTimeoutMs', "
-                    "'runtimeIdentity'))"),
+    # Task 12b (R-12b-5): exactly five keys; the runtime identity is the proxy program pin.
+    '_PROXY_KEYS': "frozenset(('origins', 'firstSequence', 'aggregateBytes', 'idleTimeoutMs', 'runTimeoutMs'))",
     '_ORIGIN_NAMES': "('FRONTEND', 'BACKEND')",
     '_EPOCH_ROW': "('operation', 'attempted', 'denied', 'receiverDelta', 'basis', 'receiverBasis')",
     '_PROBE_RESULT_KEYS': "('operation', 'basis', 'denied')",
@@ -1589,7 +1597,8 @@ BOOTSTRAP_STRUCTURAL = {
     '_HEX64': "re.compile('[0-9a-f]{64}')",
     '_HEX32': "re.compile('[0-9a-f]{32}')",
     '_DECIMAL': "re.compile('[1-9][0-9]{0,9}')",
-    '_CODE': "re.compile('[A-Z][A-Z0-9_]{0,63}')",
+    # Task 12 review m6 (S2-R38): at most 48 characters, at least one outside [A-F0-9], so no hex value is echoed.
+    '_CODE': "re.compile('(?=[A-Z0-9_]*[G-Z_])[A-Z][A-Z0-9_]{0,47}')",
     'frames': "_load('_acceptance_bootstrap_serial_frames', _HERE.with_name('serial_frames.py'))",
 }
 # Module imports (an ImportFrom lists its names); the production port imports its stdlib modules when it is built.
@@ -1605,7 +1614,7 @@ BOOTSTRAP_SITE_ARGUMENTS = {
 }
 # Every port call (calls.<method>(...) or self.calls.<method>(...)) of the functions that hand a Linux value to the
 # port, in source order, with its arguments unparsed: TIOCEXCL and TCSAFLUSH reach FD3, the /dev/null flags the one
-# open, hostWallMs the clock, POWER_OFF the one reboot.
+# open, hostWallMs the clock, POWER_OFF the one reboot, after FD3 is drained (Task 12 review m7, S2-R38).
 BOOTSTRAP_PORT_CALLS = {
     'Bootstrap._descriptors': [('is_null', ('fd',)), ('fd_open', ('_HELD_FD',)), ('open', ('_DEV_NULL', '_NULL_FLAGS'))],
     'Bootstrap._serial': [('ioctl', ('_SERIAL_FD', '_TIOCEXCL')),
@@ -1613,7 +1622,7 @@ BOOTSTRAP_PORT_CALLS = {
                           ('tcgetattr', ('_SERIAL_FD',)), ('set_blocking', ('_SERIAL_FD', 'False')),
                           ('set_inheritable', ('_SERIAL_FD', 'False'))],
     'Bootstrap._set_clock': [('clock_settime', ('init.host_wall_ms',))],
-    '_power_off': [('reboot', ('_LINUX_REBOOT_CMD_POWER_OFF',)), ('park', ())],
+    '_power_off': [('tcdrain', ('_SERIAL_FD',)), ('reboot', ('_LINUX_REBOOT_CMD_POWER_OFF',)), ('park', ())],
 }
 # The int constants inside each function body (innermost qualname), in source order, exactly, apart from each syscall
 # site's number (SITE_ARGS); none is a Linux value.
@@ -1628,6 +1637,7 @@ BOOTSTRAP_BODY_INTS = {
     'Bootstrap._gate': [1],                     # one more answered current check
     'Bootstrap._session': [0],                  # the sample's wall half (M01)
     'Bootstrap._final_code': [1],               # STOPPED only at generation 1
+    'Bootstrap._compose': [1],                  # Task 12b (R-12b-4): ARGV['PROXY'][1], the proxy program's pin path
     'main': [1],                                # PID 1
     'LinuxBootstrapCalls.syscall': [0],         # libc syscall(2) returns -1 with errno set on failure
     'LinuxBootstrapCalls.read_file': [1],       # one byte past the limit proves it exceeded
@@ -2675,6 +2685,41 @@ class CodeBindingTests(unittest.TestCase):
         checks = [ast.unparse(n) for n in self.nodes('confinement.py', '_native_observe', ast.Compare)
                   if ast.unparse(n.comparators[0]) == 'direction']
         self.assertEqual(len(checks), 1)
+
+    def test_proxy_provenance_access_mode_literals_match_named_symbols(self):
+        """Stage 2 Task 12b (R-12b-3): before WAITING the native PROXY child reads its own FD3 and FD4 fdinfo flags;
+        flags & O_ACCMODE must be O_RDONLY for FD3 and O_WRONLY for FD4. Each value is a named module constant bound
+        once to coverage v2, and only the audit uses them."""
+        bound = {}
+        for node in self.nodes('proxy.py', '<module>', ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    bound.setdefault(target.id, []).append(node.value)
+        names = list(PROXY_PROVENANCE_ABI_CONSTANTS) + ['_PROVENANCE_PIPE_MODES']
+        self.assertEqual({name: len(bound.get(name, ())) for name in names}, dict.fromkeys(names, 1))
+        for name, symbol in PROXY_PROVENANCE_ABI_CONSTANTS.items():
+            with self.subTest(constant=name):
+                self.assertEqual(_eval_int(bound[name][0]), self.covered(symbol))
+        def value(node):
+            return (_eval_int(bound[node.id][0]) if isinstance(node, ast.Name)
+                    and node.id in PROXY_PROVENANCE_ABI_CONSTANTS else None)
+        masks = [value(n.right) for n in self.nodes('proxy.py', PROXY_PROVENANCE_QUAL, ast.BinOp)
+                 if isinstance(n.op, ast.BitAnd) and ast.unparse(n.left) == 'flags']
+        self.assertEqual(masks, [self.resolve('O_ACCMODE')])
+        modes = bound['_PROVENANCE_PIPE_MODES'][0]
+        self.assertIsInstance(modes, ast.Tuple)
+        self.assertEqual([_eval_int(pair.elts[0]) for pair in modes.elts], [3, 4])  # confinement.role_fds
+        directions = [value(pair.elts[1]) for pair in modes.elts]
+        self.assertEqual(directions, [self.resolve('O_RDONLY'), self.resolve('O_WRONLY')])
+        loops = [n for n in self.nodes('proxy.py', PROXY_PROVENANCE_QUAL, ast.For)
+                 if ast.unparse(n.iter) == '_PROVENANCE_PIPE_MODES']
+        self.assertEqual([ast.unparse(n.target) for n in loops], ['(fd, mode)'])
+        checks = [ast.unparse(n) for n in self.nodes('proxy.py', PROXY_PROVENANCE_QUAL, ast.Compare)
+                  if ast.unparse(n.comparators[0]) == 'mode']
+        self.assertEqual(checks, ['flags & _O_ACCMODE != mode'])
+        users = sorted({qual for qual, n in self.scoped['proxy.py'] if qual != '<module>'
+                        and isinstance(n, ast.Name) and n.id in names})
+        self.assertEqual(users, [PROXY_PROVENANCE_QUAL])
 
     def test_node_runtime_kind_literals_match_named_symbols(self):
         """Stage 2 Task 7 (S10; scan X1): _native_observe and bind_runtime_owner classify a Node role's descriptor above

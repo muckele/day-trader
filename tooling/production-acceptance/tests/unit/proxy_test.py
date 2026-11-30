@@ -9,6 +9,7 @@ import json
 import pathlib
 import socket
 import sys
+import threading
 import types
 import unittest
 from unittest.mock import patch
@@ -1651,45 +1652,13 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(denied_os.reads, [])
         self.assertEqual(reached, [])
 
-    def test_task8_waiting_precedes_bootstrap_and_operational_entry_fails_closed(self):
-        class HandshakeOS:
-            def __init__(self):
-                self.input=bytearray(self_wire); self.events=[]; self.output=bytearray()
-            def read(self, fd, size):
-                self.events.append(('read', fd, size))
-                if self.output != b'WAITING\n':
-                    raise OSError('Task8 has not published FD3')
-                part=bytes(self.input[:size]); del self.input[:len(part)]; return part
-            def write(self, fd, data):
-                content=bytes(data); self.events.append(('write', fd, content))
-                if fd == 4: self.output.extend(content)
-                return len(content)
-            def close(self, fd): self.events.append(('close', fd))
-        class SocketModule:
-            AF_INET=2; AF_VSOCK=40; SOCK_STREAM=1; SOCK_NONBLOCK=2048; SOCK_CLOEXEC=524288
-            SOL_SOCKET=1; SO_ERROR=4; SHUT_WR=1; MSG_CTRUNC=8
-            @staticmethod
-            def CMSG_SPACE(size): return size + 16
-            def socket(self, *args): raise AssertionError('no native socket')
-        class Selectors:
-            EVENT_READ=1; EVENT_WRITE=2
-            class DefaultSelector: pass
-        class Time:
-            def time(self): return .1
-            def monotonic(self): return .01
-            def sleep(self, seconds): raise AssertionError('no wait')
-
-        self_wire=self._bootstrap_wire()
-        os_module=HandshakeOS(); invoked=[]
-        bindings=proxy.qualify_native_bindings(
-            os_module, SocketModule(), Selectors, Time(),
-            platform_name='linux', machine='aarch64',
-            runner=lambda *_: invoked.append(True) or proxy.ProxyOutcome('COMPLETE'))
-        self.assertEqual(proxy.inherited_main(('--inherited',), bindings), 1)
-        self.assertEqual(os_module.events[0], ('write', 4, b'WAITING\n'))
-        self.assertEqual(os_module.output, b'WAITING\n')
-        self.assertFalse(any(event[0] == 'read' for event in os_module.events))
-        self.assertEqual(invoked, [])
+    def test_task8_waiting_precedes_bootstrap_input(self):
+        """Replaces test_task8_waiting_precedes_bootstrap_and_operational_entry_fails_closed, the deliberate Task 9
+        fail-closed pin (AMEND:128) that Task 12b reverses under the owner's decision of 2026-11-30 ("Adopt from the
+        pipe (Recommended)"): the native entry now reads its initializer, and WAITING still precedes every FD3 read."""
+        h = NativeChild(self).run()
+        self.assertIn(('read', 3), h.log)
+        self.assertLess(h.log.index(('write', 4, b'WAITING\n')), h.log.index(('read', 3)))
 
     def test_native_entry_gate_and_socket_adapters_use_only_fixed_arguments(self):
         class Endpoint:
@@ -2203,6 +2172,7 @@ class CompositionHarness:
                 provenance_validator=lambda child, pipe: child is self.child and pipe is self.pipe,
                 runtime_sink=self.capture)
             kwargs['composition_policy'] = policy_override or self.policy
+        self.entry = 'admitted_inherited_main'
         self.exit = proxy.admitted_inherited_main(('--inherited',), bindings, admitted, **kwargs)
         data = bytes(self.output)
         self.test.assertTrue(data.startswith(b'WAITING\n'))
@@ -2212,6 +2182,313 @@ class CompositionHarness:
             self.test.assertLessEqual(size, 16384)
             self.frames.append(json.loads(data[2:2+size])); data = data[2+size:]
         return self
+
+
+# --- Task 12b: the native PROXY child (owner decision 2026-11-30, "Adopt from the pipe (Recommended)"; S2-R39) ------
+# Test values only (public repository): the program bytes are this tree's own guest/proxy.py, the hosts are synthetic.
+PROGRAM_PATH = '/opt/acceptance/guest/proxy.py'  # confinement.ARGV['PROXY'][1] (contract S14), an independent oracle
+PROGRAM_BYTES = (ROOT / 'guest/proxy.py').read_bytes()
+PROGRAM_SHA256 = hashlib.sha256(PROGRAM_BYTES).hexdigest()
+# A kernel-shaped /proc/self/status of the confined, waiting PROXY child (fs/proc/array.c order; values as uid 10004
+# under one seccomp filter with no privileges, NoNewPrivs set).
+STATUS = (
+    ('Name', 'python3'), ('Umask', '0022'), ('State', 'R (running)'), ('Tgid', '1'), ('Ngid', '0'), ('Pid', '1'),
+    ('PPid', '0'), ('TracerPid', '0'), ('Uid', '10004\t10004\t10004\t10004'), ('Gid', '10004\t10004\t10004\t10004'),
+    ('FDSize', '64'), ('Groups', ''), ('NStgid', '1'), ('NSpid', '1'), ('NSpgid', '1'), ('NSsid', '1'),
+    ('Kthread', '0'), ('VmPeak', '   20000 kB'), ('Threads', '1'), ('SigQ', '0/15000'),
+    ('SigPnd', '0000000000000000'), ('CapInh', '0000000000000000'), ('CapPrm', '0000000000000000'),
+    ('CapEff', '0000000000000000'), ('CapBnd', '0000000000000000'), ('CapAmb', '0000000000000000'),
+    ('NoNewPrivs', '1'), ('Seccomp', '2'), ('Seccomp_filters', '1'),
+    ('Speculation_Store_Bypass', 'thread vulnerable'), ('Cpus_allowed_list', '0-3'),
+    ('voluntary_ctxt_switches', '5'), ('nonvoluntary_ctxt_switches', '1'))
+CAPS_FULL = '000001ffffffffff'
+
+
+def broken(case):
+    """One /proc/self or program fault of the native child, by the brief's case name."""
+    def apply(h):
+        status = dict(h.status)
+        changes = {'uid 10001': ('Uid', '10001\t10001\t10001\t10001'), 'gid 10001': ('Gid', '10001\t10001\t10001\t10001'),
+                   'groups': ('Groups', '10004 '), 'CapEff': ('CapEff', CAPS_FULL), 'CapBnd': ('CapBnd', CAPS_FULL),
+                   'NoNewPrivs 0': ('NoNewPrivs', '0'), 'Seccomp 0': ('Seccomp', '0'),
+                   'Seccomp_filters 2': ('Seccomp_filters', '2')}
+        if case in changes:
+            key, value = changes[case]
+            status[key] = value
+            h.status = status
+        elif case == 'extra fd 5':
+            h.live[5] = [1, 905, 0]
+        elif case == 'fd1 not /dev/null':
+            h.links[1] = '/dev/hvc0'
+        elif case == 'fd3 write-only':
+            h.live[3][2] = 1
+        elif case == 'fd4 read-only':
+            h.live[4][2] = 0
+        elif case == 'fd3 is fd4':
+            # The two ends of one pipe: one inode, opposite access modes.
+            h.live[4] = [h.live[3][0], h.live[3][1], 1]
+        elif case == 'program unreadable':
+            h.unreadable.add(PROGRAM_PATH)
+        else:
+            raise AssertionError(case)
+    return apply
+
+
+class NativeChild(CompositionHarness):
+    """Task 12b (R-12b-10): the native PROXY child. CompositionHarness's inert OS plus this child's own /proc/self
+    table (status text, the fd listing, the FD0-4 links and fdinfo) and its program file bytes. run() calls
+    proxy.inherited_main(('--inherited',), bindings) and passes no policy object: FD3 carries only the v2 initializer
+    (here built by the harness, or with `channel` the bootstrap's own bytes) and later commands.
+
+    LOG records each effect in order: ('open', path), ('listdir', path), ('readlink', path), ('fstat', fd),
+    ('read', fd), ('write', fd, bytes), ('close', fd). FDS[i] is the open descriptor set when LOG[i] was recorded.
+    Before WAITING each open takes the lowest free descriptor, as the kernel does, so a leak shows in the listing."""
+    def __init__(self, test, *, proc=None, nested=None, after_waiting=None, program=PROGRAM_BYTES, **options):
+        self.program, self.after_waiting = program, after_waiting
+        self.status, self.links, self.unreadable = dict(STATUS), {}, set()
+        self.log, self.fds, self.audit_files = [], [], set()
+        self.waiting = False
+        runtime = hashlib.sha256(program).hexdigest()
+        def mutate(initial):
+            initial['proxyBootstrap']['runtimeIdentity'] = runtime
+            initial['proxyBootstrap'].update(nested or {})
+        super().__init__(test, mutate=mutate, **options)
+        self.os.readlink, self.os.O_NOFOLLOW = self.readlink, 32768
+        if proc is not None:
+            proc(self)
+
+    def record(self, *entry):
+        self.log.append(entry)
+        self.fds.append(frozenset(self.live))
+
+    def open_fds_at(self, index):
+        return set(self.fds[index])
+
+    def status_text(self):
+        return ''.join('%s:\t%s\n' % item for item in self.status.items()).encode('ascii')
+
+    def open(self, path, flags):
+        self.record('open', path)
+        if path in self.unreadable:
+            raise PermissionError(13, 'inert unreadable', path)
+        if path == '/proc/self/fd' or self.waiting:
+            return super().open(path, flags)
+        if path == '/proc/self/status':
+            data = self.status_text()
+        elif path == PROGRAM_PATH:
+            data = self.program
+        elif path.startswith('/proc/self/fdinfo/'):
+            data = self.fdinfo(int(path.rsplit('/', 1)[1]))
+        else:
+            raise FileNotFoundError(2, 'inert missing', path)
+        fd = self.lowest_free()
+        self.live[fd] = [1, 7000 + fd, 0]
+        self.files[fd] = bytearray(data)
+        self.audit_files.add(fd)
+        return fd
+
+    def read(self, fd, size):
+        self.record('read', fd)
+        if fd in self.audit_files:
+            source = self.files[fd]
+            part = bytes(source[:min(size, 4096)])
+            del source[:len(part)]
+            return part
+        return super().read(fd, size)
+
+    def close(self, fd):
+        self.record('close', fd)
+        if fd in self.audit_files:
+            self.audit_files.discard(fd)
+            del self.files[fd], self.live[fd]
+            return
+        super().close(fd)
+
+    def listdir(self, target):
+        self.record('listdir', '/proc/self/fd' if target in self.directories else target)
+        return super().listdir(target)
+
+    def readlink(self, path):
+        self.record('readlink', path)
+        fd = int(path.rsplit('/', 1)[1])
+        if fd in self.links:
+            return self.links[fd]
+        if not path.startswith('/proc/self/fd/') or fd not in self.live:
+            raise FileNotFoundError(2, 'inert missing', path)
+        return '/dev/null' if fd < 3 else 'pipe:[%d]' % self.live[fd][1] if fd < 5 else 'anon_inode:[eventpoll]'
+
+    def fstat(self, fd):
+        self.record('fstat', fd)
+        return super().fstat(fd)
+
+    def write(self, fd, data):
+        count = super().write(fd, data)
+        self.record('write', fd, bytes(data[:count]))
+        if not self.waiting and bytes(self.output[:8]) == b'WAITING\n':
+            self.waiting = True
+            if self.after_waiting is not None:
+                self.after_waiting(self)
+        return count
+
+    def replace_fd(self, fd):
+        """Another open file at FD, after the audit: a new identity, the same access mode."""
+        self.live[fd] = [self.live[fd][0], 800 + fd, self.live[fd][2]]
+
+    def run(self):
+        bindings = proxy.qualify_native_bindings(self.os, self.socket, self.selector_module, self.time,
+                                                 platform_name='linux', machine='aarch64')
+        self.entry = 'inherited_main'
+        self.exit = proxy.inherited_main(('--inherited',), bindings)
+        data = bytes(self.output)
+        if data.startswith(b'WAITING\n'):
+            data = data[8:]
+        while data:
+            size = int.from_bytes(data[:2], 'big')
+            self.test.assertLessEqual(size, 16384)
+            self.frames.append(json.loads(data[2:2+size])); data = data[2+size:]
+        return self
+
+    @property
+    def kinds(self):
+        return [frame['kind'] for frame in self.frames]
+
+    def initializer(self, **nested):
+        """The v2 initializer body this harness put on FD3, or a copy with NESTED fields changed."""
+        value = copy.deepcopy(self.initial)
+        value['proxyBootstrap'].update(nested)
+        return self.frame(value)[2:]
+
+
+# The INIT proxyPolicy values of validate_policy_values (synthetic hosts; Task 13 maps them from RunConfiguration).
+POLICY_ORIGINS = {'FRONTEND': 'https://f.acceptance.invalid', 'BACKEND': 'https://b.acceptance.invalid'}
+GOOD_POLICY = dict(origins=POLICY_ORIGINS, first_sequence=1, aggregate_bytes=1073741824, idle_timeout_ms=120000,
+                   run_timeout_ms=1200000)
+# Outer and nested disagreement values for the five fields AMEND:136 binds (outer binding vs nested bootstrap).
+OTHER = dict(runId='9' * 32, configIdentity='e' * 64, manifestIdentity='e' * 64, rolePolicyIdentity='e' * 64,
+             expiresAt=191)
+
+
+class NativeProxyChildTests(unittest.TestCase):
+    """Task 12b: the native entry audits its own provenance before WAITING, then adopts its policy from the v2
+    initializer through one sealed constructor (owner decision 2026-11-30; contract S7 "Proxy child admission")."""
+
+    def test_native_entry_reaches_ready_from_initializer_bytes_alone(self):
+        h = NativeChild(self).run()
+        self.assertEqual([f['kind'] for f in h.frames], ['PROXY_READY', 'PROXY_CURRENT', 'PROXY_TERMINAL'])
+        self.assertEqual((h.frames[0]['binding'], h.frames[-1]['payload']['cleanupStatus']),
+                         (h.initial['binding'], 'PROVEN'))
+        self.assertEqual((h.exit, h.frames[-1]['payload']['code'], h.entry, h.child_policy), (0, 'COMPLETE',
+                                                                                            'inherited_main', None))
+        # Every frame is MAC'd under the channel key the initializer carried (the bootstrap's own allocation).
+        for f in h.frames:
+            mac = f.pop('mac')
+            self.assertEqual(mac, hmac.new(h.key, b'acceptance:bootstrap-composition:v1\0PROXY:TO_BOOTSTRAP\0'
+                                           + h.frame(f)[2:], hashlib.sha256).hexdigest())
+
+    def test_provenance_audit_precedes_waiting_and_holds_no_descriptor_at_waiting(self):
+        h = NativeChild(self).run()
+        self.assertIn(('write', 4, b'WAITING\n'), h.log); self.assertIn(('read', 3), h.log)
+        w, r = h.log.index(('write', 4, b'WAITING\n')), h.log.index(('read', 3))
+        self.assertEqual(h.open_fds_at(w), {0, 1, 2, 3, 4}); self.assertIn(('listdir', '/proc/self/fd'), h.log[:w])
+        self.assertEqual([e for e in h.log[w:r] if e[0] in ('open', 'listdir', 'readlink', 'stat')], [])
+        # R-12b-3's closed list, read before WAITING: status, the two pipe ends' fdinfo, the program bytes, the five
+        # links, then the descriptor listing last; nothing else is opened.
+        self.assertEqual([e[1] for e in h.log[:w] if e[0] == 'open'],
+                         ['/proc/self/status', '/proc/self/fdinfo/3', '/proc/self/fdinfo/4', PROGRAM_PATH,
+                          '/proc/self/fd'])
+        self.assertEqual([e[1] for e in h.log[:w] if e[0] == 'readlink'],
+                         ['/proc/self/fd/%d' % fd for fd in range(5)])
+        self.assertEqual([e for e in h.log[:w] if e[0] == 'write'], [])
+
+    def test_provenance_denials_write_nothing_and_never_read_fd3(self):
+        for case in ('uid 10001', 'gid 10001', 'groups', 'CapEff', 'CapBnd', 'NoNewPrivs 0', 'Seccomp 0',
+                     'Seccomp_filters 2', 'extra fd 5', 'fd1 not /dev/null', 'fd3 write-only', 'fd4 read-only',
+                     'fd3 is fd4', 'program unreadable'):
+            with self.subTest(case=case):
+                h = NativeChild(self, proc=broken(case)).run()
+                self.assertEqual((h.exit, bytes(h.output)), (1, b'')); self.assertNotIn(('read', 3), h.log)
+                self.assertRaisesRegex(proxy.ProxyError, '^PROVENANCE_DENIED$', proxy.audit_inherited_provenance,
+                                       NativeChild(self, proc=broken(case)).os)
+
+    def test_adoption_requires_this_process_sealed_provenance(self):
+        h = NativeChild(self)
+        frame, clock = h.initializer(), Clock()
+        minted = proxy.audit_inherited_provenance(h.os)
+        for forged in (None, copy.copy(minted), types.SimpleNamespace(**vars(minted))):
+            with self.subTest(forged=type(forged).__name__):
+                self.assertRaisesRegex(proxy.ProxyError, '^ADMISSION_DENIED$', proxy.qualify_inherited_composition,
+                                       frame, forged, clock)
+        admission, composition = proxy.qualify_inherited_composition(frame, minted, clock)
+        self.assertIs(type(admission), proxy.NativeAdmissionPolicy)
+        self.assertIs(type(composition), proxy.CompositionProxyPolicy)
+        self.assertIs(composition.admission_policy, admission)
+        self.assertIs(composition.child, minted)
+        self.assertEqual(composition.pipe, (minted.command, minted.result))
+        self.assertIsNone(composition.runtime_sink)
+        self.assertIs(type(composition.cleanup_budget), proxy.ProxyCleanupBudget)
+        # The handoff validator is a pure function of the provenance: PROXY, uid 10004, FD3, FD4 and nothing else.
+        self.assertIs(admission.handoff_validator('PROXY', 10004, 3, 4), True)
+        for other in (('PROXY', 10001, 3, 4), ('BROWSER', 10004, 3, 4), ('PROXY', 10004, 4, 3)):
+            self.assertIs(admission.handoff_validator(*other), False, other)
+        # One adoption per audited record: a second initializer is refused.
+        self.assertRaisesRegex(proxy.ProxyError, '^ADMISSION_DENIED$', proxy.qualify_inherited_composition,
+                               frame, minted, clock)
+
+    def test_runtime_identity_must_equal_own_program_digest(self):
+        h = NativeChild(self, nested=dict(runtimeIdentity='e' * 64)).run(); self.assertEqual((h.exit, h.kinds), (1, []))
+        self.assertIn(('read', 3), h.log)
+        other = NativeChild(self, program=PROGRAM_BYTES + b'\n')
+        self.assertRaisesRegex(proxy.ProxyError, '^ADMISSION_DENIED$', proxy.qualify_inherited_composition,
+                               other.initializer(runtimeIdentity=PROGRAM_SHA256),
+                               proxy.audit_inherited_provenance(other.os), Clock())
+
+    def test_outer_nested_disagreement_denied_per_field(self):
+        self.assertIn('PROXY_READY', NativeChild(self).run().kinds)
+        for name in ('runId', 'configIdentity', 'manifestIdentity', 'rolePolicyIdentity', 'expiresAt'):
+            with self.subTest(field=name):
+                self.assertNotIn('PROXY_READY', NativeChild(self, nested={name: OTHER[name]}).run().kinds)
+                # The agreement is the adoption's own (qualify_composition_proxy over the two halves), not a later
+                # consistency comparison.
+                h = NativeChild(self)
+                self.assertRaisesRegex(proxy.ProxyError, '^ADMISSION_DENIED$', proxy.qualify_inherited_composition,
+                                       h.initializer(**{name: OTHER[name]}), proxy.audit_inherited_provenance(h.os),
+                                       Clock())
+
+    def test_fd3_identity_change_after_audit_denied(self):
+        h = NativeChild(self, after_waiting=lambda os: os.replace_fd(3)).run(); self.assertNotIn('PROXY_READY', h.kinds)
+        self.assertIn(('read', 3), h.log)
+        h = NativeChild(self, after_waiting=lambda os: os.replace_fd(4)).run(); self.assertNotIn('PROXY_READY', h.kinds)
+
+    def test_child_cleanup_budget_terminal_start_only_and_inline_call(self):
+        clock = Clock()
+        b = proxy.ProxyCleanupBudget(clock); self.assertRaisesRegex(proxy.ProxyError, 'CLEANUP_NOT_STARTED', b.remaining)
+        self.assertIsNone(b.deadline)
+        b.clamp_end(clock.mono + 500); b.clamp_end(clock.mono + 90000); self.assertEqual(b.deadline, clock.mono + 500)
+        with patch.object(threading, 'Thread', side_effect=AssertionError('thread')): self.assertEqual(b.call(lambda ms: 7), 7)
+        started = proxy.ProxyCleanupBudget(clock)
+        # The real end bounds it too, so the allowance is at most the guest-monotonic 60000 ms.
+        self.assertTrue(0 < started.start_terminal() <= 60000)
+        self.assertEqual(started.deadline, clock.mono + 60000)
+        self.assertIsInstance(started.real_deadline, int)
+        clock.mono += 100
+        self.assertEqual((started.start_terminal(), started.deadline), (59900, clock.mono + 59900))
+        clock.mono += 60000
+        self.assertEqual(started.remaining(), 0)
+        self.assertRaisesRegex(proxy.ProxyError, 'CLEANUP_UNCERTAIN', started.call, lambda ms: 7)
+
+    def test_policy_values_validator_bounds_and_origins(self):
+        self.assertIsNone(proxy.validate_policy_values(**GOOD_POLICY))
+        for bad in (dict(first_sequence=proxy._MAX_FIRST_SEQUENCE + 1), dict(aggregate_bytes=0),
+                    dict(idle_timeout_ms=120001), dict(run_timeout_ms=1200001), dict(first_sequence=True),
+                    dict(origins=POLICY_ORIGINS | {'BACKEND': 'https://198.18.0.1'}),
+                    dict(origins=POLICY_ORIGINS | {'BACKEND': POLICY_ORIGINS['FRONTEND']}),
+                    dict(origins=POLICY_ORIGINS | {'FRONTEND': 'https://f.acceptance.invalid:443'}),
+                    dict(origins=POLICY_ORIGINS | {'FRONTEND': 'http://f.acceptance.invalid'}),
+                    dict(origins=dict(POLICY_ORIGINS, extra='https://x.acceptance.invalid')),
+                    dict(origins={'FRONTEND': POLICY_ORIGINS['FRONTEND']})):
+            with self.subTest(**{k: str(v) for k, v in bad.items()}):
+                self.assertRaisesRegex(proxy.ProxyError, 'INVALID_CONFIG', proxy.validate_policy_values,
+                                       **(GOOD_POLICY | bad))
 
 
 class ProxyCompositionTests(unittest.TestCase):

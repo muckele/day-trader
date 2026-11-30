@@ -29,7 +29,11 @@ main(argv) runs, in order (contract S7):
 TERMINAL is {version:1, code, generation, lostCount, cleanupStatus, currentChecks}: code is the event owner's latched
 code when it has one, STOPPED only for a clean stop at generation 1, else the failure (Task 4 carry M3); generation
 and lostCount are the composition's event_state(); cleanupStatus is PROVEN iff the composition's stop_owned returned
-STOPPED, else UNCERTAIN (scan X30). Then reboot(LINUX_REBOOT_CMD_POWER_OFF) (ruling Q8); PID 1 never exits.
+STOPPED, else UNCERTAIN (scan X30). A code is at most 48 characters with one outside [A-F0-9] (Task 12 review m6). Then
+FD3 is drained (tcdrain, review m7) and reboot(LINUX_REBOOT_CMD_POWER_OFF) runs (ruling Q8); PID 1 never exits.
+
+INIT's proxyPolicy is exactly {origins, firstSequence, aggregateBytes, idleTimeoutMs, runTimeoutMs}, each value under
+the proxy module's own bounds (Task 12b, R-12b-5); the proxy runtime identity is the proxy program's pin (R-12b-4).
 
 The capability is never written into any record. No process is forked here.
 """
@@ -89,8 +93,7 @@ _PROFILE = 'NETWORKLESS_V1'
 _INIT_KEYS = frozenset(('version', 'mode', 'profile', 'capabilityHex', 'binding', 'bootstrapComposition',
                         'runtimeIdentity', 'proxyPolicy', 'receiverInventory', 'programPins', 'hostWallMs'))
 _RUNTIME_KEYS = frozenset(('libcPath', 'libcSHA256', 'imageSHA256'))
-_PROXY_KEYS = frozenset(('origins', 'firstSequence', 'aggregateBytes', 'idleTimeoutMs', 'runTimeoutMs',
-                         'runtimeIdentity'))
+_PROXY_KEYS = frozenset(('origins', 'firstSequence', 'aggregateBytes', 'idleTimeoutMs', 'runTimeoutMs'))
 _ORIGIN_NAMES = ('FRONTEND', 'BACKEND')
 # A completed probe epoch's row (Task 9 carry) and the PROBE_RESULTS row taken from it (scan X15; contract S7).
 _EPOCH_ROW = ('operation', 'attempted', 'denied', 'receiverDelta', 'basis', 'receiverBasis')
@@ -99,7 +102,7 @@ _ORIGIN_SCHEME = 'https://'
 _HEX64 = re.compile('[0-9a-f]{64}')
 _HEX32 = re.compile('[0-9a-f]{32}')
 _DECIMAL = re.compile('[1-9][0-9]{0,9}')
-_CODE = re.compile('[A-Z][A-Z0-9_]{0,63}')
+_CODE = re.compile('(?=[A-Z0-9_]*[G-Z_])[A-Z][A-Z0-9_]{0,47}')
 
 
 def _load(name, target):
@@ -132,7 +135,9 @@ class BootstrapError(Exception):
 
 
 def _code(error):
-    """ERROR's finite code, or BOOTSTRAP_FAILED for anything that is not one."""
+    """ERROR's finite code, or BOOTSTRAP_FAILED for anything that is not one. A code is at most 48 characters with at
+    least one outside [A-F0-9] (Task 12 review m6, S2-R38), so no hex value (an upper-cased key or capability, or a
+    prefix of one) is ever echoed into a record."""
     text = getattr(error, 'code', None)
     if type(text) is not str:
         args = getattr(error, 'args', ())
@@ -313,15 +318,13 @@ class Bootstrap:
                      and type(runtime['libcPath']) is str
                      and all(type(runtime[key]) is str and _HEX64.fullmatch(runtime[key]) is not None
                              for key in ('libcSHA256', 'imageSHA256')), 'INIT_DENIED')
-            origins = proxy['origins'] if type(proxy) is dict else None
-            _require(type(proxy) is dict and set(proxy) == _PROXY_KEYS and type(origins) is dict
-                     and set(origins) == set(_ORIGIN_NAMES)
-                     and all(type(origins[name]) is str and origins[name].startswith(_ORIGIN_SCHEME)
-                             for name in _ORIGIN_NAMES)
-                     and all(type(proxy[key]) is int for key in ('firstSequence', 'aggregateBytes',
-                                                                 'idleTimeoutMs', 'runTimeoutMs'))
-                     and type(proxy['runtimeIdentity']) is str
-                     and _HEX64.fullmatch(proxy['runtimeIdentity']) is not None, 'INIT_DENIED')
+            # Task 12b (R-12b-5): exactly five keys, each value under the proxy module's own grammar and bounds, so a
+            # bad value is INIT_DENIED here, never ADMISSION_DENIED later in _compose. The proxy runtime identity is
+            # not INIT's: _compose takes the proxy program's pin (R-12b-4).
+            _require(type(proxy) is dict and set(proxy) == _PROXY_KEYS, 'INIT_DENIED')
+            self.topology._PROXY.validate_policy_values(proxy['origins'], proxy['firstSequence'],
+                                                        proxy['aggregateBytes'], proxy['idleTimeoutMs'],
+                                                        proxy['runTimeoutMs'])
             _require(type(pins) is dict and set(pins) == set(c.PROGRAM_PATHS)
                      and all(type(digest) is str and _HEX64.fullmatch(digest) is not None
                              for digest in pins.values()), 'INIT_DENIED')
@@ -329,7 +332,7 @@ class Bootstrap:
             _require(type(wall) is int and 0 <= wall <= _SAFE_INTEGER
                      and type(value['bootstrapComposition']) is dict
                      and type(value['receiverInventory']) is dict, 'INIT_DENIED')
-        except c.ConfinementError:
+        except (c.ConfinementError, self.topology._PROXY.ProxyError):
             raise BootstrapError('INIT_DENIED') from None
         return _Init(value['mode'], binding, capability, value['bootstrapComposition'], runtime, proxy,
                      value['receiverInventory'], pins, wall)
@@ -422,9 +425,11 @@ class Bootstrap:
         run = t._PROXY.RunBinding(binding.runId, c.derive_channel_key(init.capability, 'vsock-stream'),
                                   binding.expiresAtMs, proxy['firstSequence'], binding.manifestDigest,
                                   binding.configIdentity, origins)
+        # Task 12b (R-12b-4): the proxy runtime identity is the proxy program's S2-D20 pin, which pin_programs has
+        # enforced against the installed file; the native PROXY child compares it with its own program digest.
         policy = t._PROXY.qualify_native_admission(
             run, {name: url[len(_ORIGIN_SCHEME):] for name, url in origins}, proxy['aggregateBytes'],
-            proxy['idleTimeoutMs'], proxy['runTimeoutMs'], runtime_identity=proxy['runtimeIdentity'],
+            proxy['idleTimeoutMs'], proxy['runTimeoutMs'], runtime_identity=init.pins[c.ARGV['PROXY'][1]],
             role_policy_identity=binding.rolePolicyDigest, handoff_validator=_proxy_handoff(c.UIDS['PROXY']))
         launches = tuple(c.prepare_role(role, c.RoleConfig(ports.config, c.role_fds(role, binding.runId)))
                          for role in c.UIDS)
@@ -590,7 +595,15 @@ class Bootstrap:
 
 
 def _power_off(calls):
-    """reboot(LINUX_REBOOT_CMD_POWER_OFF) after TERMINAL (ruling Q8); if it fails or returns, park."""
+    """Drain FD3, then reboot(LINUX_REBOOT_CMD_POWER_OFF) after TERMINAL (ruling Q8); if it fails or returns, park.
+
+    The drain (Task 12 review m7, S2-R38) is termios tcdrain, TCSBRK on the tty: it waits until hvc has taken
+    TERMINAL's bytes from its output buffer, so none is left for khvcd when the power-off runs. A failed drain still
+    powers off."""
+    try:
+        calls.tcdrain(_SERIAL_FD)
+    except BaseException:
+        pass
     try:
         calls.reboot(_LINUX_REBOOT_CMD_POWER_OFF)
     except BaseException:
@@ -720,6 +733,9 @@ class LinuxBootstrapCalls:
 
     def platform(self):
         return sys.platform, self._os.uname().machine
+
+    def tcdrain(self, fd):
+        self._termios.tcdrain(fd)
 
     def reboot(self, command):
         self.syscall(142, _LINUX_REBOOT_MAGIC1, _LINUX_REBOOT_MAGIC2, command, None)

@@ -23,6 +23,10 @@ if _CONFINEMENT_NAME not in sys.modules:
     _spec.loader.exec_module(_module)
 CompositionBinding = sys.modules[_CONFINEMENT_NAME].CompositionBinding
 _CONFINEMENT_FDINFO = sys.modules[_CONFINEMENT_NAME].fdinfo_facts
+# Task 12b: the fixed role uids and argv (confinement.UIDS, ARGV). The PROXY uid and program path are never taken
+# from an initializer or INIT.
+_UIDS = sys.modules[_CONFINEMENT_NAME].UIDS
+_ARGV = sys.modules[_CONFINEMENT_NAME].ARGV
 
 
 def _fdinfo_facts(data):
@@ -840,8 +844,10 @@ def serve_proxy(config, transport, *, composition=None, runtime_sink=None):
     return ProxyOutcome(outcome, used)
 
 
-# A v2 document carries correlations, never authority. Only this independently
-# supplied policy and the live serving invocation populate the nominal stores.
+# A v2 document carries correlations, never authority of its own. Only an
+# independently supplied policy (admitted_inherited_main), or the native child's
+# adoption after its own provenance audit (qualify_inherited_composition, Task
+# 12b), and the live serving invocation populate the nominal stores.
 _COMPOSITION_SEAL = object()
 _COMPOSITION_POLICIES = weakref.WeakSet()
 _ENTERED_POLICIES = weakref.WeakSet()
@@ -900,7 +906,12 @@ class CompositionProxyPolicy:
 def qualify_composition_proxy(binding, *, child, pipe, child_id, pipe_id,
                               channel_key, admission_policy, cleanup_budget,
                               provenance_validator, runtime_sink=None):
-    """Trusted embedding only; no expected value is taken from incoming bytes.
+    """Trusted embedding only; no expected value is taken from incoming bytes,
+    except by the native PROXY child's one sealed adoption door,
+    qualify_inherited_composition (Task 12b), which reaches here only with this
+    process's audited provenance record and builds BINDING from the initializer's
+    outer fields and ADMISSION_POLICY from its nested object, so the five-field
+    agreement below compares the two halves and stays a real check.
 
     The validator audits these exact original child and physical pipe owners.
     An embedding without that provenance cannot select the composition path.
@@ -1668,7 +1679,8 @@ _NATIVE_ADMISSION_SEAL = object()
 
 @dataclass(frozen=True)
 class NativeAdmissionPolicy:
-    """Nominal authority supplied only by a separately attested composition."""
+    """Nominal authority supplied only by a separately attested composition, or
+    adopted by the native child after its own provenance audit (Task 12b)."""
     binding: RunBinding
     destinations: tuple
     aggregate_bytes: int
@@ -1684,7 +1696,14 @@ def qualify_native_admission(binding, destinations, aggregate_bytes,
                              idle_timeout_ms, run_timeout_ms, *,
                              runtime_identity, role_policy_identity,
                              handoff_validator):
-    """Build explicit expected authority; never derives it from bootstrap data."""
+    """Build explicit expected authority; it never parses bootstrap data itself.
+
+    The native PROXY child reaches it only through qualify_inherited_composition
+    (Task 12b), with values adopted from its audited initializer's nested object:
+    there these bounds and the Origin grammar are real checks, but none of the
+    values is authenticated by them (the Stage 4 broker checks origins,
+    firstSequence and limits independently).
+    """
     try:
         hosts = _validated_destinations(destinations)
     except ProxyError:
@@ -1715,6 +1734,10 @@ def qualify_native_admission(binding, destinations, aggregate_bytes,
 
 
 def _admit_native_config(config, policy):
+    """CONFIG's fields equal POLICY's. On the injected path (admitted_inherited_main)
+    POLICY is independent of the initializer and this is an admission check. On
+    the native child's path both come from the same audited initializer, so these
+    equalities are consistency checks only, never authentication (Task 12b)."""
     if (type(policy) is not NativeAdmissionPolicy
             or policy._seal is not _NATIVE_ADMISSION_SEAL
             or type(config.native_admission) is not NativeAdmission
@@ -1784,6 +1807,14 @@ def _write_inherited_result(os_module, run_id, outcome):
 
 
 def _decode_bootstrap(data, clock, sockets, composition_policy=None):
+    """The inherited initializer DATA against COMPOSITION_POLICY.
+
+    On the injected path the policy is independent of DATA. On the native child's
+    path (Task 12b) the policy was adopted from this same DATA by
+    qualify_inherited_composition, so the binding, childId, pipeId and
+    channel-key equalities below are consistency checks only, never
+    authentication; the provenance validator's fstat comparison stays real.
+    """
     composition = None
     value = _document(data, _HEADER_LIMIT)
     if type(value) is dict and value.get('version') == 2:
@@ -2372,7 +2403,301 @@ def _cleanup_resources(resources, passes=2):
     return not pending
 
 
-def _inherited_entry(arguments, bindings, policy, composition_policy=None):
+# --- Task 12b: the native PROXY child adopts its policy from its audited initializer -------------------------------
+# Owner decision, 2026-11-30: "Adopt from the pipe (Recommended)" (ruling S2-R39; contract S7, "Proxy child
+# admission"). An exec'd child has one per-run channel, its inherited FD3, which the bootstrap writes. The child first
+# audits its own kernel facts and program bytes, before WAITING (R-12b-2, R-12b-3); then it adopts the v2 initializer
+# through one sealed constructor (R-12b-6). This is AMEND:41's rule, as for the controller's and browser worker's
+# initializers: initial delivery is authenticated by the inherited pipe's independently established provenance, not
+# by anything the frame carries. The one value the child checks independently is runtimeIdentity, which must equal
+# its own program digest (R-12b-4). Origins, firstSequence and the limits are bounded here but adopted; the Stage 4
+# broker is their independent check.
+
+# Linux 6.8 ABI values (coverage v2), bound by abi_coverage_test (PROXY_PROVENANCE_ABI_CONSTANTS).
+_O_ACCMODE = 3  # include/uapi/asm-generic/fcntl.h:19
+_O_RDONLY = 0  # include/uapi/asm-generic/fcntl.h:20
+_O_WRONLY = 1  # include/uapi/asm-generic/fcntl.h:21
+# confinement.role_fds: FD3 is the command pipe's read end, FD4 the result pipe's write end.
+_PROVENANCE_PIPE_MODES = ((3, _O_RDONLY), (4, _O_WRONLY))
+_PROVENANCE_FDS = ['0', '1', '2', '3', '4']
+_PROVENANCE_STATUS_LIMIT = 65536
+_PROVENANCE_PROGRAM_LIMIT = 1048576
+_PROVENANCE_CAPS = ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')
+_PROC_DECIMAL_RE = re.compile('0|[1-9][0-9]{0,18}')
+_PROC_HEX_RE = re.compile('[0-9a-f]{1,16}')
+_PIPE_LINK_RE = re.compile(r'pipe:\[(?:0|[1-9][0-9]{0,19})\]')
+_ORIGIN_SCHEME = 'https://'
+_CLEANUP_MS = 60000
+_PROVENANCE_SEAL = object()
+_PROVENANCES = weakref.WeakSet()
+_ADOPTED_PROVENANCES = weakref.WeakSet()
+
+
+@dataclass(frozen=True, eq=False)
+class InheritedProvenance:
+    """This process's own audited inherited facts (R-12b-3), minted only by
+    audit_inherited_provenance. Identity-compared: a copy is never the record."""
+    uid: int
+    command: tuple  # FD3 (st_dev, st_ino)
+    result: tuple  # FD4 (st_dev, st_ino)
+    program_sha256: str
+    _os: object = field(repr=False)
+    _seal: object = field(repr=False)
+
+
+def _read_own(os_module, path, limit, flags):
+    """At most LIMIT bytes of this process's own file PATH; the descriptor is closed before returning."""
+    handle = os_module.open(path, flags)
+    try:
+        data = bytearray()
+        while len(data) <= limit:
+            part = os_module.read(handle, limit + 1 - len(data))
+            if type(part) is not bytes or len(part) > limit + 1 - len(data):
+                raise ProxyError('PROVENANCE_DENIED')
+            if not part:
+                return bytes(data)
+            data.extend(part)
+        raise ProxyError('PROVENANCE_DENIED')
+    finally:
+        os_module.close(handle)
+
+
+def _fd_identity(os_module, fd):
+    """(st_dev, st_ino) of this process's own descriptor FD, by fstat: it opens nothing."""
+    stat = os_module.fstat(fd)
+    identity = (stat.st_dev, stat.st_ino)
+    if any(type(value) is not int or not 0 <= value <= 18446744073709551615 for value in identity):
+        raise ProxyError('PROVENANCE_DENIED')
+    return identity
+
+
+def _provenance_status(os_module):
+    """R-12b-3's /proc/self/status facts, split as the bootstrap's _native_observe splits them: Uid and Gid (the
+    first three fields each the PROXY uid), Groups empty, the five capability sets zero, NoNewPrivs 1, Seccomp 2
+    (SECCOMP_MODE_FILTER) and Seccomp_filters 1. Returns the uid."""
+    text = _read_own(os_module, '/proc/self/status', _PROVENANCE_STATUS_LIMIT, os_module.O_RDONLY | os_module.O_CLOEXEC)
+    fields = {}
+    for line in text.decode('ascii').splitlines():
+        key, separator, value = line.partition(':')
+        if not separator or key in fields:
+            raise ProxyError('PROVENANCE_DENIED')
+        fields[key] = value.split()
+
+    def decimals(key, count):
+        values = fields[key]
+        if len(values) != count or any(_PROC_DECIMAL_RE.fullmatch(value) is None for value in values):
+            raise ProxyError('PROVENANCE_DENIED')
+        return [int(value) for value in values]
+
+    def capability(key):
+        values = fields[key]
+        if len(values) != 1 or _PROC_HEX_RE.fullmatch(values[0]) is None:
+            raise ProxyError('PROVENANCE_DENIED')
+        return int(values[0], 16)
+
+    uid = _UIDS['PROXY']
+    facts = dict(uids=decimals('Uid', 4)[:3], gids=decimals('Gid', 4)[:3], groups=fields['Groups'],
+                 capabilities=[capability(key) for key in _PROVENANCE_CAPS],
+                 no_new_privs=decimals('NoNewPrivs', 1)[0], seccomp=decimals('Seccomp', 1)[0],
+                 seccomp_filters=decimals('Seccomp_filters', 1)[0])
+    if (facts['uids'] != [uid] * 3 or facts['gids'] != [uid] * 3 or facts['groups'] != []
+            or facts['capabilities'] != [0] * len(_PROVENANCE_CAPS) or facts['no_new_privs'] != 1
+            or facts['seccomp'] != 2 or facts['seccomp_filters'] != 1):
+        raise ProxyError('PROVENANCE_DENIED')
+    return uid
+
+
+def audit_inherited_provenance(os_module):
+    """The native PROXY child's own provenance, before WAITING (R-12b-2, R-12b-3).
+
+    It checks exactly these facts and nothing else: the /proc/self/status facts (_provenance_status); FD3 flags &
+    O_ACCMODE == O_RDONLY and FD4 == O_WRONLY (/proc/self/fdinfo, the ledger's _facts); the FD0-2 links /dev/null
+    and the FD3 and FD4 links pipe:[N], distinct, with distinct fstat identities; the SHA-256 of its own program
+    ARGV['PROXY'][1]; and, last, /proc/self/fd listed with the ledger's own P43 rule (_listing) exactly {0..4}. So
+    every descriptor it opened is closed again and the table is exactly FD0-4 when it returns. These are the facts
+    the bootstrap enforces on this same process from outside (confinement._check, _native_observe). Any failure is
+    PROVENANCE_DENIED. Returns the sealed record; qualify_inherited_composition accepts nothing else.
+    """
+    try:
+        uid = _provenance_status(os_module)
+        ledger = _RuntimeDescriptors(os_module)
+        identities = []
+        for fd, mode in _PROVENANCE_PIPE_MODES:
+            flags = ledger._facts(fd)[2]
+            if flags & _O_ACCMODE != mode:
+                raise ProxyError('PROVENANCE_DENIED')
+            identities.append(_fd_identity(os_module, fd))
+        links = [os_module.readlink('/proc/self/fd/' + name) for name in _PROVENANCE_FDS]
+        if (links[:3] != ['/dev/null'] * 3
+                or any(type(link) is not str or _PIPE_LINK_RE.fullmatch(link) is None for link in links[3:])
+                or links[3] == links[4] or identities[0] == identities[1]):
+            raise ProxyError('PROVENANCE_DENIED')
+        program = hashlib.sha256(_read_own(
+            os_module, _ARGV['PROXY'][1], _PROVENANCE_PROGRAM_LIMIT,
+            os_module.O_RDONLY | os_module.O_CLOEXEC | os_module.O_NOFOLLOW)).hexdigest()
+        listed = ledger._listing()
+        if sorted(listed) != _PROVENANCE_FDS or ledger.unresolved_reads:
+            raise ProxyError('PROVENANCE_DENIED')
+    except Exception:
+        raise ProxyError('PROVENANCE_DENIED') from None
+    record = InheritedProvenance(uid, identities[0], identities[1], program, os_module, _PROVENANCE_SEAL)
+    _PROVENANCES.add(record)
+    return record
+
+
+def _sealed_provenance(provenance):
+    return (type(provenance) is InheritedProvenance and provenance in _PROVENANCES
+            and provenance._seal is _PROVENANCE_SEAL)
+
+
+def _provenance_validator(child, pipe):
+    """The adopted policy's provenance check: CHILD is this process's sealed record and fstat(3), fstat(4) still
+    give its audited identities. It opens, lists and reads nothing, so it may run after WAITING (R-12b-2)."""
+    try:
+        return (_sealed_provenance(child) and type(pipe) is tuple and pipe == (child.command, child.result)
+                and _fd_identity(child._os, 3) == child.command and _fd_identity(child._os, 4) == child.result)
+    except Exception:
+        return False
+
+
+def _provenance_handoff(provenance):
+    """The adopted NativeAdmissionPolicy's handoff check, a pure function of the audited record: True only for
+    ('PROXY', UIDS['PROXY'], 3, 4)."""
+    expected = ('PROXY', provenance.uid, 3, 4) if provenance.uid == _UIDS['PROXY'] else None
+    return lambda *handoff: (expected is not None and tuple(map(type, handoff)) == (str, int, int, int)
+                             and handoff == expected)
+
+
+class ProxyCleanupBudget:
+    """The PROXY child's own cleanup budget, with C1's rule (R-12b-8).
+
+    topology.CleanupBudget cannot load in the child (topology imports proxy), and its call starts a thread: a clone
+    by PROXY after the event source installs ends the run. So: the first terminal event allocates one end at
+    guest-monotonic + 60000 ms and real-monotonic + 60000 ms, once; clamp_end starts it, then only shortens it;
+    remaining() raises CLEANUP_NOT_STARTED before the start and never allocates; call runs the operation inline
+    within remaining() and starts no thread.
+    """
+    def __init__(self, clock):
+        self._clock, self._last = clock, None
+        self.deadline = self.real_deadline = None
+
+    def _now(self):
+        """(guest monotonic, real monotonic) ms from one sample, or None if either fails or goes back."""
+        try:
+            real = time.monotonic_ns() // 1000000
+            mono = _sample(self._clock)[1]
+        except Exception:
+            return None
+        if self._last is not None and mono < self._last:
+            return None
+        self._last = mono
+        return mono, real
+
+    def start_terminal(self):
+        if self.deadline is None:
+            now = self._now()
+            if now is None:
+                # A failed clock at the terminal event permits nonblocking cleanup only.
+                self.deadline, self.real_deadline = 0, 0
+            else:
+                self.deadline, self.real_deadline = now[0] + _CLEANUP_MS, now[1] + _CLEANUP_MS
+        return self.remaining()
+
+    def remaining(self):
+        if self.deadline is None:
+            raise ProxyError('CLEANUP_NOT_STARTED')
+        now = self._now()
+        if now is None:
+            self.deadline = 0
+            return 0
+        return max(0, min(self.deadline - now[0], self.real_deadline - now[1]))
+
+    def clamp_end(self, end):
+        if self.deadline is None:
+            self.start_terminal()
+        if not _plain_integer(end, 0, _MAX_SAFE_INTEGER):
+            end = 0
+        self.deadline = min(self.deadline, end)
+
+    def call(self, operation):
+        remaining = self.remaining()
+        if not remaining:
+            raise ProxyError('CLEANUP_UNCERTAIN')
+        result = operation(remaining)
+        if not self.remaining():
+            raise ProxyError('CLEANUP_UNCERTAIN')
+        return result
+
+
+def validate_policy_values(origins, first_sequence, aggregate_bytes, idle_timeout_ms, run_timeout_ms):
+    """Pure. INIT's proxyPolicy values under this module's own grammar and bounds (R-12b-5), so the bootstrap refuses
+    at INIT what the child would refuse at adoption: ORIGINS exactly FRONTEND and BACKEND, each the bootstrap rule's
+    Origin ('https://' and one host name, at most 253 characters) with distinct hosts _validated_destinations
+    accepts; first_sequence 1.._MAX_FIRST_SEQUENCE; aggregate_bytes 1.._AGGREGATE_LIMIT; idle_timeout_ms
+    1.._IDLE_LIMIT_MS; run_timeout_ms 1.._RUN_LIMIT_MS. Otherwise INVALID_CONFIG."""
+    origin = _BOOTSTRAP_DEFINITIONS['Origin']
+    if (type(origins) is not dict or set(origins) != set(_DESTINATIONS)
+            or any(type(origins[name]) is not str or len(origins[name]) > origin['max']
+                   or re.fullmatch(origin['pattern'], origins[name]) is None for name in _DESTINATIONS)):
+        raise ProxyError('INVALID_CONFIG')
+    try:
+        _validated_destinations({name: origins[name][len(_ORIGIN_SCHEME):] for name in _DESTINATIONS})
+    except ProxyError:
+        raise ProxyError('INVALID_CONFIG') from None
+    if (not _plain_integer(first_sequence, 1, _MAX_FIRST_SEQUENCE)
+            or not _plain_integer(aggregate_bytes, 1, _AGGREGATE_LIMIT)
+            or not _plain_integer(idle_timeout_ms, 1, _IDLE_LIMIT_MS)
+            or not _plain_integer(run_timeout_ms, 1, _RUN_LIMIT_MS)):
+        raise ProxyError('INVALID_CONFIG')
+
+
+def qualify_inherited_composition(frame, provenance, clock):
+    """The one door from initializer bytes to the native child's policies (R-12b-6): (NativeAdmissionPolicy,
+    CompositionProxyPolicy) from FRAME, the v2 PROXY_COMPOSITION_INIT body read once from FD3.
+
+    It refuses unless PROVENANCE is this process's sealed record from audit_inherited_provenance, and each record
+    adopts at most once (a second initializer is refused). It parses with the decoder's own _document, _exact,
+    CompositionBinding.from_record and _BOOTSTRAP_RULE. The outer fields build the CompositionProxyPolicy (binding,
+    childId, pipeId, channel key; child = the record, pipe = its FD3 and FD4 identities, an fstat provenance
+    validator, a ProxyCleanupBudget, no runtime sink). The nested object builds the NativeAdmissionPolicy through
+    qualify_native_admission, so qualify_composition_proxy's five-field outer/nested agreement compares the two
+    halves. The nested runtimeIdentity must equal the record's own program digest: the one value checked
+    independently. The CID, port, listener, uid and program path are this module's constants, never the frame's.
+    Any failure is ADMISSION_DENIED.
+    """
+    if not _sealed_provenance(provenance) or provenance in _ADOPTED_PROVENANCES:
+        raise ProxyError('ADMISSION_DENIED')
+    _ADOPTED_PROVENANCES.add(provenance)
+    try:
+        value = _document(frame, _HEADER_LIMIT)
+        _exact(value, ('version', 'kind', 'binding', 'childId', 'pipeId', 'channelKeyHex', 'proxyBootstrap'))
+        if (type(value['version']) is not int or value['version'] != 2
+                or value['kind'] != 'PROXY_COMPOSITION_INIT'
+                or type(value['channelKeyHex']) is not str or _HEX64_RE.fullmatch(value['channelKeyHex']) is None):
+            raise ProxyError('ADMISSION_DENIED')
+        binding = CompositionBinding.from_record(value['binding'])
+        nested = _PROTOCOL.decode_document(_canonical(value['proxyBootstrap']), rule=_BOOTSTRAP_RULE,
+                                           definitions=_BOOTSTRAP_DEFINITIONS, max_bytes=_HEADER_LIMIT)
+        if nested['runtimeIdentity'] != provenance.program_sha256:
+            raise ProxyError('ADMISSION_DENIED')
+        origins = nested['origins']
+        run = RunBinding(nested['runId'], bytes.fromhex(nested['vsockKey']), nested['expiresAt'],
+                         nested['firstSequence'], nested['manifestIdentity'], nested['configIdentity'],
+                         tuple((name, origins[name]) for name in _DESTINATIONS))
+        admission = qualify_native_admission(
+            run, {name: origins[name][len(_ORIGIN_SCHEME):] for name in _DESTINATIONS}, nested['aggregateBytes'],
+            nested['idleTimeoutMs'], nested['runTimeoutMs'], runtime_identity=nested['runtimeIdentity'],
+            role_policy_identity=nested['rolePolicyIdentity'], handoff_validator=_provenance_handoff(provenance))
+        composition = qualify_composition_proxy(
+            binding, child=provenance, pipe=(provenance.command, provenance.result), child_id=value['childId'],
+            pipe_id=value['pipeId'], channel_key=bytes.fromhex(value['channelKeyHex']), admission_policy=admission,
+            cleanup_budget=ProxyCleanupBudget(clock), provenance_validator=_provenance_validator, runtime_sink=None)
+    except Exception:
+        raise ProxyError('ADMISSION_DENIED') from None
+    return admission, composition
+
+
+def _inherited_entry(arguments, bindings, policy, composition_policy=None, *, provenance=None):
     if tuple(arguments) != ('--inherited',):
         return 64
     if type(bindings) is not NativeBindings or bindings._seal is not _NATIVE_BINDINGS_SEAL:
@@ -2385,6 +2710,18 @@ def _inherited_entry(arguments, bindings, policy, composition_policy=None):
         # Task8 does not publish FD3 until it has consumed this exact worker
         # readiness frame from audited FD4.
         _write_all_fd(bindings.os, 4, b'WAITING\n')
+        clock = NativeClock(bindings.time)
+        frame = None
+        if provenance is not None:
+            # Native child (Task 12b, R-12b-2): between WAITING and this one FD3
+            # read nothing is opened, listed, read by path or imported; the
+            # bootstrap lists this child's descriptors meanwhile. Both policies
+            # then come only from the one sealed adoption of this initializer
+            # (R-12b-6) and pass the same checks as injected ones below.
+            if policy is not None or composition_policy is not None:
+                raise ProxyError('ADMISSION_DENIED')
+            frame = _read_inherited_frame(bindings.os)
+            policy, composition_policy = qualify_inherited_composition(frame, provenance, clock)
         if (type(policy) is not NativeAdmissionPolicy
                 or policy._seal is not _NATIVE_ADMISSION_SEAL):
             raise ProxyError('ADMISSION_DENIED')
@@ -2403,10 +2740,10 @@ def _inherited_entry(arguments, bindings, policy, composition_policy=None):
                     or bindings.runner is not serve_proxy):
                 raise ProxyError('ADMISSION_DENIED')
             _ENTERED_POLICIES.add(composition_policy)
-        clock = NativeClock(bindings.time)
         sockets = NativeSockets(bindings.socket, bindings.selectors,
                                 stop_fd=3, os_module=bindings.os)
-        frame = _read_inherited_frame(bindings.os)
+        if frame is None:
+            frame = _read_inherited_frame(bindings.os)
         config = _decode_bootstrap(frame, clock, sockets, composition_policy)
         composition = sockets.composition
         if (type(config.native_admission) is not NativeAdmission
@@ -2455,8 +2792,23 @@ def _inherited_entry(arguments, bindings, policy, composition_policy=None):
 
 
 def inherited_main(arguments, bindings):
-    """Operational Task8 entry: ready handshake, then deny absent Task10 authority."""
-    return _inherited_entry(arguments, bindings, None)
+    """The native PROXY child's entry (Task 12b; owner decision 2026-11-30, "Adopt from the pipe (Recommended)";
+    ruling S2-R39; contract S7, "Proxy child admission"). Until Task 12b it denied after WAITING (AMEND:128).
+
+    Order (R-12b-2): the provenance audit and the program hash finish before WAITING and close every descriptor
+    they open; a failed audit returns 1 having written nothing and read nothing. Then WAITING, one FD3 read, the
+    one sealed adoption (qualify_inherited_composition), the entry's existing checks, and the unchanged decode,
+    admission, serving loop, cleanup and result tail.
+    """
+    if tuple(arguments) != ('--inherited',):
+        return 64
+    if type(bindings) is not NativeBindings or bindings._seal is not _NATIVE_BINDINGS_SEAL:
+        return 1
+    try:
+        provenance = audit_inherited_provenance(bindings.os)
+    except Exception:
+        return 1
+    return _inherited_entry(arguments, bindings, None, provenance=provenance)
 
 
 def admitted_inherited_main(arguments, bindings, policy, *, composition_policy=None):
