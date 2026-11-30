@@ -21,6 +21,7 @@ import errno
 import importlib.util
 import io
 import json
+import os
 import pathlib
 import re
 import struct
@@ -164,18 +165,33 @@ class InjectedError(Exception):
 class Recorder:
     """The port main(syscalls) drives, standing in for LinuxInitCalls. The kernel opened the console as 0, 1 and 2
     (init/main.c console_on_rootfs); open and socket return the lowest free descriptor. The effect call at index
-    FAIL_AT is recorded, then raises ERROR. execv, reboot and park never return: each records, then raises its
-    sentinel (execv returns instead with EXEC_RETURNS, reboot raises REBOOT_ERROR when given). Descriptors opened
-    with O_CLOEXEC or SOCK_CLOEXEC are close-on-exec, dup2 targets are not; AT_EXEC is what survives the exec."""
+    FAIL_AT is recorded, then raises ERROR. execv and park never return: each records, then raises its sentinel
+    (execv returns instead with EXEC_RETURNS). reboot raises REBOOT_ERROR when given; otherwise it powers the machine
+    off, as kernel_power_off never returns: it records, and every later call (park included) raises PoweredOff
+    unrecorded, since _power_off now catches every BaseException around reboot (ruling S2-R35 M2). AT_EXEC is what
+    survives the exec. CONSOLE=False: the kernel could not open the console (init/main.c:1512-1514).
 
-    def __init__(self, *, fail_at=None, error=Injected, reboot_error=None, exec_returns=False, attrs=None):
+    The port contract it assumes, which ProductionPortTests checks on the real LinuxInitCalls (ruling S2-R35): open
+    honours O_CLOEXEC exactly (close-on-exec iff passed; socket likewise with SOCK_CLOEXEC); dup2 behaves as dup2(2),
+    where dup2(fd, fd) changes nothing and another target is not close-on-exec, then the port makes the target
+    inheritable (DUP2_SETS_INHERITABLE, the port's set_inheritable(target, True))."""
+
+    def __init__(self, *, fail_at=None, error=Injected, reboot_error=None, exec_returns=False, attrs=None,
+                 console=True, dup2_sets_inheritable=True):
         self.calls, self.fail_at, self.error = [], fail_at, error
         self.reboot_error, self.exec_returns = reboot_error, exec_returns
+        self.dup2_sets_inheritable = dup2_sets_inheritable
         self.attrs = INITIAL_ATTRS if attrs is None else attrs
-        self.fds, self.cloexec = {0: CONSOLE, 1: CONSOLE, 2: CONSOLE}, set()
+        self.fds, self.cloexec = ({0: CONSOLE, 1: CONSOLE, 2: CONSOLE} if console else {}), set()
         self.opened_fds, self.at_exec, self.stop, self.output = [], None, None, None
+        self.off = False
+
+    def _alive(self):
+        if self.off:
+            raise PoweredOff()
 
     def _record(self, *call):
+        self._alive()
         index = len(self.calls)
         self.calls.append(call)
         if index == self.fail_at:
@@ -202,7 +218,8 @@ class Recorder:
     def dup2(self, fd, target):
         self._record('dup2', fd, target)
         self.fds[target] = self._path(fd)
-        self.cloexec.discard(target)
+        if fd != target or self.dup2_sets_inheritable:
+            self.cloexec.discard(target)
 
     def close(self, fd):
         self._record('close', self._path(fd))
@@ -239,12 +256,15 @@ class Recorder:
             raise Execed()
 
     def reboot(self, command):
+        self._alive()
         self.calls.append(('reboot', command))
         if self.reboot_error is not None:
             raise self.reboot_error
+        self.off = True
         raise PoweredOff()
 
     def park(self):
+        self._alive()
         self.calls.append(('park',))
         raise Parked()
 
@@ -402,7 +422,7 @@ class InitTests(unittest.TestCase):
         self.assertEqual((r.stop, r.output), (PoweredOff, ''))
 
     def test_power_off_failure_parks_and_never_returns(self):
-        for reboot_error in (OSError(errno.EPERM, 'EPERM'), InjectedError('reboot')):
+        for reboot_error in (OSError(errno.EPERM, 'EPERM'), InjectedError('reboot'), KeyboardInterrupt()):
             with self.subTest(error=type(reboot_error).__name__):
                 r = run(fail_at=5, reboot_error=reboot_error)
                 self.assertEqual(r.calls[-2:], [('reboot', cov('LINUX_REBOOT_CMD_POWER_OFF')), ('park',)])
@@ -454,11 +474,38 @@ class InitTests(unittest.TestCase):
                 init._entry(broken)
         self.assertEqual((parked, out.getvalue()), (['park'], ''))
 
+    def test_no_console_keeps_dev_null_as_stdio_and_hvc0_as_fd3(self):
+        """M1 (ruling S2-R35): when the kernel could not open the console, /dev/null opens as 0 with O_CLOEXEC and
+        dup2(0, 0) changes nothing in dup2(2); the port's set_inheritable keeps it across the exec. It is not closed,
+        and hvc0 is still descriptor 3."""
+        rec = run(console=False)
+        expected = [call for _, call in expected_calls()]
+        expected[1:5] = [('dup2', 0, 0), ('dup2', 0, 1), ('dup2', 0, 2)]
+        self.assertEqual((rec.calls, rec.stop, rec.output), (expected, Execed, ''))
+        self.assertEqual(rec.opened_fds, [(DEV_NULL, 0), (HVC0, 3)])
+        self.assertEqual(rec.at_exec, {0: DEV_NULL, 1: DEV_NULL, 2: DEV_NULL, 3: HVC0})
+
+    def test_entry_survives_a_keyboard_interrupt_from_reboot(self):
+        """M2 (ruling S2-R35): a KeyboardInterrupt raised by reboot itself, after one that escaped a step, never
+        leaves _entry: the power-off parks instead, and nothing is printed."""
+        expected = [call for _, call in expected_calls()]
+        for index in range(len(expected)):
+            with self.subTest(index=index):
+                rec = Recorder(fail_at=index, error=KeyboardInterrupt, reboot_error=KeyboardInterrupt())
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    with self.assertRaises(Parked):
+                        init._entry(lambda: rec)
+                self.assertEqual(rec.calls, expected[:index + 1]
+                                 + [('reboot', cov('LINUX_REBOOT_CMD_POWER_OFF')), ('park',)])
+                self.assertEqual(out.getvalue(), '')
+
     # --- crash root mode, inode limits and sizes (C10-64, S2-R21, M3) ----------------------------------------------
-    def test_crash_tmpfs_mode_is_the_one_mode_storage_admits_for_a_crash_root(self):
-        """C10-64: the crash tmpfs root gets the one directory mode storage's scope-root admission accepts
-        (_validate_node: 0700), the mode of each role's crash root that establish_views binds from it; only uid 0
-        traverses the tmpfs root itself (establish_views, check_appliance, the view cleanup)."""
+    def test_crash_tmpfs_mode_is_the_mode_storage_admits_for_each_role_crash_root(self):
+        """C10-64: the crash tmpfs root gets the same mode storage's scope-root admission accepts for each role's
+        crash root (_validate_node: 0700), the directory establish_views makes on it and binds into the view. Storage
+        never admits the tmpfs root itself and no code checks its mode; only uid 0 traverses it (establish_views,
+        check_appliance, the view cleanup), and only M03 records it."""
         uid = storage.UIDS['CONTROLLER']
         admitted = []
         for mode in range(0o10000):
@@ -516,6 +563,43 @@ class InitTests(unittest.TestCase):
         self.assertEqual(INIT_PATH.relative_to(ROOT).as_posix(), 'guest/init.py')
         self.assertEqual((words['audit'], words['loglevel'], words['console']), ('1', '4', 'hvc0'))
         self.assertNotIn('audit_backlog_limit', BOOT_LINE)
+
+
+
+class ProductionPortTests(unittest.TestCase):
+    """I1 and M1 (ruling S2-R35): the real LinuxInitCalls, built here (its constructor opens nothing), honours the
+    descriptor contract the Recorder assumes. CPython's os.open always returns a non-inheritable descriptor (PEP 446)
+    and os.dup2(fd, fd) leaves the close-on-exec flag as it was, so without the port's set_inheritable calls hvc0
+    would close at the exec. The opens use init's own flag sets on /dev/null; on Darwin the Linux bits that are
+    unused there are ignored by open(2), and the port decides inheritability from init's _O_CLOEXEC only."""
+
+    def setUp(self):
+        self.port, self.fds = init.LinuxInitCalls(), []
+
+    def tearDown(self):
+        for fd in self.fds:
+            os.close(fd)
+
+    def opened(self, flags):
+        fd = self.port.open(DEV_NULL, flags)
+        self.fds.append(fd)
+        return fd
+
+    def test_production_port_open_honours_o_cloexec_exactly(self):
+        self.assertTrue(os.get_inheritable(self.opened(init._O_RDWR)))
+        self.assertTrue(os.get_inheritable(self.opened(init._HVC0_FLAGS)))  # S2-R34: hvc0 survives the exec
+        self.assertFalse(os.get_inheritable(self.opened(init._O_RDWR | init._O_CLOEXEC)))
+        self.assertFalse(os.get_inheritable(self.opened(init._NULL_FLAGS)))
+
+    def test_production_port_dup2_leaves_the_target_inheritable_even_onto_itself(self):
+        same = self.opened(init._NULL_FLAGS)
+        self.assertFalse(os.get_inheritable(same))
+        self.port.dup2(same, same)
+        self.assertTrue(os.get_inheritable(same))
+        source, target = self.opened(init._NULL_FLAGS), self.opened(init._NULL_FLAGS)
+        self.port.dup2(source, target)
+        self.assertTrue(os.get_inheritable(target))
+        self.assertFalse(os.get_inheritable(source))
 
 
 if __name__ == '__main__':

@@ -1447,7 +1447,7 @@ INIT_IFRU_BYTES = 24
 INIT_POLICY_LITERALS = {
     '_STDIO_DESCRIPTORS': ((0, 1, 2), 'R13: linux-6.8/init/main.c:1507-1520 console_on_rootfs installs /dev/console '
                                       'as descriptors 0, 1 and 2 of PID 1; init step 1 points each at /dev/null'),
-    '_DIRECTORY_MODE': (0o755, 'contract S6 step 5: /run/acceptance and the crash tmpfs mount point are 0755 '
+    '_DIRECTORY_MODE': (0o755, 'contract S6 steps 5 and 6: /run/acceptance and the crash tmpfs mount point are 0755 '
                                'root-owned directories, like the view skeleton establish_views makes'),
     '_PROTOCOL_DEFAULT': (0, 'socket(2) protocol 0: the default datagram protocol of the one AF_INET socket'),
     '_RAW_VMIN': (1, 'termios(3) cfmakeraw sets c_cc[VMIN] = 1: a read returns as soon as one byte is available'),

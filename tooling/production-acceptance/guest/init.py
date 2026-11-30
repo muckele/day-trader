@@ -22,13 +22,16 @@ main(syscalls) runs ten steps in this fixed order, each through the port it is g
 Choices the steps carry:
 - nr_inodes=4096 on both tmpfs mounts is storage.NATIVE_TMPFS_INODES (ruling S2-R21): the kernel default depends on
   RAM (mm/shmem.c:140-146), and the native storage policy requires the run and crash limits to equal it.
-- The crash tmpfs root is 0700, the one directory mode storage admits for a scope root and the mode of each role's
-  crash directory that establish_views makes on it and binds into the role's view. Only uid 0 touches the tmpfs root
-  itself (establish_views, check_appliance and the view cleanup); no role's view reaches it (C10-64).
+- The crash tmpfs root is 0700, the same mode storage admits for each role's crash root, the directory
+  establish_views makes on it and binds into the role's view. Storage never admits the tmpfs root itself and no code
+  checks its mode: only uid 0 touches it (establish_views, check_appliance and the view cleanup), no role's view
+  reaches it, and only M03 records it (C10-64).
 - /dev/hvc0 stays open across the exec. hvc registers TTY_DRIVER_RESET_TERMIOS (drivers/tty/hvc/hvc_console.c:
   1021-1022): once its last descriptor closes the raw termios is not saved (drivers/tty/tty_io.c:1483-1484) and the
   next open starts from tty_std_termios again (:1261-1262), echo and ISIG included. So it is opened without O_CLOEXEC
   and never closed: the bootstrap starts with it as descriptor 3. O_NOCTTY: it never becomes a controlling terminal.
+  The production port honours O_CLOEXEC exactly (os.open always returns a non-inheritable descriptor, PEP 446, so
+  it sets the inheritable flag from the flags passed) and leaves every dup2 target inheritable (ruling S2-R35).
 - IFF_UP alone is lo's read-modify-write value: loopback_setup gives lo only IFF_LOOPBACK (drivers/net/loopback.c:175),
   a volatile flag __dev_change_flags keeps (net/core/dev.c:8622-8626; include/uapi/linux/if.h:136-137).
 
@@ -76,7 +79,7 @@ _IFREQ = '<16sh22x'
 
 # Kernel behaviour (R13) and init policy.
 _STDIO_DESCRIPTORS = (0, 1, 2)  # the console's descriptors (init/main.c:1507-1520)
-_DIRECTORY_MODE = 0o755  # contract S6 step 5
+_DIRECTORY_MODE = 0o755  # contract S6 steps 5 and 6
 _PROTOCOL_DEFAULT = 0
 _RAW_VMIN = 1  # cfmakeraw: a read returns after one byte
 _RAW_VTIME = 0  # cfmakeraw: no inter-byte timer
@@ -140,10 +143,11 @@ def _raw(attributes):
 
 
 def _power_off(syscalls):
-    """reboot(LINUX_REBOOT_CMD_POWER_OFF), which does not return (kernel/reboot.c:769-771); if it fails, park."""
+    """reboot(LINUX_REBOOT_CMD_POWER_OFF), which does not return (kernel/reboot.c:769-771); if it fails or anything
+    interrupts it, park: PID 1 never exits (kernel/exit.c:839-841)."""
     try:
         syscalls.reboot(_LINUX_REBOOT_CMD_POWER_OFF)
-    except Exception:
+    except BaseException:
         pass
     syscalls.park()
 
@@ -174,7 +178,9 @@ def _entry(make_calls):
 class LinuxInitCalls:
     """The production port: the pinned Python's os, termios, fcntl and select, and libc's syscall(2) through ctypes for
     mount(2), socket(2) and reboot(2), which Python does not wrap (socket(2) raw, so no Python socket object exists).
-    Building it opens nothing; each method is one call and raises on failure."""
+    Building it opens nothing; each method raises on failure. Descriptor contract (ruling S2-R35): open honours
+    O_CLOEXEC exactly, although os.open always makes the descriptor non-inheritable (PEP 446); a dup2 target is
+    inheritable, dup2(fd, fd) included, which os.dup2 leaves unchanged."""
 
     def __init__(self):
         import ctypes, fcntl, os, select, termios
@@ -193,10 +199,13 @@ class LinuxInitCalls:
         return result
 
     def open(self, path, flags):
-        return self._os.open(path, flags)
+        fd = self._os.open(path, flags)
+        self._os.set_inheritable(fd, not flags & _O_CLOEXEC)
+        return fd
 
     def dup2(self, fd, target):
         self._os.dup2(fd, target)
+        self._os.set_inheritable(target, True)
 
     def close(self, fd):
         self._os.close(fd)
