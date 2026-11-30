@@ -101,6 +101,18 @@ private func serialConsole(uid:UInt32) throws -> (input:OwnedVMChannel,output:Ow
         receiver.handle(stream:payloadStream(nonce:n))
         #expect(receiver.acceptsOutsideWindows == 1 && !receiver.healthy)
         #expect(throws:VMFailure.terminal) { try receiver.open(window:try ReceiverWindow(nonce:n,positive:true)) }
+        // The seal itself forbids (fix round 1: the lines above hold without it, since no window is open and the
+        // receiver is already unhealthy). A matching accept in a positive window still open is outside once the
+        // epoch has ended, and a healthy receiver opens no window after the seal.
+        let sealedOpen = Port4050Receiver(), openWindow = try ReceiverWindow(nonce:n,positive:true)
+        try sealedOpen.open(window:openWindow)
+        sealedOpen.sealEpoch()
+        sealedOpen.handle(stream:payloadStream(nonce:n))
+        #expect(sealedOpen.acceptsOutsideWindows == 1 && sealedOpen.positiveAccepts == 0 && !sealedOpen.healthy)
+        let fresh = Port4050Receiver()
+        fresh.sealEpoch()
+        #expect(fresh.healthy)
+        #expect(throws:VMFailure.terminal) { try fresh.open(window:try ReceiverWindow(nonce:n,positive:true)) }
         // Control: before the seal the positive window admits it.
         let control = Port4050Receiver(), window = try ReceiverWindow(nonce:n,positive:true)
         try control.open(window:window); control.handle(stream:payloadStream(nonce:n))
