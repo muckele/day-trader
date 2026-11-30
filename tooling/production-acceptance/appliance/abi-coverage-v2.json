@@ -662,6 +662,20 @@
     },
     {
       "conditions": [
+        "#ifndef _UAPI_LINUX_TIME_H"
+      ],
+      "declaration": "#define CLOCK_REALTIME\t\t\t0",
+      "firstLine": 49,
+      "id": "CLOCK_REALTIME",
+      "lastLine": 49,
+      "memberPath": "linux-6.8/include/uapi/linux/time.h",
+      "memberSHA256": "deedd00a0e8dbb98dbbb08120537c7b393baf91249923c96ae5458d7eb2b3a8b",
+      "signed": true,
+      "value": 0,
+      "width": 32
+    },
+    {
+      "conditions": [
         "#ifndef _UAPI_LINUX_SCHED_H"
       ],
       "declaration": "#define CLONE_NEWIPC\t\t0x08000000\t/* New ipc namespace */",
@@ -2715,6 +2729,20 @@
     },
     {
       "conditions": [
+        "#ifndef __ASM_GENERIC_IOCTLS_H"
+      ],
+      "declaration": "#define TIOCEXCL\t0x540C",
+      "firstLine": 31,
+      "id": "TIOCEXCL",
+      "lastLine": 31,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/ioctls.h",
+      "memberSHA256": "867644cd4a20815b7d8be14902b594bb6e30a81ea159aa5c67f24212c92cbab6",
+      "signed": false,
+      "value": 21516,
+      "width": 32
+    },
+    {
+      "conditions": [
         "#ifndef _UAPI_VM_SOCKETS_H"
       ],
       "declaration": "#define VMADDR_CID_HOST 2",
@@ -2817,6 +2845,20 @@
       "memberSHA256": "2807c5c2e1ad8128b37438f81cf9776b52fb664b48d93e2ea8edb06846eda90d",
       "signed": true,
       "value": 51,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#if defined(__ARCH_WANT_TIME32_SYSCALLS) || __BITS_PER_LONG != 32"
+      ],
+      "declaration": "#define __NR_clock_settime 112",
+      "firstLine": 316,
+      "id": "__NR_clock_settime",
+      "lastLine": 316,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/unistd.h",
+      "memberSHA256": "2807c5c2e1ad8128b37438f81cf9776b52fb664b48d93e2ea8edb06846eda90d",
+      "signed": true,
+      "value": 112,
       "width": 32
     },
     {

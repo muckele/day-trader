@@ -262,4 +262,7 @@ ORACLES = {
     'IEXTEN': 32768,  # linux-6.8/include/uapi/asm-generic/termbits.h:141 #define IEXTEN 0x08000 (= 32768)
     'VMIN': 6,  # linux-6.8/include/uapi/asm-generic/termbits.h:48 #define VMIN 6 (c_cc index)
     'VTIME': 5,  # linux-6.8/include/uapi/asm-generic/termbits.h:47 #define VTIME 5 (c_cc index)
+    'TIOCEXCL': 0x540C,  # linux-6.8/include/uapi/asm-generic/ioctls.h:31 #define TIOCEXCL 0x540C (= 21516); inside #ifndef __ASM_GENERIC_IOCTLS_H (:2); arm64 has no uapi/asm/ioctls.h, so asm-generic applies
+    'CLOCK_REALTIME': 0,  # linux-6.8/include/uapi/linux/time.h:49 #define CLOCK_REALTIME 0; inside #ifndef _UAPI_LINUX_TIME_H (:2); no arm64 override
+    '__NR_clock_settime': 112,  # linux-6.8/include/uapi/asm-generic/unistd.h:316 #define __NR_clock_settime 112; inside #if defined(__ARCH_WANT_TIME32_SYSCALLS) || __BITS_PER_LONG != 32 (:315), true on arm64 (64-bit, and uapi/asm/unistd.h defines __ARCH_WANT_TIME32_SYSCALLS); no arm64 override
 }

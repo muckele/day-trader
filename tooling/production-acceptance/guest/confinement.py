@@ -2624,5 +2624,12 @@ class OfflineKernelPort(_KernelPortCore):
 
 
 if __name__ == '__main__':
-    # Import/CLI cannot fall back to the macOS host or manufacture runtime proof.
-    raise SystemExit(78)
+    # Ruling Q6 (Stage 2 Task 12): this __main__ instance is never used. It only loads bootstrap_entry.py by path
+    # and calls main(argv); every module there is topology's own (topology._CONFINEMENT). Off the guest, or with
+    # any other argv, main exits 78 with no effect: the CLI cannot fall back to the macOS host or manufacture proof.
+    _entry_spec = importlib.util.spec_from_file_location(
+        '_acceptance_bootstrap_entry', pathlib.Path(__file__).resolve().with_name('bootstrap_entry.py'))
+    _entry = importlib.util.module_from_spec(_entry_spec)
+    sys.modules[_entry_spec.name] = _entry
+    _entry_spec.loader.exec_module(_entry)
+    raise SystemExit(_entry.main(sys.argv[1:]))

@@ -2507,6 +2507,36 @@
       "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
       "signed": true,
       "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_IOCTLS_H"
+      ],
+      "id": "TIOCEXCL",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/ioctls.h",
+      "signed": false,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_TIME_H"
+      ],
+      "id": "CLOCK_REALTIME",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/time.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#if defined(__ARCH_WANT_TIME32_SYSCALLS) || __BITS_PER_LONG != 32"
+      ],
+      "id": "__NR_clock_settime",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/unistd.h",
+      "signed": true,
+      "width": 32
     }
   ],
   "version": 1

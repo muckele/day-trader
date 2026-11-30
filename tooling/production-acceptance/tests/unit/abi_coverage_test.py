@@ -30,7 +30,7 @@ ARCHIVE = Path('/Users/Matt/day-trader-references/m4-linux-aarch64-offline-repai
 ARCHIVE_SHA = 'c969dea4e8bb6be991bbf7c010ba0e0a5643a3a8d8fb0a2aaa053406f1e965f3'
 INVENTORY = ROOT / 'appliance/abi-inventory.json'
 COVERAGE_V2 = ROOT / 'appliance/abi-coverage-v2.json'
-COVERAGE_V2_SHA = 'd78f041c5d584a4fa7ef9b4a39c17f1053db523d509843b0832ca1221168ce72'
+COVERAGE_V2_SHA = '272d58b469dda430bad8411c983b3d9cbbd8f063738cdfa04d1e7eb5f21071e7'
 EVENT_REFERENCE = ROOT / 'appliance/bootstrap-event-reference.json'
 EVENT_REFERENCE_SHA = 'a2e1be5762976e07f270c6646ce5e4d94c48efcc2c78dacaf29ed3e32471be7d'
 # Stage 2 Task 2: the event reference v2 (contract S3), one of its five digest pins.
@@ -280,6 +280,12 @@ PROBE_FIXTURES_PATH = ROOT / 'tests/guest' / PROBE_FIXTURES_FILE
 # guest/init.py is a named module constant (INIT_ABI_CONSTANTS and the tables after it), and each of its syscall sites
 # (mount, socket, reboot) passes named arguments only (INIT_SITE_ARGUMENTS).
 INIT_FILE = 'init.py'
+# Stage 2 Task 12 (scan X1; contract S6, S7): the serial records and the trusted bootstrap entry join GUEST_MODULES.
+# serial_frames.py holds no Linux value (SERIAL_FRAMES_* bind its protocol values and bodies); every Linux value of
+# bootstrap_entry.py is a named module constant (BOOTSTRAP_ABI_CONSTANTS and the tables after it), and each of its
+# syscall sites (clock_settime, reboot) passes named arguments only (BOOTSTRAP_SITE_ARGUMENTS).
+SERIAL_FRAMES_FILE = 'serial_frames.py'
+BOOTSTRAP_FILE = 'bootstrap_entry.py'
 _conf_spec = importlib.util.spec_from_file_location('abi_coverage_confinement', GUEST / 'confinement.py')
 confinement = importlib.util.module_from_spec(_conf_spec)
 sys.modules[_conf_spec.name] = confinement
@@ -358,6 +364,7 @@ SYSCALL_SITES = {
     '__NR_bind': frozenset({EVENT_PORT_FILE, PROBE_FIXTURES_FILE}),
     '__NR_capset': frozenset({'confinement.py', PROBE_FILE}),
     '__NR_chroot': frozenset({PROBE_FILE}),
+    '__NR_clock_settime': frozenset({BOOTSTRAP_FILE}),
     '__NR_close_range': frozenset({'confinement.py', PROBE_FILE, PROBE_FIXTURES_FILE}),
     '__NR_connect': frozenset({PROBE_FILE, PROBE_FIXTURES_FILE}),
     '__NR_fchmodat2': frozenset({STORAGE_FILE}),
@@ -377,7 +384,7 @@ SYSCALL_SITES = {
     '__NR_process_vm_readv': frozenset({PROBE_FILE}),
     '__NR_process_vm_writev': frozenset({PROBE_FILE}),
     '__NR_ptrace': frozenset({PROBE_FILE}),
-    '__NR_reboot': frozenset({INIT_FILE}),
+    '__NR_reboot': frozenset({INIT_FILE, BOOTSTRAP_FILE}),
     '__NR_recvmsg': frozenset({PROBE_FILE, EVENT_PORT_FILE}),
     '__NR_seccomp': frozenset({'confinement.py', PROBE_FILE, PROBE_FIXTURES_FILE}),
     '__NR_sendto': frozenset({PROBE_FILE, EVENT_PORT_FILE}),
@@ -647,12 +654,17 @@ SITE_ARGS = {
     (INIT_FILE, 'LinuxInitCalls.mount', 0): ('__NR_mount', {}),
     (INIT_FILE, 'LinuxInitCalls.socket', 0): ('__NR_socket', {}),
     (INIT_FILE, 'LinuxInitCalls.reboot', 0): ('__NR_reboot', {}),
+    # guest/bootstrap_entry.py (Stage 2 Task 12, scan X1; contract S6, S7): the production port's two raw syscalls,
+    # named arguments only (BOOTSTRAP_SITE_ARGUMENTS): the guest clock from INIT's hostWallMs, and the power-off.
+    (BOOTSTRAP_FILE, 'LinuxBootstrapCalls.clock_settime', 0): ('__NR_clock_settime', {}),
+    (BOOTSTRAP_FILE, 'LinuxBootstrapCalls.reboot', 0): ('__NR_reboot', {}),
 }
 # SYSCALL_SITES is derived from the per-site table (nr symbol -> files); the test also checks it against the AST.
 
 # Ruling R14: the rest of the guest Python modules. Every table below is exact: the code sites it describes must be
 # exactly the ones the test finds, located by file, enclosing qualname and ordinal, never by line number.
-GUEST_MODULES = ('confinement.py', 'event_port.py', INIT_FILE, 'intake.py', 'protocol.py', 'proxy.py', 'storage.py',
+GUEST_MODULES = (BOOTSTRAP_FILE, 'confinement.py', 'event_port.py', INIT_FILE, 'intake.py', 'protocol.py', 'proxy.py',
+                 SERIAL_FRAMES_FILE, 'storage.py',
                  'topology.py')
 
 # Syscalls the audit rule watches, in the order of topology.py _fixed_audit_rule and of the _audit_record check.
@@ -1505,6 +1517,163 @@ INIT_BODY_INTS = {
 INIT_FORBIDDEN_PREFIXES = ('AUDIT_', 'NETLINK_', 'NLM', 'SECCOMP_', 'PR_', 'AF_NETLINK', 'RTM', '__NR_seccomp',
                            '__NR_prctl', '__NR_sendto', '__NR_bind')
 
+# Stage 2 Task 12 (contract S6, S7; scan X1): guest/bootstrap_entry.py, the trusted bootstrap entry (PID 1 after the
+# init). Every module-level name is exactly one entry of these tables; an ABI constant is the OR of its coverage v2
+# symbols, in source order.
+BOOTSTRAP_ABI_CONSTANTS = {
+    '_O_RDONLY': ('O_RDONLY',), '_O_NOFOLLOW': ('O_NOFOLLOW',), '_O_CLOEXEC': ('O_CLOEXEC',),
+    '_TIOCEXCL': ('TIOCEXCL',), '_TCSAFLUSH': ('TCSAFLUSH',), '_CLOCK_REALTIME': ('CLOCK_REALTIME',),
+    '_LINUX_REBOOT_MAGIC1': ('LINUX_REBOOT_MAGIC1',), '_LINUX_REBOOT_MAGIC2': ('LINUX_REBOOT_MAGIC2',),
+    '_LINUX_REBOOT_CMD_POWER_OFF': ('LINUX_REBOOT_CMD_POWER_OFF',),
+}
+# R13 layout literal (LP64 AArch64): module constant -> (literal, bytes, justification).
+BOOTSTRAP_LAYOUT_LITERALS = {
+    '_TIMESPEC': ('<qq', 16, 'linux-6.8/include/uapi/linux/time_types.h:7-10 struct __kernel_timespec: '
+                             '__kernel_time64_t tv_sec (long long, include/uapi/asm-generic/posix_types.h:93) then '
+                             'long long tv_nsec, two 8-byte words and no padding; clock_settime takes it on arm64 '
+                             '(kernel/time/posix-timers.c:1113-1114) and get_timespec64 copies sizeof(struct '
+                             '__kernel_timespec) bytes (kernel/time/time.c:871-881)'),
+}
+# The descriptor plan and bootstrap policy: name -> (value, justification); a value may be a tuple of ints.
+BOOTSTRAP_POLICY_LITERALS = {
+    '_STDIO_DESCRIPTORS': ((0, 1, 2), 'contract S6 init step 1 and ruling S2-R34: the init hands over FD0, FD1 and '
+                                      'FD2 on /dev/null; the bootstrap checks each before READY'),
+    '_SERIAL_FD': (3, 'ruling S2-R34: the init keeps /dev/hvc0 open across the exec as the bootstrap\'s FD3, the '
+                      'serial channel the bootstrap consumes without reopening hvc0'),
+    '_HELD_FD': (4, 'Task 3 carry m2: the bootstrap holds FD4 on /dev/null, so the event owner\'s six owned '
+                    'descriptors land in 5..4095 (topology BootstrapEventOwner._install)'),
+    '_ROLE_COMMAND_FD': (3, 'confinement.role_fds: a role\'s command pipe is FD3; the proxy policy\'s handoff check '
+                            'admits exactly PROXY, its uid, FD3 and FD4'),
+    '_ROLE_RESULT_FD': (4, 'confinement.role_fds: a role\'s result pipe is FD4, the second descriptor the proxy '
+                           'policy\'s handoff check admits'),
+    '_MS_PER_SECOND': (1000, 'unit conversion: hostWallMs milliseconds to struct timespec seconds'),
+    '_NS_PER_MS': (1000000, 'unit conversion: the remaining milliseconds to struct timespec nanoseconds'),
+    '_HOST_RECORD_WAIT_MS': (10000, 'contract S7: the guest bounds each wait for a host record (INIT, a CHALLENGE, '
+                                    'STOP) at five of S13\'s 2000 ms check intervals'),
+    '_STOP_CLEANUP_MS': (60000, 'C1/E7: the cleanup budget\'s one 60000 ms end, the largest cap stop_owned accepts '
+                                '(BootstrapComposition.stop_owned, 0..60000)'),
+    '_SMALL_FILE_LIMIT': (65536, 'read bound of build-epoch.json and /proc/1/task/<tid>/children, as '
+                                 'LinuxBindings.read_file\'s default limit'),
+    '_SCHEMA_LIMIT': (1048576, 'read bound of the shipped appliance/manifest.schema.json (scan X38), well above its '
+                               'size; the document is parsed strictly'),
+    '_PROTOCOL_VERSION': (1, 'contract S7: every bootstrap record body and INIT carry version 1'),
+    '_EXIT_STOPPED': (0, 'main returns only when the port\'s park returns (offline tests): 0 after a clean STOPPED run'),
+    '_EXIT_UNAVAILABLE': (78, 'the bootstrap CLI\'s unavailable exit, kept from confinement.py\'s former __main__: off '
+                              'the guest or with another argv it exits 78 with no effect'),
+    '_SAFE_INTEGER': (9007199254740991, 'JSON safe-integer bound (2**53 - 1) of the M1 codec and the serial records'),
+}
+# The remaining module names, each exactly this expression (unparsed); none holds an int constant.
+BOOTSTRAP_STRUCTURAL = {
+    '_HERE': 'pathlib.Path(__file__).resolve()',
+    '_DEV_NULL': "'/dev/null'",
+    '_NULL_FLAGS': '_O_RDONLY | _O_CLOEXEC | _O_NOFOLLOW',
+    '_READ_FLAGS': '_O_RDONLY | _O_CLOEXEC | _O_NOFOLLOW',
+    '_BUILD_EPOCH': "str(_HERE.with_name('build-epoch.json'))",
+    '_TOOLING': '_HERE.parent.parent',
+    '_MANIFEST_SCHEMA': "str(_TOOLING / 'appliance/manifest.schema.json')",
+    '_TOPOLOGY': "_HERE.with_name('topology.py')",
+    '_PROBE_FIXTURES': "_TOOLING / 'tests/guest/probe_fixtures.py'",
+    '_PID1_TASKS': "'/proc/1/task'",
+    '_BOOTSTRAP_ARGV': "('bootstrap',)",
+    '_MODES': "('GATE', 'MEASURE')",
+    '_PROFILE': "'NETWORKLESS_V1'",
+    '_INIT_KEYS': ("frozenset(('version', 'mode', 'profile', 'capabilityHex', 'binding', 'bootstrapComposition', "
+                   "'runtimeIdentity', 'proxyPolicy', 'receiverInventory', 'programPins', 'hostWallMs'))"),
+    '_RUNTIME_KEYS': "frozenset(('libcPath', 'libcSHA256', 'imageSHA256'))",
+    '_PROXY_KEYS': ("frozenset(('origins', 'firstSequence', 'aggregateBytes', 'idleTimeoutMs', 'runTimeoutMs', "
+                    "'runtimeIdentity'))"),
+    '_ORIGIN_NAMES': "('FRONTEND', 'BACKEND')",
+    '_EPOCH_ROW': "('operation', 'attempted', 'denied', 'receiverDelta', 'basis', 'receiverBasis')",
+    '_PROBE_RESULT_KEYS': "('operation', 'basis', 'denied')",
+    '_ORIGIN_SCHEME': "'https://'",
+    '_HEX64': "re.compile('[0-9a-f]{64}')",
+    '_HEX32': "re.compile('[0-9a-f]{32}')",
+    '_DECIMAL': "re.compile('[1-9][0-9]{0,9}')",
+    '_CODE': "re.compile('[A-Z][A-Z0-9_]{0,63}')",
+    'frames': "_load('_acceptance_bootstrap_serial_frames', _HERE.with_name('serial_frames.py'))",
+}
+# Module imports (an ImportFrom lists its names); the production port imports its stdlib modules when it is built.
+BOOTSTRAP_IMPORTS = ('dataclass', 'field', 'replace', 'importlib.util', 'json', 'pathlib', 're', 'struct', 'sys')
+BOOTSTRAP_FUNCTION_IMPORTS = {'_park_without_port': ('select',), 'main': ('os',),
+                              'LinuxBootstrapCalls.__init__': ('ctypes', 'fcntl', 'os', 'select', 'stat', 'termios',
+                                                               'time')}
+# Each syscall site's argument list after the number, exactly (unparsed), in SITE_ARGS order.
+BOOTSTRAP_SITE_ARGUMENTS = {
+    (BOOTSTRAP_FILE, 'LinuxBootstrapCalls.clock_settime', 0): ('_CLOCK_REALTIME', 'timespec'),
+    (BOOTSTRAP_FILE, 'LinuxBootstrapCalls.reboot', 0): ('_LINUX_REBOOT_MAGIC1', '_LINUX_REBOOT_MAGIC2', 'command',
+                                                        'None'),
+}
+# Every port call (calls.<method>(...) or self.calls.<method>(...)) of the functions that hand a Linux value to the
+# port, in source order, with its arguments unparsed: TIOCEXCL and TCSAFLUSH reach FD3, the /dev/null flags the one
+# open, hostWallMs the clock, POWER_OFF the one reboot.
+BOOTSTRAP_PORT_CALLS = {
+    'Bootstrap._descriptors': [('is_null', ('fd',)), ('fd_open', ('_HELD_FD',)), ('open', ('_DEV_NULL', '_NULL_FLAGS'))],
+    'Bootstrap._serial': [('ioctl', ('_SERIAL_FD', '_TIOCEXCL')),
+                          ('tcsetattr', ('_SERIAL_FD', '_TCSAFLUSH', 'calls.tcgetattr(_SERIAL_FD)')),
+                          ('tcgetattr', ('_SERIAL_FD',)), ('set_blocking', ('_SERIAL_FD', 'False')),
+                          ('set_inheritable', ('_SERIAL_FD', 'False'))],
+    'Bootstrap._set_clock': [('clock_settime', ('init.host_wall_ms',))],
+    '_power_off': [('reboot', ('_LINUX_REBOOT_CMD_POWER_OFF',)), ('park', ())],
+}
+# The int constants inside each function body (innermost qualname), in source order, exactly, apart from each syscall
+# site's number (SITE_ARGS); none is a Linux value.
+BOOTSTRAP_BODY_INTS = {
+    '_code': [0, 1, 0],                         # args[0] when there is exactly one argument
+    'Bootstrap.__init__': [0],                  # current_checks starts at 0
+    'Bootstrap._read_init': [0],                # hostWallMs >= 0
+    'Bootstrap._build_epoch_ms': [0],           # buildEpochMs > 0
+    'Bootstrap._set_clock': [0],                # the (wall, monotonic) sample's wall half
+    'Bootstrap._authenticate_composition': [1, 0],  # exactly one enum position matches; that position
+    'Bootstrap._next_host_record': [0],         # time left > 0
+    'Bootstrap._gate': [1],                     # one more answered current check
+    'Bootstrap._session': [0],                  # the sample's wall half (M01)
+    'Bootstrap._final_code': [1],               # STOPPED only at generation 1
+    'main': [1],                                # PID 1
+    'LinuxBootstrapCalls.syscall': [0],         # libc syscall(2) returns -1 with errno set on failure
+    'LinuxBootstrapCalls.read_file': [1],       # one byte past the limit proves it exceeded
+}
+# The bootstrap names no audit, netlink, seccomp or prctl value and never forks or execs (global constraint: no fork
+# after install; the bootstrap is the registered audit receiver).
+BOOTSTRAP_FORBIDDEN_PREFIXES = INIT_FORBIDDEN_PREFIXES
+BOOTSTRAP_FORBIDDEN_CALLS = ('fork', 'forkpty', 'execv', 'execve', 'execvp', 'posix_spawn', 'spawnv', 'system',
+                             'popen', 'Popen', 'clone')
+
+# Stage 2 Task 12 (contract S7): guest/serial_frames.py holds no Linux value. Its protocol values, each cited to S7.
+SERIAL_FRAMES_PROTOCOL_LITERALS = {
+    'HEADER_BYTES': (9, 'contract S7: the 4-byte magic AB2S, one kind byte and a 4-byte big-endian length'),
+    'RECORD_LIMIT': (131072, 'contract S7: a body is 1..131072 bytes, the handoff limit (BOOTSTRAP_HANDOFF_LIMIT)'),
+    'WRITE_LIMIT_MS': (2000, 'contract S7: a whole record is written within 2000 ms of the write\'s start'),
+    'SAFE_INTEGER': (9007199254740991, 'JSON safe-integer bound (2**53 - 1) of the M1 codec, shared with Swift'),
+    'POLL_SLICE_MS': (50, 'one poll slice: a waiting caller looks at other state (a latched terminal) between slices'),
+    'READ_CHUNK': (65536, 'the largest single read of the serial channel'),
+    'GUEST_KINDS': ({'READY': 0x80, 'RECEIVER_REQUEST': 0x81, 'HANDOFF': 0x82, 'MEASUREMENT': 0x83, 'TERMINAL': 0x84,
+                     'PROBE_RESULTS': 0x85}, 'contract S7 guest kinds; 0x85 PROBE_RESULTS is the record scan X15 allows'),
+    'HOST_KINDS': ({'INIT': 0x01, 'CHALLENGE': 0x02, 'RECEIVER_REPLY': 0x03, 'STOP': 0x04}, 'contract S7 host kinds'),
+}
+SERIAL_FRAMES_STRUCTURAL = {
+    'MAGIC': "b'AB2S'",
+    'HEADER': "'>4sBI'",
+    'READY': "GUEST_KINDS['READY']", 'RECEIVER_REQUEST': "GUEST_KINDS['RECEIVER_REQUEST']",
+    'HANDOFF': "GUEST_KINDS['HANDOFF']", 'MEASUREMENT': "GUEST_KINDS['MEASUREMENT']",
+    'TERMINAL': "GUEST_KINDS['TERMINAL']", 'PROBE_RESULTS': "GUEST_KINDS['PROBE_RESULTS']",
+    'INIT': "HOST_KINDS['INIT']", 'CHALLENGE': "HOST_KINDS['CHALLENGE']",
+    'RECEIVER_REPLY': "HOST_KINDS['RECEIVER_REPLY']", 'STOP': "HOST_KINDS['STOP']",
+    'ALL_KINDS': 'frozenset(GUEST_KINDS.values()) | frozenset(HOST_KINDS.values())',
+}
+SERIAL_FRAMES_IMPORTS = ('json', 'struct', 'threading', 'MappingProxyType')
+SERIAL_FRAMES_FUNCTION_IMPORTS = {'OsSerialIO.__init__': ('os', 'select')}
+SERIAL_FRAMES_BODY_INTS = {
+    '_integer': [10],                           # decimal digits
+    'body_value': [0],                          # a body is 1.. bytes
+    '_header': [0],                             # a length is 1..
+    '_now': [2, 1, 0, 1, 1],                    # a (wall, monotonic) pair; its monotonic half, >= 0
+    '_bound': [0],                              # a positive bound
+    'write_record': [0, 0, 0],                  # bytes sent so far; time left; a write's count
+    'RecordReader.ready': [0],                  # a non-negative poll timeout
+    'RecordReader._exact': [0],                 # time left
+    'RecordTransport.exchange': [0, 1],         # time left; the reply's body
+}
+
 
 def _coverage():
     data = json.loads(COVERAGE_V2.read_bytes())
@@ -1644,7 +1813,8 @@ class CodeBindingTests(unittest.TestCase):
         cls.nr_by_value = {v: k for k, v in V.items() if k.startswith('__NR_')}
         assert len(cls.nr_by_value) == sum(1 for k in V if k.startswith('__NR_'))
         cls.trees = {name: ast.parse((GUEST / name).read_text())
-                     for name in ('confinement.py', 'topology.py', EVENT_PORT_FILE, STORAGE_FILE, INIT_FILE)}
+                     for name in ('confinement.py', 'topology.py', EVENT_PORT_FILE, STORAGE_FILE, INIT_FILE,
+                                  BOOTSTRAP_FILE, SERIAL_FRAMES_FILE)}
         cls.trees[PROBE_FILE] = ast.parse(PROBE_PATH.read_text())
         cls.trees[PROBE_FIXTURES_FILE] = ast.parse(PROBE_FIXTURES_PATH.read_text())
         cls.scoped = {name: _scoped_nodes(ast.parse((GUEST / name).read_text())) for name in GUEST_MODULES}
@@ -2140,10 +2310,10 @@ class CodeBindingTests(unittest.TestCase):
                 used.setdefault(self.nr_by_value[first.value], set()).add(fname)
             else:
                 opaque.append((fname, ast.unparse(call.func)))
-        # the non-literal sites are the libc trampolines (confinement's and, Stage 2 Task 11, the init port's) and the
-        # probe context's trampoline, which receive the number as a parameter
+        # the non-literal sites are the libc trampolines (confinement's and, Stage 2 Tasks 11 and 12, the init and
+        # bootstrap ports') and the probe context's trampoline, which receive the number as a parameter
         self.assertEqual(opaque, [('confinement.py', 'self._libc.syscall'), (INIT_FILE, 'self._libc.syscall'),
-                                  (PROBE_FILE, 'self.port.b.syscall')])
+                                  (BOOTSTRAP_FILE, 'self._libc.syscall'), (PROBE_FILE, 'self.port.b.syscall')])
         self.assertEqual({k: frozenset(v) for k, v in used.items()}, SYSCALL_SITES)
 
     def site_table(self):
@@ -3482,6 +3652,162 @@ class CodeBindingTests(unittest.TestCase):
         argv = ast.literal_eval(INIT_STRUCTURAL['_BOOTSTRAP_ARGV'].replace('_PYTHON', repr(confinement.PYTHON)))
         self.assertEqual(argv[0], confinement.PYTHON)
         self.assertEqual(ast.literal_eval(INIT_STRUCTURAL['_PYTHON']), confinement.PYTHON)
+
+    # --- Stage 2 Task 12: the serial records and the bootstrap entry join GUEST_MODULES (scan X1; contract S6, S7) --
+    def module_values(self, fname):
+        """name -> value node of every module-level assignment in FNAME; a name bound twice fails."""
+        found = {}
+        for node in self.nodes(fname, '<module>', ast.Assign):
+            self.assertEqual(len(node.targets), 1, ast.unparse(node))
+            self.assertIsInstance(node.targets[0], ast.Name, ast.unparse(node))
+            self.assertNotIn(node.targets[0].id, found, node.targets[0].id)
+            found[node.targets[0].id] = node.value
+        return found
+
+    def body_ints(self, fname):
+        """{qualname: [int constants in source order]} of FNAME's function bodies, apart from syscall numbers."""
+        tree = next(node for qual, node in self.scoped[fname] if isinstance(node, ast.Module))
+        numbers = {id(call.args[0]) for call in _syscall_calls(tree) if call.args}
+        found = {}
+        for qual, node in self.scoped[fname]:
+            if (qual != '<module>' and isinstance(node, ast.Constant) and type(node.value) is int
+                    and id(node) not in numbers):
+                found.setdefault(qual, []).append(node)
+        return {qual: [n.value for n in _source_order(nodes)] for qual, nodes in found.items()}
+
+    def imports_of(self, fname):
+        """(module-level imported names, {qualname: names imported inside it})."""
+        module = tuple(alias.name for node in self.nodes(fname, '<module>', (ast.Import, ast.ImportFrom))
+                       for alias in node.names)
+        inner = {}
+        for qual, node in self.scoped[fname]:
+            if qual != '<module>' and isinstance(node, (ast.Import, ast.ImportFrom)):
+                self.assertIsInstance(node, ast.Import, qual)
+                inner[qual] = inner.get(qual, ()) + tuple(alias.name for alias in node.names)
+        return module, inner
+
+    def module_ints_outside_assignments(self, fname, values):
+        assigned = {id(n) for value in values.values() for n in ast.walk(value)}
+        return [n.value for q, n in self.scoped[fname] if q == '<module>' and isinstance(n, ast.Constant)
+                and type(n.value) is int and id(n) not in assigned]
+
+    def test_bootstrap_syscall_sites_use_covered_numbers_and_named_arguments(self):
+        """Each syscall(...) site of guest/bootstrap_entry.py is a SITE_ARGS row with a covered literal number, no int
+        literal argument, no nested int constant, no keyword and exactly its BOOTSTRAP_SITE_ARGUMENTS list; the
+        bootstrap's raw syscalls are exactly clock_settime and reboot."""
+        found = {key: call for key, (call, _) in self.site_table().items() if key[0] == BOOTSTRAP_FILE}
+        rows = {key for key in SITE_ARGS if key[0] == BOOTSTRAP_FILE}
+        self.assertEqual(set(found), rows)
+        self.assertEqual(set(BOOTSTRAP_SITE_ARGUMENTS), rows)
+        opaque = [ast.unparse(call.func) for call in _syscall_calls(self.trees[BOOTSTRAP_FILE])
+                  if not (call.args and isinstance(call.args[0], ast.Constant) and type(call.args[0].value) is int)]
+        self.assertEqual(opaque, ['self._libc.syscall'])
+        for key, call in found.items():
+            with self.subTest(site=key):
+                self.assertEqual(SITE_ARGS[key][1:], ({},))
+                self.assertEqual(call.keywords, [])
+                self.assertEqual(tuple(ast.unparse(arg) for arg in call.args[1:]), BOOTSTRAP_SITE_ARGUMENTS[key])
+                self.assertEqual([_int_constants(arg) for arg in call.args[1:]], [[]] * (len(call.args) - 1))
+        self.assertEqual(sorted(sym for (fname, *_), (sym, *_) in SITE_ARGS.items() if fname == BOOTSTRAP_FILE),
+                         ['__NR_clock_settime', '__NR_reboot'])
+        self.assertEqual(list(_syscall_calls(self.trees[SERIAL_FRAMES_FILE])), [])
+
+    def test_bootstrap_constants_match_named_symbols(self):
+        """Every module-level name of bootstrap_entry.py is exactly one table entry: a coverage v2 OR (in source
+        order), the cited R13 timespec layout, a justified policy value, or a fixed structural expression holding no
+        int. No bootstrap value names the audit, netlink, seccomp or prctl ABI."""
+        values = self.module_values(BOOTSTRAP_FILE)
+        tables = (BOOTSTRAP_ABI_CONSTANTS, BOOTSTRAP_LAYOUT_LITERALS, BOOTSTRAP_POLICY_LITERALS, BOOTSTRAP_STRUCTURAL)
+        names = [name for table in tables for name in table]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(set(values), set(names))
+        for name, symbols in BOOTSTRAP_ABI_CONSTANTS.items():
+            with self.subTest(constant=name):
+                self.assertEqual(self.or_elements(values[name]), [self.covered(s) for s in symbols], name)
+        named = {symbol for symbols in BOOTSTRAP_ABI_CONSTANTS.values() for symbol in symbols}
+        self.assertEqual(sorted(s for s in named if s.startswith(BOOTSTRAP_FORBIDDEN_PREFIXES)), [])
+        for name, (literal, size, reason) in BOOTSTRAP_LAYOUT_LITERALS.items():
+            with self.subTest(layout=name):
+                self.assertIsInstance(values[name], ast.Constant)
+                self.assertEqual(values[name].value, literal)
+                self.assertRegex(reason, r'linux-6\.8/[A-Za-z0-9_/.-]+\.h:\d+')
+                self.assertEqual(struct.calcsize(literal), size, name)
+        for name, (value, reason) in BOOTSTRAP_POLICY_LITERALS.items():
+            with self.subTest(policy=name):
+                self.assertGreater(len(reason), 30, name)
+                self.assertEqual(ast.literal_eval(values[name]), value, name)
+                self.assertNotIn(name, self.V)
+        for name, text in BOOTSTRAP_STRUCTURAL.items():
+            with self.subTest(structural=name):
+                self.assertEqual(ast.unparse(values[name]), text, name)
+                self.assertEqual(_int_constants(values[name]), [], name)
+        self.assertEqual(self.module_ints_outside_assignments(BOOTSTRAP_FILE, values), [])
+        module, inner = self.imports_of(BOOTSTRAP_FILE)
+        self.assertEqual(module, BOOTSTRAP_IMPORTS)
+        self.assertEqual(inner, BOOTSTRAP_FUNCTION_IMPORTS)
+
+    def test_bootstrap_port_calls_bodies_and_no_fork(self):
+        """TIOCEXCL and TCSAFLUSH reach FD3, the /dev/null flags the one open, hostWallMs the clock and POWER_OFF the
+        one reboot (BOOTSTRAP_PORT_CALLS); the one struct call packs the timespec from named values; each function body
+        holds exactly its BOOTSTRAP_BODY_INTS; and the module calls no fork, exec or spawn (no fork after install)."""
+        found = {}
+        for qual, node in self.scoped[BOOTSTRAP_FILE]:
+            if (qual in BOOTSTRAP_PORT_CALLS and isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and ast.unparse(node.func.value) in ('calls', 'self.calls')):
+                found.setdefault(qual, []).append(node)
+        got = {}
+        for qual, calls in found.items():
+            rows = []
+            for call in _source_order(calls):
+                self.assertEqual(call.keywords, [], ast.unparse(call))
+                rows.append((call.func.attr, tuple(ast.unparse(arg) for arg in call.args)))
+            got[qual] = rows
+        self.assertEqual(got, BOOTSTRAP_PORT_CALLS)
+        struct_calls = [ast.unparse(node) for qual, node in self.scoped[BOOTSTRAP_FILE] if isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == 'struct']
+        self.assertEqual(struct_calls, ['struct.pack(_TIMESPEC, wall_ms // _MS_PER_SECOND, '
+                                        'wall_ms % _MS_PER_SECOND * _NS_PER_MS)'])
+        self.assertEqual(self.body_ints(BOOTSTRAP_FILE), BOOTSTRAP_BODY_INTS)
+        for fname in (BOOTSTRAP_FILE, SERIAL_FRAMES_FILE):
+            called = sorted({node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id
+                             for qual, node in self.scoped[fname] if isinstance(node, ast.Call)
+                             and isinstance(node.func, (ast.Attribute, ast.Name))})
+            self.assertEqual([name for name in called if name in BOOTSTRAP_FORBIDDEN_CALLS], [], fname)
+
+    def test_serial_frames_protocol_values_and_bodies(self):
+        """serial_frames.py holds no Linux value: every module-level name is a cited S7 protocol value or a fixed
+        structural expression; its header layout is the 9-byte AB2S header; each function body holds exactly its
+        SERIAL_FRAMES_BODY_INTS; it makes no syscall, ioctl or open."""
+        values = self.module_values(SERIAL_FRAMES_FILE)
+        names = list(SERIAL_FRAMES_PROTOCOL_LITERALS) + list(SERIAL_FRAMES_STRUCTURAL)
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(set(values), set(names))
+        for name, (value, reason) in SERIAL_FRAMES_PROTOCOL_LITERALS.items():
+            with self.subTest(protocol=name):
+                node = values[name]
+                if isinstance(node, ast.Call):
+                    self.assertEqual((ast.unparse(node.func), len(node.args), node.keywords),
+                                     ('MappingProxyType', 1, []))
+                    node = node.args[0]
+                self.assertEqual(ast.literal_eval(node), value, name)
+                self.assertGreater(len(reason), 20, name)
+                self.assertNotIn(name, self.V)
+        for name, text in SERIAL_FRAMES_STRUCTURAL.items():
+            with self.subTest(structural=name):
+                self.assertEqual(ast.unparse(values[name]), text, name)
+                self.assertEqual(_int_constants(values[name]), [], name)
+        header = ast.literal_eval(values['HEADER'])
+        self.assertEqual(struct.calcsize(header), SERIAL_FRAMES_PROTOCOL_LITERALS['HEADER_BYTES'][0])
+        self.assertEqual(struct.calcsize(header[:3]), len(ast.literal_eval(values['MAGIC'])))
+        self.assertEqual(self.module_ints_outside_assignments(SERIAL_FRAMES_FILE, values), [])
+        module, inner = self.imports_of(SERIAL_FRAMES_FILE)
+        self.assertEqual(module, SERIAL_FRAMES_IMPORTS)
+        self.assertEqual(inner, SERIAL_FRAMES_FUNCTION_IMPORTS)
+        self.assertEqual(self.body_ints(SERIAL_FRAMES_FILE), SERIAL_FRAMES_BODY_INTS)
+        effects = [ast.unparse(node.func) for qual, node in self.scoped[SERIAL_FRAMES_FILE] if isinstance(node, ast.Call)
+                   and isinstance(node.func, ast.Attribute) and node.func.attr in ('syscall', 'ioctl', 'open')]
+        self.assertEqual(effects, [])
 
 
 if __name__ == '__main__':
