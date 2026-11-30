@@ -933,7 +933,7 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
       - The host keeps its own record of the guest event owner's checkpoints: one capture at a time, each checkpoint above the last, stopped at the terminal decision.
     - **`activateBrowser` (C10-60).** It now has the `composition != nil` guard, so a literal-wire qualification is refused before any capture or preparation and is terminal afterwards.
       - Offline and native composition qualifications still activate.
-      - The 19 existing activation tests that admitted through the literal-wire path now admit through an offline composition with the same run, lifecycle and clock (`activationQualification`). Their activation path is unchanged.
+      - 18 existing activation tests that admitted through the literal-wire path now admit through an offline composition with the same run, lifecycle and clock (`activationQualification`, or the same composition built by hand in one place); their activation path is unchanged. A nineteenth, the observed-values check in `v1_host_challenge_is_one_use_and_host_deadline_bound`, keeps the literal-wire admission and now reads its initial proof, since that path has no current check any more.
   - **Cost if wrong:** about 4–5 days for S2-D20 option A (a repository ext4 reader), if the owner wants Mac-side independence.
 - **Owning task:** Task 14a (constructors, sidecar readers, native composition, guard; ruling S2-R50), Task 14b (the native VM path and the CLI), Task 18 (read-back and sidecar writers' callers), Tasks 19 and 24 (constructions).
 
