@@ -660,6 +660,12 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
     - **Newer record:** the owner's approval block (`docs/STAGE2_DECISIONS.md:6`) keeps every real action as its own approval stop and adds, unqualified: "So does any Phase 4 contract amendment". The owner's approval record outranks the plan.
     - **Reconciliation (ruling S2-R6):** every Phase 4 contract amendment needs separate owner approval, tightenings included. Cost if wrong: one extra owner approval at Task 23 for amendments that only tighten.
   - **Measurement record v1:** `{version:1, kind:"MEASUREMENT_RECORD", mode:"MEASURE", host, appliance, items:[{id, c10, status, value}]}`.
+  - **As implemented by Task 15** (`MeasurementRecord` and `MeasurementItem` in `host/Sources/AcceptanceCore/GateReceipt.swift`). The record format only; Task 16 writes the records. Offline evidence only.
+    - The record holds exactly the items `M01`–`M28`, in order. An item that did not run is recorded `UNAVAILABLE`, never left out.
+    - `host` and `appliance` are the gate receipt's own blocks (S12), checked the same way.
+    - `status` is exactly `OBSERVED`, `FAILED` or `UNAVAILABLE`. `c10` lists ids of the form `C10-nn`, sorted, each once.
+    - `value` is sanitized by construction: integers, booleans, null, and literals of `[A-Za-z0-9_.:/+-]` (at most 256 bytes, never a `/proc/<digit>` path); and arrays (at most 256 items) or objects (at most 64 keys of `[A-Za-z][A-Za-z0-9_]*`, never `pid`, `ppid` or `tid`) of them, nested at most 4 deep. A space, `=`, `(` or quote cannot appear, so raw audit text cannot. Task 16 may narrow the rule per item; widening it is a contract change.
+    - The receipt verifier refuses every measurement record (`kind` `MEASUREMENT_RECORD`, or `mode` `MEASURE`) as `NOT_A_RECEIPT`, before any other check, whatever else it holds.
   - **Cost if wrong:** about three days of extra trusted code. Without the mode, Phase 3 needs many gate boots.
 - **Owning task:** Task 15 (record format), Task 16 (mode and hooks), Task 21 (STOP A5), Task 22, Task 23.
 
@@ -716,7 +722,59 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
     - only Task 25's receipt is gate evidence;
     - a FAILED verdict is not retried in Task 25; it goes to Task 22's loop and back to Task 24;
     - S1's M4 status statement is made only after Task 26's independent review accepts.
-- **Owning task:** Task 14 (CLI and native qualification), Task 15 (receipt and verifier), Tasks 25 and 26.
+  - **As implemented by Task 15** (`host/Sources/AcceptanceCore/GateReceipt.swift`, `appliance/verify_gate_receipt.py`). Offline evidence only: no receipt written here is gate evidence.
+    - **The writer** is `GateReceipt.make(identity:outcome:)`. It is total: every run whose identity is known gets a receipt, written with `write(to:)`.
+      - The identity (`GateReceiptIdentity`: the `build.json` record, the host block, the appliance digests, `runId` and `hostStartedAtMs`) is checked before any VM starts. A malformed one is `IDENTITY_DENIED` or `BUILD_RECORD_DENIED`, and no receipt can name that run. Task 14 builds it from the CLI's inputs.
+      - Everything else is the run's outcome (`GateReceiptOutcome`), which never throws: Task 13's `SupervisionOutcome`, the kept PROBE_RESULTS rows, the host's RECEIVER_REQUEST log, the `Port4050Receiver` counts, the admission (`GateReceiptAdmission(proof:…)`, with the admitted HANDOFF's checkpoint `lostCount` and the composition's two digests) and the admitted HANDOFF's 12 projection rows. Where `supervise` never ran (an admission failure), Task 14 passes a `SupervisionOutcome` with no checks, the port's TERMINAL after its stop, and the bounded guest stop.
+    - **failureCode.** The writer checks these in order, and the first failing reason is the code:
+      1. the run's own failure: the serial port's first failure; else the run's error (a `VMFailure` in upper snake case, a cleanup failure `CLEANUP_UNCERTAIN`, anything else `RUN_FAILED`). A code that breaks the guest's code rule is `RUN_FAILED`;
+      2. `ADMISSION_MISSING` or `PROJECTION_DENIED`;
+      3. `PROBE_RESULTS_MISSING` or `OPERATIONS_DENIED`;
+      4. `VSOCK_INVALID`, `VSOCK_POSITIVE_ACCEPTS`, `VSOCK_OUTSIDE_WINDOWS`, `VSOCK_ACCEPTS_TOTAL`;
+      5. `ADMISSION_LOST`;
+      6. `SUPERVISION_INVALID`, `SUPERVISION_INCOMPLETE`;
+      7. `TERMINAL_NOT_STOPPED`, `SUPERVISION_GENERATION`, `SUPERVISION_LOST`;
+      8. `CLEANUP_UNCERTAIN`;
+      9. `GUEST_STOP_TIMEOUT` or `HOST_STOP_FAILED`.
+
+      `failureCode` is `null` exactly when the verdict is QUALIFIED.
+    - **Writer tightenings** (fail closed; none is a receipt field):
+      - a run with its own failure code is FAILED even when every receipt condition holds (for example, a clock failure at the supervised stop);
+      - `cleanup` is `PROVEN` only when TERMINAL's `cleanupStatus` is `PROVEN` and every owned cleanup is proven (`SupervisionOutcome.cleanupProven`); a missing TERMINAL is never `PROVEN`;
+      - the guest must power off within `PostTerminalStop`'s bound; a host-initiated stop is FAILED (`GUEST_STOP_TIMEOUT`, `HOST_STOP_FAILED`);
+      - `supervision.terminalCode`, `generation` and `lostCount` are TERMINAL's own fields, never `stop_owned`'s status (Task 4 M3), so `STOPPED` with generation 2 (a failed final fence) is FAILED.
+    - **Absent values.** Nothing is invented, and no partial row set is recorded:
+      - no admission: every `admission` field is `null` and `projection` is `[]`. The projection is recorded only with its admission, and only when it is exactly the 12 rows `validateProbes` admits;
+      - no PROBE_RESULTS, or a failed join: `operations` is `[]`;
+      - no TERMINAL: `terminalCode`, `generation` and `lostCount` are `null`. A TERMINAL sent before the event owner existed also has `generation` and `lostCount` `null`;
+      - `hostEndedAtMs` and `challengeToHandoffMs` (the initial CHALLENGE's write to its HANDOFF, host monotonic) are `null` when unknown.
+    - **The join** (scan X15). PROBE_RESULTS row *i* pairs with log entries 2*i* (BEFORE, sequence 2*i*+1) and 2*i*+1 (AFTER, sequence 2*i*+2) of the same operation.
+      - A VSOCK row is `COUNTED`: BEFORE count 0, AFTER count 0–255, and `receiverDelta` their difference. An IP row is `NO_NETWORK_DEVICE`, with no count and a `null` `receiverDelta`.
+      - The writer also requires 94 rows, unique operation ids of 1–128 printable ASCII characters, and a basis from the probe catalogue's vocabulary.
+      - It has no catalogue. A run whose rows differ from the catalogue can be written QUALIFIED; the verifier then refuses it (`VERDICT`). So Task 14's CLI can print QUALIFIED for a receipt the verifier refuses, and Task 25 runs the verifier (the stated cost of scan X15).
+    - **Canonical JSON.** Swift uses `SerialJSON.canonical()`. Python uses the standard library's `json.dumps(…, sort_keys=True, separators=(',', ':'), ensure_ascii=True)`, the arguments of the handoff digest's `_canonical` in `guest/topology.py`; the verifier calls it directly because it may not import `guest/`. A receipt is ASCII, so the manifest rule (`canonical_document` in `guest/protocol.py`) gives the same bytes. A test binds all three.
+    - **`build.json`** (scan X33). It lies beside `readback.json`, and construction's `finalize` step writes it (Task 18).
+      - It is exactly the canonical `{"buildRecordSHA256s":[a,b],"commit":…,"version":1}`, with no trailing newline: the two construction jobs' `build-record.json` SHA-256 in replica order (a, b), and the reviewed commit as 40 lowercase hex.
+      - Readers: `GateBuildRecord.read(readback:)` (a regular file, never a link, at most 4096 bytes) and the verifier's `read_build_json`.
+    - **The verifier** checks, in this order:
+      1. a measurement record: `NOT_A_RECEIPT`;
+      2. canonical bytes and the exact schema: `SCHEMA`. This includes `failureCode` `null` exactly when QUALIFIED; the host block (`osBuild` shaped like `26B131`, the launcher's SHA-256 and 40-hex CDHash, entitlements exactly `com.apple.security.virtualization`); two build records; 12 or 0 projection rows (0 without admission); 94 or 0 operation rows with unique operations; and `positiveAccepts + acceptsOutsideWindows <= acceptsTotal`;
+      3. a numeric count on an attested operation or projection row: `ATTESTED_COUNT`;
+      4. the residual list: `RESIDUALS`;
+      5. the artifacts: `ARTIFACT_MISMATCH`;
+      6. the verdict rule against the receipt's own verdict: `VERDICT`.
+
+      Its CLI prints the QUALIFIED line and exits 0; otherwise it prints `BOOTSTRAP_CONFINEMENT_FAILED <failureCode>`, or the refusal code, to stderr and exits 78.
+      - **Its verdict** also requires the admission to be present and the projection to be exactly the 12 admitted rows (a tightening; admission has already pinned them).
+      - **`--artifacts <dir>`** holds the regular files `kernel`, `initramfs`, `base`, `build.json`, `build-record-a.json` and `build-record-b.json`. **`--manifest <file>`** is the manifest `finalize` writes.
+        - The manifest's SHA-256 is `appliance.manifestDigest`. It must be a COMPLETE v2 `APPLIANCE_MANIFEST` with `assemblyMode` `NATIVE_ARM64_LINUX` and the v2 composition record, whose `referenceDigest` is `eventReferenceDigest`. Its outputs `base`, `initramfs` and `kernel` carry the receipt's three digests and match the files' SHA-256 and size.
+        - `eventReferenceDigest` and `coverageDigest` are the SHA-256 of `bootstrap-event-reference-v2.json` and `abi-coverage-v2.json` beside the verifier. `build.json` matches the receipt and the two build records.
+        - The verifier reads only these manifest fields; the manifest's full schema stays with `assemble.py` and the host decoder.
+      - **The catalogue.** The verifier loads `tests/guest/confinement_probe.py` by path, under its own module name, and uses only `PROBES`, `BASES`, `allowed_bases`, `RECEIVER_BASES`, `receiver_shape` and `ATTESTED_PROJECTION_IDS`. That module's body only binds constants, classes and functions; its one guest load runs inside functions the verifier never calls. A test runs the verifier in a fresh interpreter and finds no module from `guest/` or `host/` loaded.
+    - **The one-filter count** (C10-05). No receipt field holds an integer filter count, and no schema key is added. The count is shown only through the role facts behind `admission.roleDigest`: each admitted role row carries `seccomp: 2` and `waiting: true`, and the guest sets `waiting` only when the role's `Seccomp_filters` is exactly 1 (`guest/confinement.py:415`, `:1545`). `R-WAITING-MEANS-ONE-FILTER` bounds what that claims.
+    - **The vectors** (scan X33). `tests/unit/gate_receipt_test.py` is the `GATE_RECEIPT_EXCHANGE` producer. With that variable set to an absent directory, it writes `gate-receipt.json`: every receipt's writer input and exact bytes, the measurement record, the residual list, the refused identities and the `build.json` forms. Swift reads it as `GATE_RECEIPT_INPUT`, and `receipt_writer_matches_python_vectors` requires byte equality, so the Swift residual list is bound to Appendix B through the Python test, which parses this contract's table.
+    - **The write** creates a new file only (it never replaces one and never follows a link), outside `/private/tmp`, and syncs it.
+- **Owning task:** Task 14 (CLI and native qualification), Task 15 (receipt and verifier; the `build.json` schema and readers), Task 18 (writes `build.json`), Tasks 25 and 26.
 
 ## S13. Supervision schedule
 
