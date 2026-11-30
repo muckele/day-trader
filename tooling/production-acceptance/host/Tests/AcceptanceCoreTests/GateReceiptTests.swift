@@ -60,7 +60,8 @@ private func vectorAppliance(_ value:[String:Any]) throws -> GateReceiptApplianc
 private func vectorOutcome(_ value:[String:Any]) throws -> GateReceiptOutcome {
     let admission:GateReceiptAdmission? = try value["admission"] is NSNull ? nil : {
         let a = try object(value["admission"],"admission")
-        return GateReceiptAdmission(roleDigest:try text(a["roleDigest"],"roleDigest"),deviceDigest:try text(a["deviceDigest"],"deviceDigest"),
+        return GateReceiptAdmission(runId:try text(a["runId"],"runId"),manifestIdentity:try text(a["manifestIdentity"],"manifestIdentity"),
+            roleDigest:try text(a["roleDigest"],"roleDigest"),deviceDigest:try text(a["deviceDigest"],"deviceDigest"),
             topologyDigest:try text(a["topologyDigest"],"topologyDigest"),
             eventCheckpointSequence:try integer(a["eventCheckpointSequence"],"eventCheckpointSequence"),
             lostCount:try integer(a["lostCount"],"lostCount"),probeEpochDigest:try text(a["probeEpochDigest"],"probeEpochDigest"),
@@ -92,7 +93,7 @@ private func vectorOutcome(_ value:[String:Any]) throws -> GateReceiptOutcome {
     }()
     let stops:[String:GuestStopOutcome] = ["POWERED_OFF":.poweredOff,"HOST_STOPPED":.hostStopped,"HOST_STOP_FAILED":.hostStopFailed]
     return GateReceiptOutcome(
-        hostEndedAtMs:try integer(value["hostEndedAtMs"],"hostEndedAtMs"),
+        hostEndedAtMs:try optionalInteger(value["hostEndedAtMs"],"hostEndedAtMs"),
         challengeToHandoffMs:try optionalInteger(value["challengeToHandoffMs"],"challengeToHandoffMs"),
         admission:admission,projection:projection,probeResults:results,receiverLog:log,
         vsock:GateReceiptVsock(acceptsTotal:try integer(vsock["acceptsTotal"],"acceptsTotal"),
@@ -112,8 +113,9 @@ private func vectorItem(_ value:[String:Any]) throws -> MeasurementItem {
 // MARK: - Terminal paths over the real serial port (contract S7, S13)
 
 // The test run's identity (test values only).
+private func testHex(_ seed:String, _ count:Int) -> String { String(applianceHash(Data(seed.utf8)).prefix(count)) }
 private func testIdentity() throws -> GateReceiptIdentity {
-    let hex = { (seed:String, count:Int) in applianceHash(Data(seed.utf8)).prefix(count).description }
+    let hex = testHex
     return try GateReceiptIdentity(
         build:try GateBuildRecord(commit:hex("commit",40),buildRecordSHA256s:[hex("record a",64),hex("record b",64)]),
         host:GateReceiptHost(osBuild:"26B131",launcherSHA256:hex("launcher",64),launcherCDHash:hex("cdhash",40),
@@ -123,13 +125,16 @@ private func testIdentity() throws -> GateReceiptIdentity {
                                        eventReferenceDigest:hex("reference",64),coverageDigest:hex("coverage",64)),
         runId:hex("run",32),hostStartedAtMs:1764086400000)
 }
-// The admission from an admission proof (test values), as Task 14 builds it.
-private let testAdmission = GateReceiptAdmission(
-    proof:AdmissionProof(runID:String(repeating:"0",count:32),manifestIdentity:String(repeating:"9",count:64),
-                         roleInventoryDigest:String(repeating:"1",count:64),deviceInventoryDigest:String(repeating:"2",count:64),
-                         topologyDigest:String(repeating:"3",count:64),expiresAt:1,sequence:1,eventCheckpointSequence:3,
-                         observedWall:0,observedMonotonic:0),
-    lostCount:0,probeEpochDigest:String(repeating:"e",count:64),fixtureInventoryDigest:String(repeating:"f",count:64))
+// The admission from an admission proof (test values), as Task 14 builds it. By default the proof is this run's (the
+// identity's runId and manifest digest, S2-R47 M5); RUNID or MANIFEST make it another run's or another manifest's.
+private func testAdmission(runId:String = testHex("run",32), manifest:String = testHex("manifest",64)) -> GateReceiptAdmission {
+    GateReceiptAdmission(
+        proof:AdmissionProof(runID:runId,manifestIdentity:manifest,
+                             roleInventoryDigest:String(repeating:"1",count:64),deviceInventoryDigest:String(repeating:"2",count:64),
+                             topologyDigest:String(repeating:"3",count:64),expiresAt:1,sequence:1,eventCheckpointSequence:3,
+                             observedWall:0,observedMonotonic:0),
+        lostCount:0,probeEpochDigest:String(repeating:"e",count:64),fixtureInventoryDigest:String(repeating:"f",count:64))
+}
 // The admitted HANDOFF's 12 projection rows under NETWORKLESS_V1 (contract S1; VMHost validateProbes).
 private func admittedProjection() -> [GateProjectionRow] {
     BootstrapProbeID.allCases.map { id in
@@ -140,23 +145,65 @@ private func admittedProjection() -> [GateProjectionRow] {
     }
 }
 
+// The pipe's own faults under the scripted guest (review I2). Once set, reads end (EOF) or fail, or a write never
+// becomes ready (the clock advances by each wait, so the port's 2000 ms write bound runs out). Otherwise it passes
+// everything to the guest.
+private final class FaultySerialIO: SerialIO, @unchecked Sendable {
+    enum Fault { case none, endOfFile, readFails, writeStalls }
+    let guest:ScriptedSerialGuest
+    var fault = Fault.none
+    init(_ guest:ScriptedSerialGuest) { self.guest = guest }
+    func wait(writable:Bool, timeoutMs:Int) throws -> Bool {
+        switch fault {
+        case .writeStalls where writable: guest.clock.advance(by:timeoutMs); return false
+        case .endOfFile where !writable, .readFails where !writable: return true
+        default: return try guest.wait(writable:writable,timeoutMs:timeoutMs)
+        }
+    }
+    func read(max:Int) throws -> Data {
+        switch fault {
+        case .endOfFile: return Data()
+        case .readFails: throw SerialPipeBroken()
+        default: return try guest.read(max:max)
+        }
+    }
+    func write(_ data:Data) throws -> Int { try guest.write(data) }
+}
+// The port's clock: the test clock, until FAILS is set.
+private final class FaultyClock: BrokerClock, @unchecked Sendable {
+    let base:SerialTestClock
+    var fails = false
+    init(_ base:SerialTestClock) { self.base = base }
+    func sample() throws -> ClockSample { if fails { throw VMFailure.clock }; return try base.sample() }
+    func wait(milliseconds:Int) async throws { try await base.wait(milliseconds:milliseconds) }
+}
+// An owned cleanup that stays uncertain, for a supervision ending in BootstrapCleanupFailure.
+private final class UncertainCleanup: BootstrapCleanupOwner { let cleanupUncertain = true }
+// An error the run's code does not know.
+private struct ForeignRunError: Error {}
+
 private final class PathRun {
     let clock = SerialTestClock(monotonic:10,wall:100)
     let guest:ScriptedSerialGuest, receiver = Port4050Receiver(), port:SerialBootstrapPort
+    let io:FaultySerialIO, portClock:FaultyClock
     let issuer = BootstrapChallengeIssuer(nonces:SerialCountingNonces())
     var error:(any Error)?
     // READY, INIT and the initial check over a real SerialBootstrapPort: BEFORE configures the guest, AFTEROPEN runs
-    // once INIT is sent. A successful initial check consumes its challenge, so a current one can follow.
+    // once INIT is sent, then FAULT and CLOCKFAILS take effect. A successful initial check consumes its challenge, so a
+    // current one can follow.
     init(devices:BootstrapDeviceAttestation = noNetworkDevices(), before:(ScriptedSerialGuest) -> Void = { _ in },
-         afterOpen:(ScriptedSerialGuest,Port4050Receiver) -> Void = { _,_ in }) {
+         afterOpen:(ScriptedSerialGuest,Port4050Receiver) -> Void = { _,_ in },
+         fault:FaultySerialIO.Fault = .none, clockFails:Bool = false) {
         guest = ScriptedSerialGuest(clock:clock)
         guest.receiver = receiver
         before(guest)
         guest.start()
-        port = SerialBootstrapPort(io:guest,clock:clock,receiver:receiver,devices:devices)
+        io = FaultySerialIO(guest); portClock = FaultyClock(clock)
+        port = SerialBootstrapPort(io:io,clock:portClock,receiver:receiver,devices:devices)
         do {
             try port.open(initial:try serialVectorInit())
             afterOpen(guest,receiver)
+            io.fault = fault; portClock.fails = clockFails
             let initial = try issuedChallenge(issuer,at:clock)
             _ = try port.capture(ids:BootstrapProbeID.allCases,challenge:initial)
             try issuer.consume(initial,handoffChallenge:initial.value,at:try clock.sample())
@@ -170,11 +217,12 @@ private final class PathRun {
     // The receipt input Task 14 passes once the run ends: the port's own stop (STOP, then TERMINAL), then the bounded
     // guest stop, as BootstrapSupervisor.supervise assembles its outcome. CHECKS are the supervision counts, (0, 0)
     // where supervise never ran; ADMITTED adds the admission and its projection; ERROR is the run's own error.
-    func outcome(checks:(Int,Int) = (0,0), admitted:Bool = false, guestStop:GuestStopFake = GuestStopFake(),
+    func outcome(checks:(Int,Int) = (0,0), admitted:Bool = false, admission:GateReceiptAdmission = testAdmission(),
+                 guestStop:GuestStopFake = GuestStopFake(),
                  error override:(any Error)? = nil, ownedCleanupProven:Bool = true) throws -> GateReceiptOutcome {
         let stopped = try port.stopOwned(deadline:SerialBootstrapPort.guestStopCleanupMs)
         return GateReceiptOutcome(hostEndedAtMs:1764086495000,challengeToHandoffMs:GateReceipt.challengeToHandoffMs(events:port.events),
-            admission:admitted ? testAdmission:nil,projection:admitted ? admittedProjection():nil,
+            admission:admitted ? admission:nil,projection:admitted ? admittedProjection():nil,
             probeResults:port.probeResults,receiverLog:port.receiverLog,vsock:GateReceiptVsock(receiver:receiver),
             supervision:SupervisionOutcome(currentChecks:checks.0,verified:checks.1,windowMs:SupervisionSchedule.standard.windowMs,
                 terminal:port.terminal,cleanupProven:stopped == .stopped && ownedCleanupProven,
@@ -187,12 +235,28 @@ private func terminalBody(code:String, generation:Int? = 1, cleanup:String = "PR
              "generation":generation.map { .integer($0) } ?? .null,"lostCount":.integer(0),"version":.integer(1)])
 }
 
-// Every terminal path of Task 13's port and supervision, each with the code its FAILED receipt carries.
+// The terminal paths of Task 13's port and supervision, each with the code its FAILED receipt carries (review I2).
+// - Scripted over a real SerialBootstrapPort and the scripted guest, one path per SerialPortFailure the port reaches:
+//   READY_TIMEOUT, CHALLENGE_EXPIRED (initial deadline, missing PROBE_RESULTS, current deadline), CONSOLE_NOISE,
+//   RECEIVER_FORBIDDEN (in the epoch, after it), POSITIVE_DELIVERY_MISSING, NETWORK_DEVICE_PRESENT, GUEST_TERMINAL (in
+//   the epoch, in supervision), RECORD_DENIED (an unknown record kind), PROTOCOL_DENIED (a request out of sequence),
+//   TERMINAL_TIMEOUT, and, through FaultySerialIO or FaultyClock under the real port, TRANSPORT_EOF, TRANSPORT_FAILED,
+//   WRITE_TIMEOUT and CLOCK_DENIED. All 14 codes are reached by a port run.
+// - The run's error where the port has none: a refused admission or check, the supervisor refusing the port
+//   (ADMISSION_UNAVAILABLE), a clock failure (CLOCK), a BootstrapCleanupFailure (CLEANUP_UNCERTAIN), a foreign error
+//   (RUN_FAILED).
+// - The supervision's own end: a failed final fence (STOPPED, generation 2), an UNCERTAIN TERMINAL, an owned cleanup
+//   left uncertain, and the post-TERMINAL stop bound (a host stop, or a failed one).
+// The supervision counts are set per path, following BootstrapGateTests' supervision tests (whose harness is private
+// to that suite); every TERMINAL, stop and guest-stop value comes from the real port and PostTerminalStop.finish.
+// every_port_failure_code_writes_a_failed_receipt is the direct test of all 14 codes through runFailureCode and make.
 enum GateTerminalPath: String, CaseIterable, Sendable, CustomTestStringConvertible {
     case readyTimeout, missedInitialDeadline, consoleNoise, receiverAcceptOutsideWindow, missingProbeResults,
-         positiveDeliveryMissing, networkDevicePresent, autonomousTerminalInEpoch, admissionRefused,
+         positiveDeliveryMissing, networkDevicePresent, autonomousTerminalInEpoch, recordDenied, protocolDenied,
+         transportEOF, transportFailed, writeTimeout, clockDenied, admissionRefused,
          missedCurrentDeadline, failedCurrentCheck, autonomousTerminalInSupervision, driftAfterEpoch,
-         supervisionClockFailure, supervisorRefusedPort, finalFenceGenerationTwo, terminalCleanupUncertain,
+         supervisionClockFailure, supervisorRefusedPort, cleanupFailure, foreignError,
+         finalFenceGenerationTwo, terminalCleanupUncertain,
          terminalMissing, ownedCleanupUncertain, postTerminalStopBound, hostStopFailed
     var testDescription:String { rawValue }
     var code:String {
@@ -204,20 +268,29 @@ enum GateTerminalPath: String, CaseIterable, Sendable, CustomTestStringConvertib
         case .positiveDeliveryMissing: "POSITIVE_DELIVERY_MISSING"
         case .networkDevicePresent: "NETWORK_DEVICE_PRESENT"
         case .autonomousTerminalInEpoch, .autonomousTerminalInSupervision: "GUEST_TERMINAL"
+        case .recordDenied: "RECORD_DENIED"
+        case .protocolDenied: "PROTOCOL_DENIED"
+        case .transportEOF: "TRANSPORT_EOF"
+        case .transportFailed: "TRANSPORT_FAILED"
+        case .writeTimeout: "WRITE_TIMEOUT"
+        case .clockDenied: "CLOCK_DENIED"
         case .admissionRefused, .failedCurrentCheck, .supervisorRefusedPort: "ADMISSION_UNAVAILABLE"
         case .supervisionClockFailure: "CLOCK"
+        case .cleanupFailure, .terminalCleanupUncertain, .ownedCleanupUncertain: "CLEANUP_UNCERTAIN"
+        case .foreignError: "RUN_FAILED"
         case .finalFenceGenerationTwo: "SUPERVISION_GENERATION"
-        case .terminalCleanupUncertain, .ownedCleanupUncertain: "CLEANUP_UNCERTAIN"
         case .terminalMissing: "TERMINAL_TIMEOUT"
         case .postTerminalStopBound: "GUEST_STOP_TIMEOUT"
         case .hostStopFailed: "HOST_STOP_FAILED"
         }
     }
     // The TERMINAL code the receipt records: the guest's own code when a TERMINAL was read, even after a missed
-    // deadline (Task 12 m3, diagnostics only); none when the port never read one.
+    // deadline (Task 12 m3, diagnostics only); none when the port never read one (no READY, a latched read failure,
+    // no write, no clock, or no answer to STOP).
     var terminalCode:String? {
         switch self {
-        case .readyTimeout, .consoleNoise, .terminalMissing: nil
+        case .readyTimeout, .consoleNoise, .terminalMissing, .recordDenied, .transportEOF, .transportFailed,
+             .writeTimeout, .clockDenied: nil
         case .autonomousTerminalInEpoch, .autonomousTerminalInSupervision: "EVENT_DRIFT"
         default: "STOPPED"
         }
@@ -235,13 +308,26 @@ enum GateTerminalPath: String, CaseIterable, Sendable, CustomTestStringConvertib
         case .networkDevicePresent: return try PathRun(devices:oneNetworkDevice()).outcome()
         case .autonomousTerminalInEpoch:
             return try PathRun(before:{ $0.handoffOverride = { _ in (.terminal,try terminalBody(code:"EVENT_DRIFT").canonical()) } }).outcome()
+        case .recordDenied:   // a record of an unknown kind (0x86) where a RECEIVER_REQUEST belongs
+            return try PathRun(afterOpen:{ guest,_ in guest.sendRaw(Array(SerialRecordCodec.magic) + [0x86, 0, 0, 0, 13]
+                                                                   + Array(#"{"version":1}"#.utf8)) }).outcome()
+        case .protocolDenied:   // the first request out of sequence
+            return try PathRun(before:{ $0.mutateRequest = { number,request in
+                guard number == 1, case .object(var members) = request else { return request }
+                members[SerialText("sequence")] = .integer(99)
+                return .object(members) } }).outcome()
+        case .transportEOF: return try PathRun(fault:.endOfFile).outcome()
+        case .transportFailed: return try PathRun(fault:.readFails).outcome()
+        case .writeTimeout: return try PathRun(fault:.writeStalls).outcome()
+        case .clockDenied: return try PathRun(clockFails:true).outcome()
         case .admissionRefused: return try PathRun().outcome(error:VMFailure.admissionUnavailable)
         case .missedCurrentDeadline:
             let run = PathRun(before:{ $0.handoffDelays[2] = 5000 }); run.currentCheck()
             return try run.outcome(checks:(1,0),admitted:true)
         case .failedCurrentCheck: return try PathRun().outcome(checks:(7,6),admitted:true,error:VMFailure.admissionUnavailable)
         case .autonomousTerminalInSupervision:
-            // The initial HANDOFF as usual; the current check is answered by the guest's own TERMINAL.
+            // A fabricated initial HANDOFF (a zero MAC and a one-field payload: the bare port forwards a HANDOFF and never
+            // verifies it); the current check is then answered by the guest's own TERMINAL.
             let run = PathRun(before:{ guest in guest.handoffOverride = { sequence in
                 if sequence == 1 {
                     return (.handoff,try SerialJSON.record(["mac":.string(String(repeating:"0",count:64)),
@@ -255,6 +341,9 @@ enum GateTerminalPath: String, CaseIterable, Sendable, CustomTestStringConvertib
             return try run.outcome(checks:(5,5),admitted:true)
         case .supervisionClockFailure: return try PathRun().outcome(checks:(15,15),admitted:true,error:VMFailure.clock)
         case .supervisorRefusedPort: return try PathRun().outcome(admitted:true,error:VMFailure.admissionUnavailable)
+        case .cleanupFailure:   // supervise rethrows a BootstrapCleanupFailure (BootstrapSupervisor.supervise)
+            return try PathRun().outcome(checks:(15,15),admitted:true,error:BootstrapCleanupFailure(cleanup:UncertainCleanup()))
+        case .foreignError: return try PathRun().outcome(checks:(15,15),admitted:true,error:ForeignRunError())
         case .finalFenceGenerationTwo:
             return try PathRun(before:{ $0.terminal = { _ in terminalBody(code:"STOPPED",generation:2) } }).outcome(checks:(15,15),admitted:true)
         case .terminalCleanupUncertain:
@@ -281,7 +370,14 @@ private func freshDirectory() throws -> URL {
         let vector = try gateReceiptVector()
         #expect(GateReceipt.residuals == (vector["residuals"] as? [String]))
         let receipts = try objects(vector["receipts"],"receipts")
-        #expect(receipts.count >= 28)
+        // Exactly these vectors, in order (review M7): a vector dropped from the export fails here.
+        #expect(receipts.compactMap { $0["name"] as? String } == ["qualified","positive_accepts_2","accept_outside_window",
+            "accepts_total_2","admission_lost","verified_14","current_checks_14","terminal_event_drift","stopped_generation_2",
+            "supervision_lost","terminal_cleanup_uncertain","owned_cleanup_uncertain","terminal_missing",
+            "terminal_before_event_owner","host_stopped","host_stop_failed","run_failure_clock","run_failure_malformed",
+            "supervision_invalid","vsock_invalid","missed_initial_deadline","admission_missing","admission_malformed",
+            "admission_other_run","admission_other_manifest","projection_denied","probe_results_missing","operations_denied",
+            "basis_outside_vocabulary","timing_unknown","catalogue_mismatch"])
         for entry in receipts {
             let name = try text(entry["name"],"name"), input = try object(entry["input"],"input")
             let receipt = GateReceipt.make(identity:try vectorIdentity(try object(input["identity"],"identity")),
@@ -318,6 +414,39 @@ private func freshDirectory() throws -> URL {
         #expect(receipt.failureCode == path.code && value?["failureCode"]?.stringValue == path.code)
         #expect(value?["residuals"] == .array(GateReceipt.residuals.map { .string($0) }) && GateReceipt.residuals.count == 12)
         #expect(value?["supervision"]?["terminalCode"] == (path.terminalCode.map { .string($0) } ?? .null))
+    }
+
+    // Review I2: every SerialPortFailure, fed straight through runFailureCode and make, is the FAILED receipt's code.
+    // The port's own failure outranks the run's error.
+    @Test(arguments:[SerialPortFailure.consoleNoise,.challengeExpired,.readyTimeout,.terminalTimeout,.recordDenied,
+                     .protocolDenied,.writeTimeout,.transportEOF,.transportFailed,.clockDenied,.guestTerminal,
+                     .receiverForbidden,.positiveDeliveryMissing,.networkDevicePresent])
+    func every_port_failure_code_writes_a_failed_receipt(_ failure:SerialPortFailure) throws {
+        let code = GateReceipt.runFailureCode(port:failure,error:VMFailure.admissionUnavailable)
+        #expect(code == failure.rawValue)
+        // A run that is otherwise clean: only the code makes it FAILED.
+        let clean = try PathRun().outcome(checks:(15,15),admitted:true)
+        let outcome = GateReceiptOutcome(hostEndedAtMs:clean.hostEndedAtMs,challengeToHandoffMs:clean.challengeToHandoffMs,
+            admission:clean.admission,projection:clean.projection,probeResults:clean.probeResults,receiverLog:clean.receiverLog,
+            vsock:clean.vsock,supervision:clean.supervision,runFailure:code)
+        let receipt = GateReceipt.make(identity:try testIdentity(),outcome:outcome)
+        #expect(receipt.verdict == .failed && receipt.failureCode == failure.rawValue)
+    }
+
+    // Review M5: an admission proof is this run's: its runID is the identity's runId, its manifest identity the
+    // appliance's manifest digest. Another run's or another manifest's proof is never recorded.
+    @Test func an_admission_proof_of_another_run_or_manifest_is_refused() throws {
+        for admission in [testAdmission(runId:String(repeating:"0",count:32)),
+                          testAdmission(manifest:String(repeating:"9",count:64))] {
+            let receipt = GateReceipt.make(identity:try testIdentity(),
+                                           outcome:try PathRun().outcome(checks:(15,15),admitted:true,admission:admission))
+            let value = try? SerialJSON.parseCanonical(receipt.bytes)
+            #expect(receipt.verdict == .failed && receipt.failureCode == "ADMISSION_MISMATCH")
+            #expect(value?["admission"]?["roleDigest"] == .null && value?["probes"]?["projection"] == .array([]))
+        }
+        // Control: this run's proof qualifies.
+        let control = GateReceipt.make(identity:try testIdentity(),outcome:try PathRun().outcome(checks:(15,15),admitted:true))
+        #expect(control.verdict == .qualified)
     }
 
     // The control for the path harness: the same real port, admitted and stopped cleanly, writes QUALIFIED (the writer
@@ -386,9 +515,15 @@ private func freshDirectory() throws -> URL {
     @Test func receipt_is_written_once_and_never_under_private_tmp() throws {  // contract S12 evidence rules
         let receipt = GateReceipt.make(identity:try testIdentity(),outcome:try GateTerminalPath.readyTimeout.outcome())
         let name = "gate-receipt-\(UUID().uuidString).json"
-        for path in ["/private/tmp/" + name,"/tmp/" + name] {
+        // The per-user system temporary directory (/var/folders/…/T/, which macOS purges) is writable by this user, so
+        // only the rule keeps a receipt out of it (review M4); this test's own TMPDIR is under the evidence root.
+        var buffer = [CChar](repeating:0,count:Int(PATH_MAX))
+        let userTemp = confstr(_CS_DARWIN_USER_TEMP_DIR,&buffer,buffer.count) > 0
+            ? String(decoding:buffer.prefix { $0 != 0 }.map { UInt8(bitPattern:$0) },as:UTF8.self) : "/private/var/folders/"
+        for path in ["/private/tmp/" + name,"/tmp/" + name,URL(fileURLWithPath:userTemp).appendingPathComponent(name).path] {
             #expect(throws:GateReceiptFailure.write, "\(path)") { try receipt.write(to:URL(fileURLWithPath:path)) }
             #expect(!FileManager.default.fileExists(atPath:path))
+            try? FileManager.default.removeItem(atPath:path)   // only a broken guard leaves one
         }
         let file = try freshDirectory().appendingPathComponent("receipt.json")
         try receipt.write(to:file)

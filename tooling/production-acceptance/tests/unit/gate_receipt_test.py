@@ -117,8 +117,9 @@ def hex_of(value, n):
 
 
 def valid_admission(a):
-    return (a is not None and all(hex_of(a[k], 64) for k in ('roleDigest', 'deviceDigest', 'topologyDigest',
-                                                            'probeEpochDigest', 'fixtureInventoryDigest'))
+    return (a is not None and hex_of(a['runId'], 32) and hex_of(a['manifestIdentity'], 64)
+            and all(hex_of(a[k], 64) for k in ('roleDigest', 'deviceDigest', 'topologyDigest',
+                                               'probeEpochDigest', 'fixtureInventoryDigest'))
             and is_int(a['eventCheckpointSequence'], 1) and is_int(a['lostCount']))
 
 
@@ -173,6 +174,10 @@ def build_receipt(inp):
     projection = []
     if admission is None:
         reasons.append('ADMISSION_MISSING')
+    elif (admission['runId'] != ident['runId']
+          or admission['manifestIdentity'] != ident['appliance']['manifestDigest']):
+        reasons.append('ADMISSION_MISMATCH')   # another run's admission proof is never this run's
+        admission = None
     elif out['projection'] is not None and out['projection'] == expected_projection():
         projection = out['projection']
     else:
@@ -226,7 +231,8 @@ def build_receipt(inp):
         'host': dict(ident['host']),
         'appliance': {**ident['appliance'], 'buildRecordSHA256s': list(ident['build']['buildRecordSHA256s'])},
         'run': {'runId': ident['runId'], 'hostStartedAtMs': ident['hostStartedAtMs'], **timing},
-        'admission': dict(admission) if admission is not None else dict.fromkeys(BLOCK_KEYS['admission']),
+        'admission': ({key: admission[key] for key in BLOCK_KEYS['admission']} if admission is not None
+                      else dict.fromkeys(BLOCK_KEYS['admission'])),
         'probes': {'projection': projection, 'operations': operations},
         'vsock': dict(vsock),
         'supervision': {'currentChecks': checks[0], 'verified': checks[1], 'windowMs': checks[2],
@@ -301,9 +307,12 @@ def receiver_log(deltas=None):
 
 
 def qualified_input():
-    return {'identity': identity(), 'outcome': {
+    ident = identity()
+    return {'identity': ident, 'outcome': {
         'hostEndedAtMs': 1764086495000, 'challengeToHandoffMs': 41250,
-        'admission': {'roleDigest': sha(b'roles'), 'deviceDigest': sha(b'devices'), 'topologyDigest': sha(b'topology'),
+        # The admission proof's run and manifest (bound to the identity, S2-R47 M5), then the receipt's seven fields.
+        'admission': {'runId': ident['runId'], 'manifestIdentity': ident['appliance']['manifestDigest'],
+                      'roleDigest': sha(b'roles'), 'deviceDigest': sha(b'devices'), 'topologyDigest': sha(b'topology'),
                       'eventCheckpointSequence': 3, 'lostCount': 0, 'probeEpochDigest': sha(b'probe epoch'),
                       'fixtureInventoryDigest': sha(b'fixture inventory')},
         'projection': expected_projection(),
@@ -379,11 +388,13 @@ def vector_inputs():
                                             supervision__terminal__currentChecks=0), FAILED),
         ('admission_missing', changed(q, admission=None), FAILED),
         ('admission_malformed', changed(q, admission__roleDigest='R' * 64), FAILED),
+        ('admission_other_run', changed(q, admission__runId='0' * 32), FAILED),
+        ('admission_other_manifest', changed(q, admission__manifestIdentity='9' * 64), FAILED),
         ('projection_denied', bad_projection, FAILED),
         ('probe_results_missing', changed(q, probeResults=None), FAILED),
         ('operations_denied', bad_log, FAILED),
         ('basis_outside_vocabulary', off_vocabulary, FAILED),
-        ('timing_unknown', changed(q, hostEndedAtMs=-1, challengeToHandoffMs=None), QUALIFIED),
+        ('timing_unknown', changed(q, hostEndedAtMs=None, challengeToHandoffMs=None), QUALIFIED),
         # The writer has no catalogue (scan X15): it writes QUALIFIED, and the verifier refuses the claim.
         ('catalogue_mismatch', flipped, 'VERDICT'),
     ]
@@ -561,6 +572,16 @@ class GateReceiptTests(unittest.TestCase):
         raw = receipt if type(receipt) is bytes else canonical(receipt)
         return v.verify(raw, artifacts=artifacts or self.fixture.artifacts, manifest=manifest or self.fixture.manifest)
 
+    def refusal(self, receipt):
+        """What verify does with RECEIPT, as text: a refusal's code, ACCEPTED:<verdict>, or UNCAUGHT:<exception> for
+        anything that is not a ReceiptError (the verifier's only exception; contract S12)."""
+        try:
+            return 'ACCEPTED:' + self.verify(receipt)
+        except ReceiptError as error:
+            return error.code
+        except Exception as error:   # noqa: BLE001 - the point is to see any other exception as a value
+            return 'UNCAUGHT:' + type(error).__name__
+
     def with_flipped_byte(self, name):
         def change(artifacts, manifest):
             path = manifest if name == 'manifest' else artifacts / name
@@ -670,10 +691,12 @@ class GateReceiptTests(unittest.TestCase):
             (artifacts / 'kernel').symlink_to(artifacts / 'kernel.real')
         artifacts, manifest = self.fixture.copy(link)
         self.assertRaisesRegex(ReceiptError, 'ARTIFACT_MISMATCH', self.verify, R, artifacts=artifacts, manifest=manifest)
+        # The manifest's provenance.sourceRevision is the receipt's repository.commit (S2-R47; Task 18 writes both).
         for change in ({'provenance': {'assemblyMode': 'SYNTHETIC', 'sourceRevision': COMMIT}},
+                       {'provenance': {'assemblyMode': 'NATIVE_ARM64_LINUX', 'sourceRevision': 'f' * 40}},
                        {'payloadState': 'INCOMPLETE'},
                        {'policy': {'bootstrapComposition': {**composition_v2(), 'version': 1}}}):
-            with self.subTest(manifest=sorted(change)):
+            with self.subTest(manifest=json.dumps(change, sort_keys=True)[:90]):
                 value = {**manifest_value(), **change}
                 other = copy.deepcopy(R)
                 other['appliance']['manifestDigest'] = sha(manifest_bytes(value))
@@ -770,6 +793,20 @@ class GateReceiptTests(unittest.TestCase):
                     RAW.replace(b'"version":1', b'"version":1.0'), RAW + b'\n'):
             with self.subTest(raw=raw[:40]):
                 self.assertRaises(ReceiptError, self.verify, raw)
+        # Review I1: an array or object where a string, number or flag belongs (unhashable, so a set membership test
+        # would raise) is refused SCHEMA, never an uncaught exception. Every field, top level, block and row.
+        paths = ['version', 'verdict', 'failureCode', 'profile', 'mode', 'residuals', 'cleanup', *BLOCK_KEYS]
+        paths += ['%s.%s' % (block, key) for block, keys in BLOCK_KEYS.items() if block != 'probes' for key in keys]
+        paths += ['probes.operations.0.' + key for key in sorted(OPERATION_KEYS)]
+        paths += ['probes.projection.0.' + key for key in ('identifier', 'attempted', 'outcome', 'ownedReceiverCount',
+                                                          'receiverBasis')]
+        for path in sorted(paths):
+            for value in ([], {}):
+                with self.subTest(unhashable=path, value=value):
+                    # An empty residual list is a well-formed list of strings, refused by the pin, not the schema.
+                    expected = 'RESIDUALS' if (path, value) == ('residuals', []) else 'SCHEMA'
+                    self.assertEqual(self.refusal(edit(path, value)), expected)
+        self.assertEqual(self.refusal(edit('kind', [])), 'NOT_A_RECEIPT')
 
     def test_receipt_vectors_verify_and_export(self):  # the GATE_RECEIPT_EXCHANGE producer (scan X33)
         # The vectors are this test's reference builder's output; the export is written first, then every vector
@@ -805,6 +842,8 @@ class GateReceiptTests(unittest.TestCase):
         self.assertEqual(codes['stopped_generation_2'], 'SUPERVISION_GENERATION')
         self.assertEqual(codes['missed_initial_deadline'], 'CHALLENGE_EXPIRED')
         self.assertEqual(codes['run_failure_malformed'], 'RUN_FAILED')
+        self.assertEqual((codes['admission_other_run'], codes['admission_other_manifest']),
+                         ('ADMISSION_MISMATCH', 'ADMISSION_MISMATCH'))
         # Every identity the writer refuses is refused by the verifier as well.
         for name, ident in invalid_identities():
             with self.subTest(identity=name):
@@ -841,7 +880,7 @@ class GateReceiptTests(unittest.TestCase):
             "paths = list(opened) + [getattr(module, '__file__', None) for module in list(sys.modules.values())]",
             'loaded = sorted({str(Path(os.fsdecode(path)).resolve()) for path in paths if path',
             "                 and any(Path(os.fsdecode(path)).resolve().is_relative_to(root / part) for part in ('guest', 'host'))})",
-            "print(json.dumps({'qualified': qualified, 'refused': refused, 'loaded': loaded, 'catalogue': len(m.CATALOGUE),"
+            "print(json.dumps({'qualified': qualified, 'refused': refused, 'loaded': loaded, 'catalogue': len(m.catalogue()),"
             " 'catalogueOpened': any(Path(os.fsdecode(p)).name == 'confinement_probe.py' for p in opened)}))",
         ])
         result = subprocess.run([sys.executable, '-B', '-I', '-c', script, str(ROOT), str(raw), str(mismatch),
@@ -872,13 +911,37 @@ class GateReceiptTests(unittest.TestCase):
             argv = ['--receipt', str(path), '--artifacts', str(self.fixture.artifacts),
                     '--manifest', str(self.fixture.manifest), *extra]
             out, err = io.StringIO(), io.StringIO()
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                code = v.main(argv)
+            try:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = v.main(argv)
+            except Exception as error:   # noqa: BLE001 - an escaping exception is an exit-1 crash, shown as a value
+                return 'UNCAUGHT:' + type(error).__name__, out.getvalue(), err.getvalue()
             return code, out.getvalue(), err.getvalue()
         self.assertEqual(run(RAW), (0, '%s %s\n' % (QUALIFIED, sha(RAW)), ''))
         self.assertEqual(run(receipt_of('verified_14')), (78, '', '%s SUPERVISION_INCOMPLETE\n' % FAILED))
         self.assertEqual(run(MEASUREMENT_RECORD), (78, '', 'NOT_A_RECEIPT\n'))
         self.assertEqual(run(RAW, '--verbose'), (78, '', 'USAGE\n'))
+        # Review I1: a refusal is always its code and 78, never a crash (an unhashable basis).
+        self.assertEqual(run(with_operation(R, 'BROWSER.socket-AF_VSOCK', basis=[])), (78, '', 'SCHEMA\n'))
+
+    def test_a_missing_or_unloadable_catalogue_refuses_catalogue_unavailable(self):  # review M9
+        # A copy of the verifier beside no catalogue, an unloadable one and one without 94 operations, run as the CLI.
+        receipt = Path(self.fixture.root) / 'catalogue-receipt.json'
+        receipt.write_bytes(RAW)
+        for name, catalogue in (('missing', None), ('unloadable', b'raise RuntimeError("catalogue")\n'),
+                                ('empty', b'PROBES = {}\n')):
+            with self.subTest(catalogue=name):
+                root = Path(tempfile.mkdtemp(prefix='catalogue-', dir=self.fixture.root))
+                (root / 'appliance').mkdir()
+                shutil.copyfile(ROOT / 'appliance/verify_gate_receipt.py', root / 'appliance/verify_gate_receipt.py')
+                if catalogue is not None:
+                    (root / 'tests/guest').mkdir(parents=True)
+                    (root / 'tests/guest/confinement_probe.py').write_bytes(catalogue)
+                result = subprocess.run([sys.executable, '-B', '-I', str(root / 'appliance/verify_gate_receipt.py'),
+                                         '--receipt', str(receipt), '--artifacts', str(self.fixture.artifacts),
+                                         '--manifest', str(self.fixture.manifest)],
+                                        capture_output=True, text=True, timeout=60)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (78, '', 'CATALOGUE_UNAVAILABLE\n'))
 
 
 def canonical_bytes(value):

@@ -121,20 +121,25 @@ struct GateReceiptIdentity: Sendable {
 
 // MARK: - The run's outcome (Task 13's port, receiver and supervisor; never throws in the writer)
 
+// The admission: the proof's run and manifest (never recorded; they bind the admission to this run, S2-R47 M5), then
+// the receipt's seven admission fields.
 struct GateReceiptAdmission: Equatable, Sendable {
+    let runId:String, manifestIdentity:String
     let roleDigest:String, deviceDigest:String, topologyDigest:String, eventCheckpointSequence:Int, lostCount:Int
     let probeEpochDigest:String, fixtureInventoryDigest:String
 }
 extension GateReceiptAdmission {
     // From the admission proof, with the admitted HANDOFF's checkpoint lostCount and the composition's probe-epoch and
-    // fixture-inventory digests (the S2-R2 adopted expectation).
+    // fixture-inventory digests (the S2-R2 adopted expectation; Task 14 takes them from the admitted HANDOFF, S2-R48).
     init(proof:AdmissionProof, lostCount:Int, probeEpochDigest:String, fixtureInventoryDigest:String) {
-        self.init(roleDigest:proof.roleInventoryDigest,deviceDigest:proof.deviceInventoryDigest,topologyDigest:proof.topologyDigest,
+        self.init(runId:proof.runID,manifestIdentity:proof.manifestIdentity,
+                  roleDigest:proof.roleInventoryDigest,deviceDigest:proof.deviceInventoryDigest,topologyDigest:proof.topologyDigest,
                   eventCheckpointSequence:proof.eventCheckpointSequence,lostCount:lostCount,probeEpochDigest:probeEpochDigest,
                   fixtureInventoryDigest:fixtureInventoryDigest)
     }
     var valid:Bool {
-        [roleDigest,deviceDigest,topologyDigest,probeEpochDigest,fixtureInventoryDigest].allSatisfy { gateHex($0,64) }
+        gateHex(runId,32) && gateHex(manifestIdentity,64)
+            && [roleDigest,deviceDigest,topologyDigest,probeEpochDigest,fixtureInventoryDigest].allSatisfy { gateHex($0,64) }
             && gateSafe(eventCheckpointSequence,from:1) && gateSafe(lostCount)
     }
     var record:SerialJSON {
@@ -177,7 +182,7 @@ extension GateReceiptVsock {
 // Everything the run produced. On a path where supervise never ran (an admission failure), Task 14 passes a
 // SupervisionOutcome with no checks, the port's TERMINAL after its stop and the bounded guest stop.
 struct GateReceiptOutcome: Sendable {
-    let hostEndedAtMs:Int, challengeToHandoffMs:Int?, admission:GateReceiptAdmission?, projection:[GateProjectionRow]?
+    let hostEndedAtMs:Int?, challengeToHandoffMs:Int?, admission:GateReceiptAdmission?, projection:[GateProjectionRow]?
     let probeResults:[ProbeResultRow]?, receiverLog:[ReceiverLogEntry], vsock:GateReceiptVsock, supervision:SupervisionOutcome
     let runFailure:String?
 }
@@ -197,16 +202,21 @@ struct GateReceipt: Sendable {
     var sha256:String { applianceHash(bytes) }
 
     // The receipt of a run. The reasons are checked in this order and the first is the failureCode: the run's own
-    // failure; admission and its projection; the PROBE_RESULTS rows joined with the receiver log; the port-4050 counts
-    // (positiveAccepts == 1, acceptsOutsideWindows == 0, acceptsTotal == 1, S2-R42); admission lostCount == 0;
-    // verified == currentChecks == 15; TERMINAL code STOPPED, generation 1 and lostCount 0 (never stop_owned's status;
-    // Task 4 M3); cleanup PROVEN (TERMINAL's cleanupStatus and every owned cleanup); the guest's own power-off.
+    // failure; admission (this run's proof: its runId and manifest identity) and its projection; the PROBE_RESULTS rows
+    // joined with the receiver log; the port-4050 counts (positiveAccepts == 1, acceptsOutsideWindows == 0,
+    // acceptsTotal == 1, S2-R42); admission lostCount == 0; verified == currentChecks == 15; TERMINAL code STOPPED,
+    // generation 1 and lostCount 0 (never stop_owned's status; Task 4 M3); cleanup PROVEN (TERMINAL's cleanupStatus and
+    // every owned cleanup); the guest's own power-off. Counts that cannot be represented (VSOCK_INVALID,
+    // SUPERVISION_INVALID) are recorded as zeros so a FAILED receipt stays schema-valid.
     static func make(identity:GateReceiptIdentity, outcome:GateReceiptOutcome) -> GateReceipt {
         var reasons:[String] = []
         if let failure = outcome.runFailure { reasons.append(SerialTerminal.validCode(failure) ? failure:"RUN_FAILED") }
-        let admission = outcome.admission.flatMap { $0.valid ? $0:nil }
+        var admission = outcome.admission.flatMap { $0.valid ? $0:nil }
         var projection:[GateProjectionRow] = []
-        if admission == nil { reasons.append("ADMISSION_MISSING") }
+        if let proof = admission, proof.runId != identity.runId || proof.manifestIdentity != identity.appliance.manifestDigest {
+            reasons.append("ADMISSION_MISMATCH")   // another run's or another manifest's proof is never recorded (M5)
+            admission = nil
+        } else if admission == nil { reasons.append("ADMISSION_MISSING") }
         else if let rows = outcome.projection, GateProjectionRow.admitted(rows) { projection = rows }
         else { reasons.append("PROJECTION_DENIED") }
         var operations:[SerialJSON] = []
@@ -295,27 +305,39 @@ struct GateReceipt: Sendable {
         return rows
     }
 
-    // Writes the receipt as a new file at URL: an absolute path outside /private/tmp (contract S12 evidence rules:
-    // durable paths only), created exclusively and never through a link, then synced.
+    // The system temporary areas macOS clears: never a receipt's home (contract S12 evidence rules: never /private/tmp;
+    // durable paths under the evidence root). The per-user /private/var/folders tree is purged too, so it is refused;
+    // the tests' own TMPDIR lies under the evidence root.
+    static let transientDirectories = ["/private/tmp","/private/var/folders"]
+
+    // Writes the receipt as a new file at URL: an absolute path outside the transient directories, created exclusively
+    // and never through a link, then synced with its directory. A failed write or sync removes the partial file, so the
+    // path stays free and nothing truncated is left behind (review M4).
     func write(to url:URL) throws {
         guard url.isFileURL, url.path.hasPrefix("/"), !url.lastPathComponent.isEmpty,
               let resolved = realpath(url.deletingLastPathComponent().path,nil) else { throw GateReceiptFailure.write }
         let directory = String(cString:resolved)
         free(resolved)
-        guard directory != "/private/tmp", !directory.hasPrefix("/private/tmp/") else { throw GateReceiptFailure.write }
-        let fd = open(url.path,O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,0o600)
+        guard !Self.transientDirectories.contains(where:{ directory == $0 || directory.hasPrefix($0 + "/") })
+              else { throw GateReceiptFailure.write }
+        let path = directory + "/" + url.lastPathComponent
+        let fd = open(path,O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,0o600)
         guard fd >= 0 else { throw GateReceiptFailure.write }
-        defer { close(fd) }
-        try bytes.withUnsafeBytes { buffer in
+        let synced = bytes.withUnsafeBytes { buffer -> Bool in
             var written = 0
             while written < buffer.count {
                 let count = Darwin.write(fd,buffer.baseAddress! + written,buffer.count - written)
                 if count < 0, errno == EINTR { continue }
-                guard count > 0 else { throw GateReceiptFailure.write }
+                guard count > 0 else { return false }
                 written += count
             }
+            return fsync(fd) == 0
         }
-        guard fsync(fd) == 0 else { throw GateReceiptFailure.write }
+        close(fd)
+        let parent = open(directory,O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        let parentSynced = parent >= 0 && fsync(parent) == 0
+        if parent >= 0 { close(parent) }
+        guard synced, parentSynced else { unlink(path); throw GateReceiptFailure.write }
     }
 
     // The run's own failure code: the serial port's first failure, else the run's error (a VMFailure in upper snake

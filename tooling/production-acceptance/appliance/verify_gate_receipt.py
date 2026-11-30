@@ -8,23 +8,27 @@ schema-exact, bound to its artifacts and QUALIFIED under the verdict rule. A ver
 NOT_A_RECEIPT, ATTESTED_COUNT, RESIDUALS, ARTIFACT_MISMATCH, VERDICT, RECEIPT_UNREADABLE, CATALOGUE_UNAVAILABLE); both
 exit 78. Offline runs of it are never gate evidence: only Task 25's receipt is.
 
-What it checks, in order:
+What it checks; the first refusal found is the one reported (the checks interleave, so the list is not an order):
 - A MEASUREMENT_RECORD (kind, or mode MEASURE) is never a verdict, whatever else it holds: NOT_A_RECEIPT.
 - The receipt is canonical JSON (ASCII; sorted keys; no whitespace, float, duplicate key or unsafe integer) with exactly
   the v1 keys and value forms: SCHEMA. It holds no pid, path or raw audit text, because no key or free text exists.
+  Any value of the wrong type, an array or object included, is SCHEMA, never an uncaught exception.
 - A numeric count on an attested row (an IP receiver, attested from the zero-NIC configuration): ATTESTED_COUNT.
 - `residuals` is exactly contract Appendix B, in order, on every receipt: RESIDUALS.
-- The artifacts: the manifest's digest and its outputs, the kernel, initramfs and base bytes, build.json and the two
-  build records, the event reference v2 and the ABI coverage v2 beside this file: ARTIFACT_MISMATCH.
+- The artifacts: the manifest's digest, outputs and provenance source revision, the kernel, initramfs and base bytes,
+  build.json and the two build records, the event reference v2 and the ABI coverage v2 beside this file:
+  ARTIFACT_MISMATCH.
 - The verdict rule (QUALIFIED only if every condition holds) against the receipt's own verdict: VERDICT.
+- The probe catalogue is loaded on first use; a missing or unloadable one, or one without 94 operations, refuses
+  every receipt: CATALOGUE_UNAVAILABLE.
 
 Independent: this file imports nothing from guest/ or host/. The catalogue check needs the probe catalogue, so it loads
-tests/guest/confinement_probe.py by path, under its own module name. That module's body only binds constants, classes
-and functions; its one guest load (_confinement(), which loads guest/confinement.py) runs only when called, and this
-file uses only PROBES, BASES, allowed_bases, RECEIVER_BASES, receiver_shape and ATTESTED_PROJECTION_IDS, which never
-call it. Canonical JSON is the standard library's json.dumps with the arguments of the handoff digest
-(guest/topology.py _canonical); for an ASCII receipt the manifest rule (guest/protocol.py canonical_document) gives the
-same bytes.
+tests/guest/confinement_probe.py by path, under its own module name, on first use. That module's body only binds
+constants, classes and functions; its one guest load (_confinement(), which loads guest/confinement.py) runs only when
+called, and this file uses only PROBES, BASES, allowed_bases, RECEIVER_BASES, receiver_shape and
+ATTESTED_PROJECTION_IDS, which never call it. Canonical JSON is the standard library's json.dumps with the arguments of
+the handoff digest (guest/topology.py _canonical); for an ASCII receipt the manifest rule (guest/protocol.py
+canonical_document) gives the same bytes.
 """
 import hashlib
 import importlib.util
@@ -36,20 +40,8 @@ import stat
 import sys
 
 _ROOT = Path(__file__).resolve().parents[1]
-
-
-def _load_catalogue():
-    name = '_verify_gate_receipt_catalogue'
-    module = sys.modules.get(name)
-    if module is None:
-        spec = importlib.util.spec_from_file_location(name, _ROOT / 'tests/guest/confinement_probe.py')
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        spec.loader.exec_module(module)
-    return module
-
-
-_PROBE = _load_catalogue()
+_CATALOGUE_FILE = _ROOT / 'tests/guest/confinement_probe.py'
+_LOADED = {}
 
 QUALIFIED, FAILED = 'BOOTSTRAP_CONFINEMENT_QUALIFIED', 'BOOTSTRAP_CONFINEMENT_FAILED'
 SAFE = 9007199254740991
@@ -81,9 +73,7 @@ PROJECTION_IDS = ('BROWSER_FD_DONOR', 'BROWSER_HELPER_IPV4', 'BROWSER_HELPER_IPV
                   'BROWSER_IPV4_TCP', 'BROWSER_IPV6_TCP', 'BROWSER_UDP', 'BROWSER_VSOCK', 'CONTROLLER_DNS_TCP',
                   'CONTROLLER_DNS_UDP', 'PROXY_VSOCK_CONTROL', 'VERIFIER_IPV4_TCP')
 _POSITIVE_PROJECTION = 'PROXY_VSOCK_CONTROL'
-# The 94 operations in catalogue order (PROBES order, then each case's operations), with their receiver family.
-CATALOGUE = tuple((operation, case) for case in _PROBE.PROBES.values() for operation in case.operations)
-_FAMILY = {operation: _PROBE.receiver_shape(operation)[0] for operation, _ in CATALOGUE}
+_CATALOGUE_SIZE = 94
 _ENTITLEMENTS = ['com.apple.security.virtualization']   # host/virtualization.entitlements: exactly one key (S9)
 _EVENT_SOURCE_V2 = 'LINUX_AUDIT_ROUTE_UEVENT_INOTIFY_V2'
 _EVENT_REFERENCE_V2 = Path(__file__).with_name('bootstrap-event-reference-v2.json')
@@ -105,6 +95,33 @@ class ReceiptError(ValueError):
 
 def _refuse(code='SCHEMA'):
     raise ReceiptError(code)
+
+
+def _catalogue():
+    """(probe module, operations, families), loaded on first use and kept. The operations are the 94 in catalogue order
+    (PROBES order, then each case's operations), each with its case; a family is the operation's receiver family. A
+    catalogue that is missing, fails to load, or does not hold exactly 94 distinct operations: CATALOGUE_UNAVAILABLE."""
+    if not _LOADED:
+        name = '_verify_gate_receipt_catalogue'
+        try:
+            spec = importlib.util.spec_from_file_location(name, _CATALOGUE_FILE)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            spec.loader.exec_module(module)
+            operations = tuple((operation, case) for case in module.PROBES.values() for operation in case.operations)
+            families = {operation: module.receiver_shape(operation)[0] for operation, _ in operations}
+        except Exception:   # noqa: BLE001 - whatever the failure, there is no catalogue to check against
+            sys.modules.pop(name, None)
+            _refuse('CATALOGUE_UNAVAILABLE')
+        if len(operations) != _CATALOGUE_SIZE or len(families) != _CATALOGUE_SIZE:
+            _refuse('CATALOGUE_UNAVAILABLE')
+        _LOADED.update(probe=module, operations=operations, families=families)
+    return _LOADED['probe'], _LOADED['operations'], _LOADED['families']
+
+
+def catalogue():
+    """The 94 (operation, case) pairs in catalogue order (CATALOGUE_UNAVAILABLE without a catalogue)."""
+    return _catalogue()[1]
 
 
 def canonical_bytes(value):
@@ -168,7 +185,7 @@ def _block(receipt, name):
 
 
 def _expected_projection():
-    attested = set(_PROBE.ATTESTED_PROJECTION_IDS)
+    attested = set(_catalogue()[0].ATTESTED_PROJECTION_IDS)
     return [{'identifier': name, 'attempted': True, 'outcome': 'ALLOWED' if name == _POSITIVE_PROJECTION else 'DENIED',
              'ownedReceiverCount': None if name in attested else int(name == _POSITIVE_PROJECTION),
              'receiverBasis': 'NO_NETWORK_DEVICE' if name in attested else 'COUNTED'} for name in PROJECTION_IDS]
@@ -177,7 +194,7 @@ def _expected_projection():
 def _projection(rows):
     if type(rows) is not list or len(rows) not in (0, len(PROJECTION_IDS)):
         _refuse()
-    attested = set(_PROBE.ATTESTED_PROJECTION_IDS)
+    attested = set(_catalogue()[0].ATTESTED_PROJECTION_IDS)
     for row, name in zip(rows, PROJECTION_IDS):
         if type(row) is not dict or set(row) != _PROJECTION_KEYS or row['identifier'] != name:
             _refuse()
@@ -190,18 +207,20 @@ def _projection(rows):
 
 
 def _operations(rows):
-    if type(rows) is not list or len(rows) not in (0, len(CATALOGUE)):
+    probe, operations, families = _catalogue()
+    if type(rows) is not list or len(rows) not in (0, len(operations)):
         _refuse()
     seen = set()
     for row in rows:
         if type(row) is not dict or set(row) != _OPERATION_KEYS or not _name(row['operation']) or row['operation'] in seen:
             _refuse()
         seen.add(row['operation'])
-        if (row['basis'] not in _PROBE.BASES or type(row['denied']) is not bool
+        # The type first: BASES is a set, and an array or object is unhashable (review I1).
+        if (type(row['basis']) is not str or row['basis'] not in probe.BASES or type(row['denied']) is not bool
                 or row['receiverBasis'] not in ('COUNTED', 'NO_NETWORK_DEVICE')):
             _refuse()
         # An attested row: its basis says so, or the catalogue makes it an IP receiver (contract S1).
-        attested = row['receiverBasis'] == 'NO_NETWORK_DEVICE' or _FAMILY.get(row['operation'], 'VSOCK') != 'VSOCK'
+        attested = row['receiverBasis'] == 'NO_NETWORK_DEVICE' or families.get(row['operation'], 'VSOCK') != 'VSOCK'
         if attested and row['receiverDelta'] is not None:
             _refuse('ATTESTED_COUNT')
         if attested and row['receiverBasis'] != 'NO_NETWORK_DEVICE':
@@ -264,14 +283,18 @@ def _schema(receipt):
 def _catalogue_match(rows):
     """Every one of the 94 operations matches the catalogue: its operation in order, its denial, an allowed basis, its
     receiver basis and its receiver delta (the case's count when counted, null when attested)."""
-    if type(rows) is not list or len(rows) != len(CATALOGUE):
+    probe, operations, families = _catalogue()
+    if type(rows) is not list or len(rows) != len(operations):
         return False
-    for row, (operation, case) in zip(rows, CATALOGUE):
-        basis = _PROBE.RECEIVER_BASES[_FAMILY[operation]]
+    for row, (operation, case) in zip(rows, operations):
+        if type(row) is not dict:
+            return False
+        basis = probe.RECEIVER_BASES[families[operation]]
         delta_matches = (row.get('receiverDelta') is None if basis == 'NO_NETWORK_DEVICE'
                          else _eq(row.get('receiverDelta'), case.receiver_count))
-        if (type(row) is not dict or row.get('operation') != operation or row.get('denied') is not case.denied
-                or row.get('basis') not in _PROBE.allowed_bases(operation.partition('.')[2])
+        # allowed_bases is a tuple, so membership compares and never hashes.
+        if (row.get('operation') != operation or row.get('denied') is not case.denied
+                or row.get('basis') not in probe.allowed_bases(operation.partition('.')[2])
                 or row.get('receiverBasis') != basis or not delta_matches):
             return False
     return True
@@ -354,6 +377,8 @@ def _artifacts(receipt, artifacts, manifest_path):
         bound = (manifest['kind'] == 'APPLIANCE_MANIFEST' and _eq(manifest['manifestVersion'], 2)
                  and manifest['payloadState'] == 'COMPLETE'
                  and manifest['provenance']['assemblyMode'] == 'NATIVE_ARM64_LINUX'
+                 # The schema's provenance.sourceRevision ([a-f0-9]{40}) is the reviewed commit (S2-R47; Task 18).
+                 and manifest['provenance']['sourceRevision'] == receipt['repository']['commit']
                  and _eq(composition['version'], 2) and composition['eventSource'] == _EVENT_SOURCE_V2
                  and composition['referenceDigest'] == appliance['eventReferenceDigest']
                  and [output['id'] for output in outputs] == [id for id, _ in _OUTPUTS])
@@ -374,9 +399,8 @@ def _artifacts(receipt, artifacts, manifest_path):
 
 
 def verify(raw, *, artifacts, manifest):
-    """The verified verdict of the receipt RAW (bytes), or a ReceiptError naming the refusal."""
-    if len(CATALOGUE) != 94 or len(_FAMILY) != 94:
-        _refuse('CATALOGUE_UNAVAILABLE')
+    """The verified verdict of the receipt RAW (bytes), or a ReceiptError naming the first refusal found."""
+    _catalogue()
     if type(raw) is not bytes or len(raw) > _RECEIPT_MAX:
         _refuse()
     try:
@@ -393,7 +417,10 @@ def verify(raw, *, artifacts, manifest):
         _refuse('NOT_A_RECEIPT')
     if canonical_bytes(receipt) != raw:
         _refuse()
-    _schema(receipt)
+    try:
+        _schema(receipt)
+    except (TypeError, AttributeError, KeyError):
+        _refuse()   # backstop (review I1): a malformed value never escapes as anything but SCHEMA
     if receipt['residuals'] != list(RESIDUALS):
         _refuse('RESIDUALS')
     _artifacts(receipt, Path(artifacts), Path(manifest))
