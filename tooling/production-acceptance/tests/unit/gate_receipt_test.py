@@ -776,8 +776,8 @@ class GateReceiptTests(unittest.TestCase):
         # is checked with the independent verifier (a refusal fails this test, and BROAD with it).
         built = [(name, build_receipt(inp), inp, expected) for name, inp, expected in vector_inputs()]
         vectors = [{'name': name, 'input': inp, 'receipt': canonical(receipt).decode('ascii'),
-                    'verdict': receipt['verdict'], 'failureCode': receipt['failureCode']}
-                   for name, receipt, inp, _ in built]
+                    'sha256': sha(canonical(receipt)), 'verdict': receipt['verdict'],
+                    'failureCode': receipt['failureCode']} for name, receipt, inp, _ in built]
         refused = [{'name': name, 'identity': ident} for name, ident in invalid_identities()]
         measurement = canonical(MEASUREMENT_RECORD)
         valid, invalid = build_json_forms()
@@ -821,9 +821,14 @@ class GateReceiptTests(unittest.TestCase):
         raw.write_bytes(RAW)
         mismatch = Path(self.fixture.root) / 'mismatch.json'
         mismatch.write_bytes(canonical(receipt_of('catalogue_mismatch')))
+        # A fresh interpreter: an audit hook records every file it opens (a load registered in sys.modules or not),
+        # then the verifier is loaded and run on a QUALIFIED receipt and on a catalogue mismatch.
         script = '\n'.join([
-            'import importlib.util, json, sys',
+            'import importlib.util, json, os, sys',
             'from pathlib import Path',
+            'opened = []',
+            "sys.addaudithook(lambda event, args: opened.append(args[0]) if event == 'open' and args"
+            " and isinstance(args[0], (str, bytes, os.PathLike)) else None)",
             'root = Path(sys.argv[1])',
             "spec = importlib.util.spec_from_file_location('vgr', root / 'appliance/verify_gate_receipt.py')",
             "m = importlib.util.module_from_spec(spec); sys.modules['vgr'] = m; spec.loader.exec_module(m)",
@@ -833,20 +838,20 @@ class GateReceiptTests(unittest.TestCase):
             '    m.verify(Path(sys.argv[3]).read_bytes(), **kw); refused = None',
             'except m.ReceiptError as error:',
             '    refused = error.code',
-            'loaded = []',
-            'for module in list(sys.modules.values()):',
-            "    path = getattr(module, '__file__', None)",
-            '    if path:',
-            '        resolved = Path(path).resolve()',
-            "        if any(resolved.is_relative_to(root / part) for part in ('guest', 'host')): loaded.append(str(resolved))",
-            "print(json.dumps({'qualified': qualified, 'refused': refused, 'loaded': loaded, 'catalogue': len(m.CATALOGUE)}))",
+            "paths = list(opened) + [getattr(module, '__file__', None) for module in list(sys.modules.values())]",
+            'loaded = sorted({str(Path(os.fsdecode(path)).resolve()) for path in paths if path',
+            "                 and any(Path(os.fsdecode(path)).resolve().is_relative_to(root / part) for part in ('guest', 'host'))})",
+            "print(json.dumps({'qualified': qualified, 'refused': refused, 'loaded': loaded, 'catalogue': len(m.CATALOGUE),"
+            " 'catalogueOpened': any(Path(os.fsdecode(p)).name == 'confinement_probe.py' for p in opened)}))",
         ])
         result = subprocess.run([sys.executable, '-B', '-I', '-c', script, str(ROOT), str(raw), str(mismatch),
                                  str(self.fixture.artifacts), str(self.fixture.manifest)],
                                 capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
-        self.assertEqual(report, {'qualified': QUALIFIED, 'refused': 'VERDICT', 'loaded': [], 'catalogue': 94})
+        # The hook sees files: the catalogue it does load is seen, and nothing under guest/ or host/ is.
+        self.assertEqual(report, {'qualified': QUALIFIED, 'refused': 'VERDICT', 'loaded': [], 'catalogue': 94,
+                                  'catalogueOpened': True})
 
     def test_receipt_canonicalisation_is_the_handoff_and_manifest_rule(self):
         for name in ('qualified', 'missed_initial_deadline', 'terminal_missing'):

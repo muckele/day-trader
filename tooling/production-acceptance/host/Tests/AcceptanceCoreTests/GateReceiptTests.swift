@@ -287,6 +287,7 @@ private func freshDirectory() throws -> URL {
             let receipt = GateReceipt.make(identity:try vectorIdentity(try object(input["identity"],"identity")),
                                            outcome:try vectorOutcome(try object(input["outcome"],"outcome")))
             #expect(String(decoding:receipt.bytes,as:UTF8.self) == (entry["receipt"] as? String), "\(name)")
+            #expect(receipt.sha256 == (entry["sha256"] as? String), "\(name)")   // the digest the CLI prints
             #expect(receipt.verdict.rawValue == (entry["verdict"] as? String), "\(name)")
             #expect(receipt.failureCode == (entry["failureCode"] as? String), "\(name)")
         }
