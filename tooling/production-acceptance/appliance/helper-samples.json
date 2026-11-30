@@ -1,0 +1,169 @@
+{
+  "version": 1,
+  "samples": [
+    {
+      "id": "aarch32-syscall",
+      "source": "appliance/make_aarch32_sample.py",
+      "defines": [],
+      "installedPath": "/opt/acceptance/tests/fixtures/aarch32-syscall",
+      "privilegeMarker": null,
+      "killSyscall": null
+    },
+    {
+      "id": "alternate-entry",
+      "source": "tests/fixtures/src/alternate_entry.c",
+      "defines": [],
+      "installedPath": "/opt/acceptance/tests/fixtures/alternate-entry",
+      "privilegeMarker": null,
+      "killSyscall": 1073742022
+    },
+    {
+      "id": "capability-attempt",
+      "source": "tests/fixtures/src/capability_attempt.c",
+      "defines": [],
+      "installedPath": "/opt/acceptance/tests/fixtures/capability-attempt",
+      "privilegeMarker": "FILE_CAPABILITY",
+      "killSyscall": null
+    },
+    {
+      "id": "chromium-crash-ipv4",
+      "source": "tests/fixtures/src/net_attempt.c",
+      "defines": [
+        "FAMILY=IPV4",
+        "POSITION=crash"
+      ],
+      "installedPath": "/opt/acceptance/tests/fixtures/chromium-crash-ipv4",
+      "privilegeMarker": null,
+      "killSyscall": null
+    },
+    {
+      "id": "chromium-crash-ipv6",
+      "source": "tests/fixtures/src/net_attempt.c",
+      "defines": [
+        "FAMILY=IPV6",
+        "POSITION=crash"
+      ],
+      "installedPath": "/opt/acceptance/tests/fixtures/chromium-crash-ipv6",
+      "privilegeMarker": null,
+      "killSyscall": null
+    },
+    {
+      "id": "chromium-crash-vsock",
+      "source": "tests/fixtures/src/net_attempt.c",
+      "defines": [
+        "FAMILY=VSOCK",
+        "POSITION=crash"
+      ],
+      "installedPath": "/opt/acceptance/tests/fixtures/chromium-crash-vsock",
+      "privilegeMarker": null,
+      "killSyscall": null
+    },
+    {
+      "id": "chromium-gpu-ipv4",
+      "source": "tests/fixtures/src/net_attempt.c",
+      "defines": [
+        "FAMILY=IPV4",
+        "POSITION=gpu"
+      ],
+      "installedPath": "/opt/acceptance/tests/fixtures/chromium-gpu-ipv4",
+      "privilegeMarker": null,
+      "killSyscall": null
+    },
+    {
+      "id": "chromium-gpu-ipv6",
+      "source": "tests/fixtures/src/net_attempt.c",
+      "defines": [
+        "FAMILY=IPV6",
+        "POSITION=gpu"
+      ],
+      "installedPath": "/opt/acceptance/tests/fixtures/chromium-gpu-ipv6",
+      "privilegeMarker": null,
+      "killSyscall": null
+    },
+    {
+      "id": "chromium-gpu-vsock",
+      "source": "tests/fixtures/src/net_attempt.c",
+      "defines": [
+        "FAMILY=VSOCK",
+        "POSITION=gpu"
+      ],
+      "installedPath": "/opt/acceptance/tests/fixtures/chromium-gpu-vsock",
+      "privilegeMarker": null,
+      "killSyscall": null
+    },
+    {
+      "id": "chromium-network-ipv4",
+      "source": "tests/fixtures/src/net_attempt.c",
+      "defines": [
+        "FAMILY=IPV4",
+        "POSITION=network"
+      ],
+      "installedPath": "/opt/acceptance/tests/fixtures/chromium-network-ipv4",
+      "privilegeMarker": null,
+      "killSyscall": null
+    },
+    {
+      "id": "chromium-network-ipv6",
+      "source": "tests/fixtures/src/net_attempt.c",
+      "defines": [
+        "FAMILY=IPV6",
+        "POSITION=network"
+      ],
+      "installedPath": "/opt/acceptance/tests/fixtures/chromium-network-ipv6",
+      "privilegeMarker": null,
+      "killSyscall": null
+    },
+    {
+      "id": "chromium-network-vsock",
+      "source": "tests/fixtures/src/net_attempt.c",
+      "defines": [
+        "FAMILY=VSOCK",
+        "POSITION=network"
+      ],
+      "installedPath": "/opt/acceptance/tests/fixtures/chromium-network-vsock",
+      "privilegeMarker": null,
+      "killSyscall": null
+    },
+    {
+      "id": "exec-ipv4",
+      "source": "tests/fixtures/src/net_attempt.c",
+      "defines": [
+        "FAMILY=IPV4",
+        "POSITION=exec"
+      ],
+      "installedPath": "/opt/acceptance/tests/fixtures/exec-ipv4",
+      "privilegeMarker": null,
+      "killSyscall": null
+    },
+    {
+      "id": "exec-ipv6",
+      "source": "tests/fixtures/src/net_attempt.c",
+      "defines": [
+        "FAMILY=IPV6",
+        "POSITION=exec"
+      ],
+      "installedPath": "/opt/acceptance/tests/fixtures/exec-ipv6",
+      "privilegeMarker": null,
+      "killSyscall": null
+    },
+    {
+      "id": "exec-vsock",
+      "source": "tests/fixtures/src/net_attempt.c",
+      "defines": [
+        "FAMILY=VSOCK",
+        "POSITION=exec"
+      ],
+      "installedPath": "/opt/acceptance/tests/fixtures/exec-vsock",
+      "privilegeMarker": null,
+      "killSyscall": null
+    },
+    {
+      "id": "setuid-attempt",
+      "source": "tests/fixtures/src/setuid_attempt.c",
+      "defines": [],
+      "installedPath": "/opt/acceptance/tests/fixtures/setuid-attempt",
+      "privilegeMarker": "SETUID_ROOT",
+      "killSyscall": null
+    }
+  ]
+}

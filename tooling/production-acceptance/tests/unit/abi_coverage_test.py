@@ -482,6 +482,14 @@ R13_LITERALS = {
                                 '(:1238) and sets enabled, failure, pid, rate_limit, backlog_limit, lost, backlog, '
                                 'feature_bitmap and both wait fields (:1239-1250), never mask, before audit_send_reply '
                                 '(:1251): the reply mask word is always 0'),
+    # Stage 2 Task 10 (scan X37): the AArch32 sample generator's two Linux values outside the AArch64 ABI inventory
+    # (AARCH32_SAMPLE_LITERALS names them).
+    'EM_ARM': (40, 'R13 (Task 10, X37): linux-6.8/include/uapi/linux/elf-em.h:26 #define EM_ARM 40, the ELF machine '
+                   'compat_elf_check_arch requires (arch/arm64/kernel/process.c:607-608); an AArch32 value, not in the '
+                   'AArch64 inventory'),
+    'AARCH32_NR_GETPID': (20, 'R13 (Task 10, X37): linux-6.8/arch/arm64/include/asm/unistd32.h:53 #define __NR_getpid '
+                              '20 (arch/arm/tools/syscall.tbl:34), the AArch32 number the compat entry reads from r7 '
+                              '(arch/arm64/kernel/syscall.c:159-162); an AArch32 value, not in the AArch64 inventory'),
 }
 # Task 10: literals of the guest probe catalogue that are probe choices, not ABI values. They are named only at
 # PROBE_FILE syscall sites and struct calls (never by build_filter, so POLICY_VALUES is unchanged).
@@ -853,6 +861,8 @@ PROBE_ABI_CONSTANTS = {
     '_ECONNREFUSED': 'ECONNREFUSED', '_SIGSYS': 'SIGSYS', '_SOL_SOCKET': 'SOL_SOCKET', '_SCM_RIGHTS': 'SCM_RIGHTS',
     # Stage 2 Task 4 (S2-D4 A): the expected kill record's arch and code (audit_seccomp, kernel/auditsc.c:3008-3011).
     '_AUDIT_ARCH_AARCH64': 'AUDIT_ARCH_AARCH64', '_SECCOMP_RET_KILL_PROCESS': 'SECCOMP_RET_KILL_PROCESS',
+    # Stage 2 Task 10 (S2-D15 A, S2-D17 A): the fork path's distinct ENETUNREACH exit (an existing coverage id).
+    '_ENETUNREACH': 'ENETUNREACH',
 }
 # The accepted denial errno sets, in order; none holds EBADF (T8-01). _denial_errnos returns exactly these, in order.
 PROBE_DENIAL_SETS = {
@@ -867,15 +877,26 @@ PROBE_DENIAL_RETURNS = ('_CREDENTIAL_DENIAL', '_PROC_FD_REFUSED', '_ABSENT_OR_DE
                         '_KERNEL_DENIAL')
 # Every comparison in the probe whose left operand is an errno, the helper's exit code or signal, or a control
 # message's (level, kind): qualname -> [(left, operator, comparator)] in source order. Exit codes 0, 23 and 24 are this
-# module's own child protocol; the only signal is SIGSYS (T8-02).
+# module's own child protocol; the only signal is SIGSYS (T8-02). Stage 2 Task 10: the fork path compares no errno (it
+# maps one through PROBE_HELPER_ERRNO_EXITS), and the parent's one accepted denial exit is _HELPER_EXIT_DENIED.
 PROBE_ABI_COMPARES = {
     'NativeProbePort._denial': [('error.errno', 'NotIn', '_denial_errnos(name)')],
     'NativeProbeContext.receive_rights': [('(level, kind)', 'NotEq', '(_SOL_SOCKET, _SCM_RIGHTS)')],
     'NativeProbeContext.inherited_endpoint_not_socket': [('error.errno', 'NotEq', '_ENOTSOCK')],
-    'NativeProbeContext._helper': [('error.errno', 'Eq', '_EPERM'), ('error.errno', 'Eq', '_ENOEXEC'),
-                                   ('code', 'Eq', '24'), ('-code', 'NotEq', '_SIGSYS'), ('code', 'Eq', '23'),
-                                   ('code', 'NotEq', '0')],
+    'NativeProbeContext._helper': [('error.errno', 'Eq', '_ENOEXEC'), ('code', 'Eq', '24'), ('-code', 'NotEq', '_SIGSYS'),
+                                   ('code', 'Eq', '_HELPER_EXIT_DENIED'), ('code', 'NotEq', '0')],
 }
+# Stage 2 Task 10 (S2-D15 A, S2-D17 A; scan X21): the helper exit protocol of the probe's fork path, shared with the
+# samples' protocol block (helper_samples_test binds the C table to these): exit constant -> code, and the one
+# errno -> exit table in order. Any other errno exits _HELPER_EXIT_OTHER_ERRNO; acceptance is unchanged until Task 23.
+PROBE_HELPER_EXIT_CODES = {'_HELPER_EXIT_DENIED': 23, '_HELPER_EXIT_NO_ROUTE': 25, '_HELPER_EXIT_OTHER_ERRNO': 26}
+PROBE_HELPER_ERRNO_EXITS = (('_EPERM', '_HELPER_EXIT_DENIED'), ('_EACCES', '_HELPER_EXIT_DENIED'),
+                            ('_ENETUNREACH', '_HELPER_EXIT_NO_ROUTE'))
+# Every _exit of the helper's forked child, in source order: the errno mapping, success, the AArch32 exec refusal and
+# the two setup-error exits.
+PROBE_HELPER_CHILD_EXITS = ['b.os._exit(_helper_errno_exit(error.errno))', 'b.os._exit(0)',
+                            "b.os._exit(24 if name == 'AArch32-audit' and error.errno == _ENOEXEC else 78)",
+                            'b.os._exit(78)', 'b.os._exit(78)']
 # Every errno the probe raises itself: (qualname, exception, errno argument, text) in source order.
 PROBE_ERRNO_RAISES = (
     ('NativeProbePort._operation', 'PermissionError', '_EPERM', 'FD_INVENTORY_BOUNDARY'),
@@ -959,6 +980,83 @@ PROBE_PACK_VALUES = {
     ('_ProbeFixturesCore.run_confined.child', 1): ('_FRAME_LENGTH', {}),
     ('_ProbeFixturesCore.run_confined.child', 2): ('_FRAME_LENGTH', {}),
     ('_ProbeFixturesCore.run_confined', 0): ('_FRAME_LENGTH', {}),
+}
+
+# --- Stage 2 Task 10: the helper sample sources and the AArch32 sample generator (S2-D15 A; scan X1, X37) ------------
+HELPER_SOURCE_DIR = ROOT / 'tests/fixtures/src'
+AARCH32_SAMPLE_PATH = ROOT / 'appliance/make_aarch32_sample.py'
+# The helper protocol values the samples share with the probe's frame writer and fork path (helper_samples_test binds
+# each to its Python counterpart), and the alternate-entry sample's high bit: not Linux ABI.
+HELPER_PROTOCOL_LITERALS = {
+    'FRAME_FD': (3, "the probe's fork child places the frame pipe's read end at FD3 (dup2(target[0], 3))"),
+    'MARKER_FD': (4, "the probe's fork child places the marker pipe's write end at FD4 (dup2(marker[1], 4))"),
+    'FRAME_LENGTH_BYTES': (4, "the probe's little-endian 4-byte frame length prefix (_FRAME_LENGTH, '<I')"),
+    'FRAME_LIMIT': (512, 'the largest frame the probe writes: _helper refuses len(frame) > 512'),
+    'EXIT_ATTEMPT_SUCCEEDED': (0, 'an attempt that was not refused, as the fork path exits _exit(0)'),
+    'EXIT_DENIED': (23, 'EPERM or EACCES, the one exit the parent accepts as a denial (_HELPER_EXIT_DENIED)'),
+    'EXIT_NO_ROUTE': (25, 'ENETUNREACH (_HELPER_EXIT_NO_ROUTE), never accepted before Task 23 decides it (S2-D17 A)'),
+    'EXIT_OTHER_ERRNO': (26, 'any other errno (_HELPER_EXIT_OTHER_ERRNO)'),
+    'EXIT_FRAME_ERROR': (78, 'a frame, marker or delivery error, as the fork path exits _exit(78) on a setup error'),
+    'ALTERNATE_ENTRY_BIT': (0x40000000, 'bit 30 of the syscall number: inside NR_HIGH_BITS_MASK, which every outer '
+                                        'filter kills before dispatch, and below bit 31, so the int number stays '
+                                        'positive (never NO_SYSCALL -1)'),
+}
+_HELPER_PROTOCOL_DEFINES = {name: name for name in HELPER_PROTOCOL_LITERALS if name != 'ALTERNATE_ENTRY_BIT'}
+# Every #define of an integer literal in each sample source -> the coverage v2 id, POLICY_LITERALS or
+# PROBE_POLICY_LITERALS name, or HELPER_PROTOCOL_LITERALS name it equals. No source holds any other integer literal than
+# 0 and 1, and no my_syscallN argument is an integer literal.
+HELPER_SOURCE_DEFINES = {
+    'net_attempt.c': {**_HELPER_PROTOCOL_DEFINES, 'SAMPLE_AF_INET': 'AF_INET', 'SAMPLE_AF_INET6': 'AF_INET6',
+                      'SAMPLE_AF_VSOCK': 'AF_VSOCK', 'SAMPLE_SOCK_STREAM': 'SOCK_STREAM',
+                      'SAMPLE_PROTOCOL_DEFAULT': 'PROTOCOL_DEFAULT'},
+    'alternate_entry.c': {**_HELPER_PROTOCOL_DEFINES, 'SAMPLE_AF_VSOCK': 'AF_VSOCK', 'SAMPLE_SOCK_STREAM': 'SOCK_STREAM',
+                          'SAMPLE_PROTOCOL_DEFAULT': 'PROTOCOL_DEFAULT', 'ALTERNATE_ENTRY_BIT': 'ALTERNATE_ENTRY_BIT'},
+    'setuid_attempt.c': {**_HELPER_PROTOCOL_DEFINES, 'ROOT_UID': 'ROOT_ID'},
+    'capability_attempt.c': {**_HELPER_PROTOCOL_DEFINES, 'SELF_PID': 'CAPSET_HEADER_PID'},
+}
+# Every module constant of the AArch32 sample generator -> (value, justification citing the pinned archive). EM_ARM and
+# the AArch32 __NR_getpid are R13_LITERALS (scan X37); the A32 encodings are the kernel's own.
+AARCH32_SAMPLE_LITERALS = {
+    '_ELFMAG': (b'\x7fELF', 'linux-6.8/include/uapi/linux/elf.h:344-349 ELFMAG0 0x7f then E, L, F; SELFMAG 4'),
+    '_ELFCLASS32': (1, 'linux-6.8/include/uapi/linux/elf.h:352 ELFCLASS32, at e_ident[EI_CLASS] (EI_CLASS 4, :338)'),
+    '_ELFDATA2LSB': (1, 'linux-6.8/include/uapi/linux/elf.h:357 ELFDATA2LSB, at e_ident[EI_DATA] (EI_DATA 5, :339)'),
+    '_EV_CURRENT': (1, 'linux-6.8/include/uapi/linux/elf.h:361 EV_CURRENT, in e_ident[EI_VERSION] (EI_VERSION 6, :340) '
+                       'and e_version'),
+    '_ELFOSABI_NONE': (0, 'linux-6.8/include/uapi/linux/elf.h:364 ELFOSABI_NONE, at e_ident[EI_OSABI] (EI_OSABI 7, '
+                          ':341); the rest of e_ident from EI_PAD (:342) is zero'),
+    '_EI_NIDENT': (16, 'linux-6.8/include/uapi/linux/elf.h:207 EI_NIDENT 16, the e_ident length'),
+    '_ET_EXEC': (2, 'linux-6.8/include/uapi/linux/elf.h:72 ET_EXEC, a fixed-address executable'),
+    '_EM_ARM': R13_LITERALS['EM_ARM'],
+    '_EF_ARM_EABI_VER5': (0x05000000, 'linux-6.8/arch/arm/include/asm/elf.h:31 EF_ARM_EABI_VER5; compat_elf_check_arch '
+                                      'refuses a zero EF_ARM_EABI_MASK field (arch/arm64/kernel/process.c:610, '
+                                      'arch/arm64/include/asm/elf.h:215)'),
+    '_PT_LOAD': (1, 'linux-6.8/include/uapi/linux/elf.h:27 PT_LOAD'),
+    '_PF_R': (4, 'linux-6.8/include/uapi/linux/elf.h:245 PF_R'),
+    '_PF_X': (1, 'linux-6.8/include/uapi/linux/elf.h:247 PF_X'),
+    '_ELF32_EHDR': ('<16sHHIIIIIHHHHHH', 'linux-6.8/include/uapi/linux/elf.h:209-224 struct elf32_hdr: e_ident[16], '
+                                         'two Elf32_Half, five 4-byte Elf32_Word/Addr/Off, six Elf32_Half (:9-13); 52 '
+                                         'bytes, little-endian (ELFDATA2LSB)'),
+    '_ELF32_PHDR': ('<8I', 'linux-6.8/include/uapi/linux/elf.h:249-258 struct elf32_phdr: eight 4-byte '
+                           'Elf32_Word/Off/Addr fields; 32 bytes'),
+    '_NO_SECTIONS': (0, 'linux-6.8/include/uapi/linux/elf.h:216, :221-223 no section header table: e_shoff, '
+                        'e_shentsize and e_shnum are 0 and e_shstrndx is SHN_UNDEF (0, :299)'),
+    '_ONE_SEGMENT': (1, 'linux-6.8/include/uapi/linux/elf.h:220 e_phnum: the one PT_LOAD segment'),
+    '_SEGMENT_OFFSET': (0, 'linux-6.8/include/uapi/linux/elf.h:251 p_offset 0: the segment maps the file from its first '
+                           'byte, so the headers and the code share it'),
+    '_LOAD_ADDRESS': (0x10000, 'a sample choice for p_vaddr/p_paddr: a multiple of the largest arm64 page size, 64 KiB '
+                               '(linux-6.8/arch/arm64/Kconfig:1272 ARM64_64K_PAGES), above the default mmap_min_addr '
+                               '4096 (mm/Kconfig:726-729)'),
+    '_SEGMENT_ALIGN': (0x10000, 'p_align: the largest arm64 page size, a power of two as maximum_alignment requires '
+                                '(linux-6.8/fs/binfmt_elf.c:477-489)'),
+    '_AARCH32_NR_GETPID': R13_LITERALS['AARCH32_NR_GETPID'],
+    '_A32_MOV_R7_IMM8': (0xe3a07000, "linux-6.8/arch/arm64/kernel/sigreturn32.S:25 the kernel's own A32 'mov r7, "
+                                     "#imm8': bytes imm8, 0x70, 0xa0, 0xe3, little-endian"),
+    '_A32_SVC_0': (0xef000000, "linux-6.8/arch/arm64/kernel/sigreturn32.S:26 the kernel's own A32 'svc #imm': bytes "
+                               "imm, 0x00, 0x00, 0xef; imm 0 here"),
+    '_A32_BUG': (0xe7f001f2, 'linux-6.8/arch/arm/include/asm/bug.h:18 BUG_INSTR_VALUE, the permanently undefined A32 '
+                             'instruction the ARM kernel itself executes for BUG()'),
+    '_A32_INSTRUCTION': ('<I', 'linux-6.8/include/uapi/linux/elf.h:357 an A32 instruction is one 32-bit word, '
+                               'little-endian in an ELFDATA2LSB file'),
 }
 
 # --- Stage 2 Task 3: guest/event_port.py (scan X1) -------------------------------------------------------------------
@@ -1236,6 +1334,51 @@ def _function(tree, name):
     return next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == name)
 
 
+# Stage 2 Task 10: a C integer literal token (with its suffix), and a line that is exactly an object-like #define of one.
+_C_INT = re.compile(r'\b(0[xX][0-9a-fA-F]+|[0-9]+)[uUlL]*\b')
+_C_LITERAL_DEFINE = re.compile(r'[ \t]*#[ \t]*define[ \t]+(\w+)[ \t]+(0[xX][0-9a-fA-F]+|[0-9]+)[uUlL]*[ \t]*')
+
+
+def _c_code(path):
+    """The C source at PATH without comments and with every string and character literal emptied; a block comment
+    keeps its newlines, so the line structure stays."""
+    text, out, i = path.read_text(encoding='ascii'), [], 0
+    while i < len(text):
+        if text.startswith('/*', i):
+            end = text.index('*/', i + 2)
+            out.append(' ' + '\n' * text.count('\n', i, end))
+            i = end + 2
+        elif text.startswith('//', i):
+            end = text.find('\n', i)
+            i = len(text) if end < 0 else end
+        elif text[i] in '"\'':
+            j = i + 1
+            while text[j] != text[i]:
+                j += 2 if text[j] == '\\' else 1
+            out.append(text[i] * 2)
+            i = j + 1
+        else:
+            out.append(text[i])
+            i += 1
+    return ''.join(out)
+
+
+def _c_syscall_args(code):
+    """The argument texts of every my_syscallN(...) call in CODE, split at top-level commas."""
+    calls = []
+    for match in re.finditer(r'\bmy_syscall[0-6]\s*\(', code):
+        depth, start, i, args = 1, match.end(), match.end(), []
+        while depth:
+            depth += {'(': 1, ')': -1}.get(code[i], 0)
+            if code[i] == ',' and depth == 1:
+                args.append(code[start:i].strip())
+                start = i + 1
+            i += 1
+        args.append(code[start:i - 1].strip())
+        calls.append(args)
+    return calls
+
+
 class CodeBindingTests(unittest.TestCase):
     """Binds the Linux ABI literals of the guest Python modules (confinement.py, proxy.py, storage.py, topology.py;
     intake.py and protocol.py carry none) and of the guest probe catalogue tests/guest/confinement_probe.py (Task 10)
@@ -1249,6 +1392,10 @@ class CodeBindingTests(unittest.TestCase):
     topology port's open flags (TOPOLOGY_ABI_CONSTANTS), its one flag set, its one open call and the ints of the port
     and device source bodies in guest/topology.py (TOPOLOGY_PORT_*). Stage 2 Task 7 binds the Node runtime kind
     classifier in guest/confinement.py: its anonymous-inode links, pipe link form and access modes (NODE_RUNTIME_*).
+    Stage 2 Task 10 binds the probe fork path's helper exits (PROBE_HELPER_*), every integer literal of the helper
+    sample C sources under tests/fixtures/src (HELPER_SOURCE_DEFINES) and every constant of the AArch32 sample
+    generator appliance/make_aarch32_sample.py (AARCH32_SAMPLE_LITERALS; EM_ARM and the AArch32 __NR_getpid are
+    R13_LITERALS, scan X37).
 
     Known uncovered ABI surface (ruling R13), deliberately NOT derived here: the capset structs (only divisibility of
     bytearray(24) by _LINUX_CAPABILITY_U32S_3 is checked; the 12-byte element size is not derivable), struct
@@ -2405,6 +2552,128 @@ class CodeBindingTests(unittest.TestCase):
                 self.assertEqual(set(literal), set(named))
                 for index, name in named.items():
                     self.assertEqual(literal[index], self.resolve_at((PROBE_FILE,) + key, name), (key, index, name))
+
+    # --- Stage 2 Task 10: the fork path's exits, the helper sample sources and the AArch32 generator ------------------
+    def test_probe_fork_path_errno_exits_are_named(self):
+        """Stage 2 Task 10 (S2-D15 A, S2-D17 A; scan X21): the fork child maps an attempt's errno through
+        _HELPER_ERRNO_EXITS alone. Its rows are exactly PROBE_HELPER_ERRNO_EXITS (covered errnos, named exits), any other
+        errno exits _HELPER_EXIT_OTHER_ERRNO, the child's exits are exactly PROBE_HELPER_CHILD_EXITS, and the parent
+        accepts exactly _HELPER_EXIT_DENIED (PROBE_ABI_COMPARES): acceptance is unchanged until Task 23."""
+        values = self.probe_module_values()
+        for name, code in PROBE_HELPER_EXIT_CODES.items():
+            with self.subTest(exit=name):
+                self.assertIsInstance(values.get(name), ast.Constant)
+                self.assertEqual(values[name].value, code)
+        table = values.get('_HELPER_ERRNO_EXITS')
+        self.assertIsInstance(table, ast.Tuple)
+        self.assertEqual([tuple(ast.unparse(e) for e in row.elts) for row in table.elts], list(PROBE_HELPER_ERRNO_EXITS))
+        self.assertEqual([self.covered(PROBE_ABI_CONSTANTS[errno]) for errno, _ in PROBE_HELPER_ERRNO_EXITS],
+                         [self.covered('EPERM'), self.covered('EACCES'), self.covered('ENETUNREACH')])
+        self.assertEqual([ast.unparse(n) for n in self.nodes(PROBE_FILE, '_helper_errno_exit', ast.Return)],
+                         ['return dict(_HELPER_ERRNO_EXITS).get(errno, _HELPER_EXIT_OTHER_ERRNO)'])
+        function = self.nodes(PROBE_FILE, '_helper_errno_exit', ast.FunctionDef)
+        self.assertEqual(len(function), 1)
+        self.assertEqual(_int_constants(function[0]), [])
+        exits = [ast.unparse(n) for n in self.nodes(PROBE_FILE, 'NativeProbeContext._helper', ast.Call)
+                 if ast.unparse(n.func) == 'b.os._exit']
+        self.assertEqual(exits, PROBE_HELPER_CHILD_EXITS)
+
+    def helper_value(self, name):
+        """A HELPER_PROTOCOL_LITERALS, PROBE_POLICY_LITERALS, POLICY_LITERALS, R13_LITERALS or coverage v2 value."""
+        if name in HELPER_PROTOCOL_LITERALS:
+            return HELPER_PROTOCOL_LITERALS[name][0]
+        if name in PROBE_POLICY_LITERALS:
+            return PROBE_POLICY_LITERALS[name][0]
+        return self.resolve(name)
+
+    def test_helper_sample_source_literals_are_bound(self):
+        """Stage 2 Task 10 (S2-D15 A; scan X1, X37): every integer literal of each helper sample source is the value of
+        one listed object-like #define, which equals its coverage v2 symbol, policy literal or helper protocol literal;
+        only 0 and 1 appear elsewhere, and no raw syscall takes a literal argument. Kernel names (__NR_*, errnos, the
+        capability header) stay symbolic and come from the pinned tree's headers at construction. The alternate-entry
+        bit lies inside the filter's killed NR_HIGH_BITS_MASK; helper_samples_test runs the filters on it."""
+        self.assertEqual(sorted(path.name for path in HELPER_SOURCE_DIR.glob('*.c')), sorted(HELPER_SOURCE_DEFINES))
+        for name, (value, reason) in HELPER_PROTOCOL_LITERALS.items():
+            self.assertIs(type(value), int, name)
+            self.assertGreater(len(reason), 30, name)
+        self.assertFalse(set(HELPER_PROTOCOL_LITERALS) & (set(POLICY_LITERALS) | set(R13_LITERALS)
+                                                          | set(PROBE_POLICY_LITERALS) | set(self.V)))
+        bit, mask = HELPER_PROTOCOL_LITERALS['ALTERNATE_ENTRY_BIT'][0], POLICY_LITERALS['NR_HIGH_BITS_MASK'][0]
+        self.assertEqual((bit & mask, bin(bit).count('1')), (bit, 1))
+        self.assertLess(bit, 1 << 31)
+        for fname, table in HELPER_SOURCE_DEFINES.items():
+            with self.subTest(source=fname):
+                code = _c_code(HELPER_SOURCE_DIR / fname)
+                defines, stray = {}, []
+                for line in code.splitlines():
+                    match = _C_LITERAL_DEFINE.fullmatch(line)
+                    if match:
+                        self.assertNotIn(match.group(1), defines, line)
+                        defines[match.group(1)] = int(match.group(2), 0)
+                    else:
+                        stray += [literal for literal in _C_INT.findall(line) if int(literal, 0) not in (0, 1)]
+                self.assertEqual(stray, [])
+                self.assertEqual(set(defines), set(table))
+                for define, binding in table.items():
+                    self.assertEqual(defines[define], self.helper_value(binding), (define, binding))
+                calls = _c_syscall_args(code)
+                self.assertTrue(calls)
+                for args in calls:
+                    self.assertEqual([arg for arg in args if _C_INT.fullmatch(arg)], [], args)
+
+    def test_aarch32_sample_literals_are_justified(self):
+        """Stage 2 Task 10 (S2-D15 A, scan X37): the AArch32 generator's module constants are exactly
+        AARCH32_SAMPLE_LITERALS, each justified from the pinned archive (EM_ARM and the AArch32 __NR_getpid through
+        R13_LITERALS); it holds no other int or bytes literal; and its bytes are exactly the ELF32 file those values
+        describe: the header, one PT_LOAD program header, then mov r7, #getpid; svc #0; the BUG instruction."""
+        self.assertTrue(AARCH32_SAMPLE_PATH.is_file(), 'appliance/make_aarch32_sample.py must exist')
+        tree = ast.parse(AARCH32_SAMPLE_PATH.read_text())
+        assigned = {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
+                self.assertEqual(len(node.targets), 1, ast.unparse(node))
+                self.assertIsInstance(node.targets[0], ast.Name, ast.unparse(node))
+                self.assertNotIn(node.targets[0].id, assigned)
+                assigned[node.targets[0].id] = node.value
+        self.assertEqual({name: node.value for name, node in assigned.items()},
+                         {name: value for name, (value, _) in AARCH32_SAMPLE_LITERALS.items()})
+        named = {id(node) for node in assigned.values()}
+        stray = [n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and type(n.value) in (int, bytes)
+                 and id(n) not in named]
+        self.assertEqual(stray, [])
+        for name, (value, reason) in AARCH32_SAMPLE_LITERALS.items():
+            with self.subTest(literal=name):
+                self.assertRegex(reason, r'linux-6\.8/[A-Za-z0-9_/.-]+:\d+')
+                self.assertGreater(len(reason), 40)
+        L = {name: value for name, (value, _) in AARCH32_SAMPLE_LITERALS.items()}
+        self.assertEqual((L['_EM_ARM'], L['_AARCH32_NR_GETPID']),
+                         (R13_LITERALS['EM_ARM'][0], R13_LITERALS['AARCH32_NR_GETPID'][0]))
+        self.assertNotEqual(L['_EM_ARM'], self.covered('EM_AARCH64'))
+        self.assertEqual((L['_ELF32_EHDR'], L['_ELF32_PHDR'], L['_A32_INSTRUCTION']), ('<16sHHIIIIIHHHHHH', '<8I', '<I'))
+        header, program = struct.calcsize('<16sHHIIIIIHHHHHH'), struct.calcsize('<8I')
+        self.assertEqual((header, program, len(L['_ELFMAG'])), (52, 32, 4))
+        # mov r7, #imm8 holds the number in its low byte; the entry is word aligned (A32 state, bit 0 clear); the load
+        # address is a multiple of the power-of-two segment alignment.
+        self.assertEqual(L['_A32_MOV_R7_IMM8'] & 0xff, 0)
+        self.assertLess(L['_AARCH32_NR_GETPID'], 0x100)
+        self.assertEqual((L['_LOAD_ADDRESS'] % L['_SEGMENT_ALIGN'], L['_SEGMENT_ALIGN'] & (L['_SEGMENT_ALIGN'] - 1)),
+                         (0, 0))
+        code = struct.pack('<3I', L['_A32_MOV_R7_IMM8'] | L['_AARCH32_NR_GETPID'], L['_A32_SVC_0'], L['_A32_BUG'])
+        size = header + program + len(code)
+        entry = L['_LOAD_ADDRESS'] + header + program
+        self.assertEqual(entry % 4, 0)
+        ident = L['_ELFMAG'] + bytes((L['_ELFCLASS32'], L['_ELFDATA2LSB'], L['_EV_CURRENT'], L['_ELFOSABI_NONE']))
+        ident += bytes(L['_EI_NIDENT'] - len(ident))
+        expected = (struct.pack('<16sHHIIIIIHHHHHH', ident, L['_ET_EXEC'], L['_EM_ARM'], L['_EV_CURRENT'], entry,
+                                header, 0, L['_EF_ARM_EABI_VER5'], header, program, 1, 0, 0, 0)
+                    + struct.pack('<8I', L['_PT_LOAD'], 0, L['_LOAD_ADDRESS'], L['_LOAD_ADDRESS'], size, size,
+                                  L['_PF_R'] | L['_PF_X'], L['_SEGMENT_ALIGN'])
+                    + code)
+        self.assertEqual(len(expected), 96)
+        spec_ = importlib.util.spec_from_file_location('task10_aarch32_sample_binding', AARCH32_SAMPLE_PATH)
+        module = importlib.util.module_from_spec(spec_)
+        spec_.loader.exec_module(module)
+        self.assertEqual(module.aarch32_sample(), expected)
 
 
     # --- Stage 2 Task 3: guest/event_port.py (scan X1) ---------------------------------------------------------------

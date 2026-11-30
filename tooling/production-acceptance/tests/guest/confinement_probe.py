@@ -65,16 +65,31 @@ PROBE_FAMILY_STOP_MS = 2000
 # Linux 6.8 AArch64 errno and signal values the probes compare, and the
 # ancillary level/type they parse (Task 10, ABI-PIPELINE). abi_coverage_test
 # binds each name to its coverage v2 symbol; no other errno or signal literal is
-# compared or raised in this module.
+# compared or raised in this module. Stage 2 Task 10 adds ENETUNREACH, which
+# only the fork path's exit table names.
 _EPERM = 1
 _ENOENT = 2
 _ENOEXEC = 8
 _EACCES = 13
 _ENOTSOCK = 88
+_ENETUNREACH = 101
 _ECONNREFUSED = 111
 _SIGSYS = 31
 _SOL_SOCKET = 1
 _SCM_RIGHTS = 1
+
+# Stage 2 Task 10 (S2-D15 A, contract S5): the helper exit protocol of the
+# samples and of this module's fork path. An attempt refused with EPERM or
+# EACCES exits 23, with ENETUNREACH 25, with any other errno 26; 0 is an attempt
+# that was not refused and 78 a frame or setup error. The samples' protocol
+# block (tests/fixtures/src) pins the same table; helper_samples_test binds the
+# two (scan X21). Acceptance is unchanged until Task 23 (S2-D17 A): the parent
+# takes only _HELPER_EXIT_DENIED as a denial, so 25 and 26 fail.
+_HELPER_EXIT_DENIED = 23
+_HELPER_EXIT_NO_ROUTE = 25
+_HELPER_EXIT_OTHER_ERRNO = 26
+_HELPER_ERRNO_EXITS = ((_EPERM, _HELPER_EXIT_DENIED), (_EACCES, _HELPER_EXIT_DENIED),
+                       (_ENETUNREACH, _HELPER_EXIT_NO_ROUTE))
 
 # Accepted denial errnos. EBADF is never a denial: a closed or absent
 # descriptor proves nothing about the boundary (T8-01).
@@ -208,6 +223,11 @@ def _denial_errnos(name):
     if name in ('dev-console-open','dev-hvc-open'): return _ABSENT_OR_DENIED
     if name in ('controller-SCM_RIGHTS','proxy-SCM_RIGHTS','trusted-unix-names-unreachable'): return _UNIX_REFUSED
     return _KERNEL_DENIAL
+
+
+def _helper_errno_exit(errno):
+    """The fork path's exit for an attempt refused with ERRNO: its _HELPER_ERRNO_EXITS row, else any-other-errno."""
+    return dict(_HELPER_ERRNO_EXITS).get(errno, _HELPER_EXIT_OTHER_ERRNO)
 
 
 def _sockaddr_vm():
@@ -1049,7 +1069,9 @@ class NativeProbeContext:
                         try:
                             if network: self.network_attempt()
                             else: self.syscall(198,40,1,0)
-                        except OSError as error: b.os._exit(23 if error.errno==_EPERM else 78)
+                        # S2-D15 A: 23 EPERM or EACCES, 25 ENETUNREACH, 26 any
+                        # other errno (the samples' table; acceptance unchanged).
+                        except OSError as error: b.os._exit(_helper_errno_exit(error.errno))
                         b.os._exit(0)
                     # Close all extra endpoints, retain only pinned CLOEXEC
                     # executable. Marker FD4 cannot carry private role results.
@@ -1089,7 +1111,7 @@ class NativeProbeContext:
                         if self.authority.audit_abi_termination(name,pid,status) is not self.authority: raise ProbeFailure('ABI_ATTEMPT_UNPROVED')
                         if name=='AArch32-audit': raise _HelperBoundaryDenied(_EPERM,'SECCOMP_ARCH_KILL')
                         raise _HelperBoundaryDenied(_EPERM,'SECCOMP_KILL')
-                    if code==23: raise _HelperBoundaryDenied(_EPERM,'HELPER_EXIT')
+                    if code==_HELPER_EXIT_DENIED: raise _HelperBoundaryDenied(_EPERM,'HELPER_EXIT')
                     if code!=0: raise ProbeFailure('HELPER_OPERATION_FAILED')
                     return
                 b.sleep(0.01)
