@@ -285,6 +285,20 @@ class NativeInertFamily(InertFamily):
             if path.startswith('/proc/901/fd/'): raise PermissionError(13, 'inert foreign descriptor')
             return inert_open(path, *args)
         self.b.os.stat, self.b.os.open = stat, open_
+        # Fix round 1 (S2-R32): during a placement the readiness pipe is FD51/FD52 and the fork child (901) is ready:
+        # FD51 is readable and holds its one byte; the family records each step.
+        inert_pipe2, inert_read, inert_select = self.b.os.pipe2, self.b.os.read, self.b.select
+        self.placing, self.readiness = False, []
+        def pipe2(flags):
+            if not self.placing: return inert_pipe2(flags)
+            self.readiness.append(('pipe2', flags)); return (51, 52)
+        def read(fd, size):
+            if fd != 51: return inert_read(fd, size)
+            self.readiness.append(('read', size)); return b'R'[:size]
+        def select(readers, writers, errors, timeout=None):
+            if readers != [51]: return inert_select(readers, writers, errors, timeout)
+            self.readiness.append(('select', timeout)); return [51], [], []
+        self.b.os.pipe2, self.b.os.read, self.b.select = pipe2, read, select
         kernel = c.NativeKernelPort(bindings, seal=c._NATIVE_KERNEL_SEAL)
         kernel._owned = offline._owned
         inert_spawn = offline.spawn_waiting
@@ -308,7 +322,9 @@ class NativeInertFamily(InertFamily):
         self.native_authority = authority
         place = authority.place_foreign_fixture
         def placed(port, operation):
-            result = place(port, operation)
+            self.placing = True
+            try: result = place(port, operation)
+            finally: self.placing = False
             self.authority_placed = None if authority._foreign is None else authority._foreign[1]
             if authority._foreign is not None: self.order.append((port.launch.role, 'place'))
             return result
@@ -657,6 +673,31 @@ class BootstrapProbeCompositionTests(unittest.TestCase):
                 with self.assertRaisesRegex(p.ProbeFailure, '^RECEIVER_OBSERVATION_DENIED$'):
                     p.qualify_probe_epoch(setup[0], setup[4].fixtures, setup[3])
 
+    def test_release_failure_never_replaces_cleanup_failure(self):
+        # Fix round 1 (S2-R32, review I2, P15): a family whose stop is uncertain escapes as ProbeCleanupFailure carrying
+        # that family, even when the UNIX-target release then fails too; the release is still attempted.
+        released = []
+        def failing_release():
+            released.append(True)
+            raise p.ProbeFailure('FIXTURE_RELEASE_UNCERTAIN')
+        setup = self.setup_epoch(); setup[4].scope_failure = True
+        setup[4].authority.release_unix_targets = failing_release
+        with self.assertRaises(p.ProbeCleanupFailure) as caught:
+            p.qualify_probe_epoch(setup[0], setup[4].fixtures, setup[3])
+        self.assertIs(caught.exception.cleanup, setup[4].fixtures.family_owners[-1])
+        self.assertEqual(released, [True])
+        # On success a failed release fails that family (it is never swallowed).
+        released.clear()
+        setup = self.setup_epoch(); setup[4].authority.release_unix_targets = failing_release
+        with self.assertRaisesRegex(p.ProbeFailure, '^FIXTURE_RELEASE_UNCERTAIN$'):
+            p.qualify_probe_epoch(setup[0], setup[4].fixtures, setup[3])
+        self.assertEqual((released, len(setup[4].fixtures.family_owners)), ([True], 1))
+        # Control: with a working release the stop failure alone escapes the same way.
+        setup = self.setup_epoch(); setup[4].scope_failure = True
+        with self.assertRaises(p.ProbeCleanupFailure) as caught:
+            p.qualify_probe_epoch(setup[0], setup[4].fixtures, setup[3])
+        self.assertIs(caught.exception.cleanup, setup[4].fixtures.family_owners[-1])
+
     def test_native_fixture_chain_qualifies_offline_with_forged_seals(self):
         pf = probe_fixtures_module(self)
         binding = c.CompositionBinding(1, 'a'*32, 'b'*64, 'c'*64, 'd'*64, 1, 100000)
@@ -679,6 +720,8 @@ class BootstrapProbeCompositionTests(unittest.TestCase):
             if step == 'place':
                 self.assertEqual([s for _, s in steps[index - 2:index + 2]],
                                  ['establish_views', 'close_unaudited_fds', 'place', 'drop_credentials'])
+        # Each placement made its readiness pipe with O_CLOEXEC, waited (bounded) for the fixture and read one byte.
+        self.assertEqual(family.readiness, [('pipe2', 524288), ('select', 2), ('read', 1)] * len(placed))
         # The parent correlated each role's waiting facts once and released every UNIX target after its family.
         self.assertEqual(set(family.native_authority.correlated), set(c.UIDS))
         self.assertEqual(family.native_authority._listeners, {})

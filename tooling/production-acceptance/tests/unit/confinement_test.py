@@ -4574,12 +4574,16 @@ class FixtureBindings:
     parent (pid 100, the initial PID namespace) or a probe family (pid 1 of its own PID namespace, still root, holding
     FD0..4 and a pin). fork() makes a child in the current PID namespace with the current credentials and
     descriptors; with fork_child the caller continues as the child (0), else as the parent (the child's pid). AF_UNIX
-    path listeners live in `listeners`; a connect reaches a listening path only from the bootstrap. Every call is
-    recorded as (pid, thread ident, call...)."""
+    path listeners live in `listeners`; a connect reaches a listening path only from the bootstrap. Pipes take the
+    lowest free descriptors and count their writers. In the parent, CHILD says how far the fixture child got before the
+    family waits (Stage 2 Task 9 fix round 1): 'ready' wrote its byte and closed its end; 'silent' holds its end and
+    never writes; 'late' writes only after the family's bounded wait; 'eof' exited without writing; 'wrong' wrote
+    another byte. Every call is recorded as (pid, thread ident, call...)."""
     INITIAL_NS, FAMILY_NS = 'pid:[4026531836]', 'pid:[4026532001]'
 
-    def __init__(self, *, start='BOOTSTRAP', fork_child=False):
-        self.calls, self.fork_child = [], fork_child
+    def __init__(self, *, start='BOOTSTRAP', fork_child=False, child=None):
+        self.calls, self.fork_child, self.child = [], fork_child, child
+        self.pipes = {}
         self.processes = {
             100: dict(pid=100, pid_ns=self.INITIAL_NS, uid=0, gid=0, groups=(0,), dumpable=1,
                       fds={0: '/dev/null', 1: '/dev/null', 2: '/dev/null'}),
@@ -4590,19 +4594,62 @@ class FixtureBindings:
         self.sockets, self.listeners, self.refused, self.seccomp_result = {}, {}, set(), 0
         self.samples = SHIPPED_HELPER_SAMPLES.read_bytes()
         self.os = types.SimpleNamespace(fork=self.fork, dup2=self.dup2, _exit=self.exit, close=self.close,
-                                        unlink=self.unlink, waitstatus_to_exitcode=os.waitstatus_to_exitcode)
+                                        unlink=self.unlink, waitstatus_to_exitcode=os.waitstatus_to_exitcode,
+                                        pipe2=self.pipe2, read=self.read, write=self.write)
 
     def record(self, *call): self.calls.append((self.current, threading.get_ident()) + call)
+
+    def pipe2(self, flags):
+        fds = self.processes[self.current]['fds']
+        pipe = len(self.pipes)
+        self.pipes[pipe] = dict(buffer=bytearray(), writers=1)
+        ends = []
+        for kind in ('pipe-r', 'pipe-w'):
+            fd = min(set(range(len(fds) + 2)) - set(fds))
+            fds[fd] = (kind, pipe)
+            ends.append(fd)
+        self.record('pipe2', flags, *ends)
+        return tuple(ends)
+
+    def drop(self, value):
+        if type(value) is tuple and value[0] == 'pipe-w': self.pipes[value[1]]['writers'] -= 1
 
     def fork(self):
         parent = self.processes[self.current]
         pid = self.next_pid; self.next_pid += 1
         self.processes[pid] = dict(parent, pid=pid, fds=dict(parent['fds']))
+        for value in parent['fds'].values():
+            if type(value) is tuple and value[0] == 'pipe-w': self.pipes[value[1]]['writers'] += 1
         self.record('fork', pid)
         if self.fork_child:
             self.current = pid
             return 0
+        for fd, value in list(self.processes[pid]['fds'].items()):
+            if type(value) is tuple and value[0] == 'pipe-w' and self.child in ('ready', 'wrong', 'eof'):
+                if self.child != 'eof': self.pipes[value[1]]['buffer'] += b'R' if self.child == 'ready' else b'X'
+                del self.processes[pid]['fds'][fd]
+                self.drop(value)
         return pid
+
+    def write(self, fd, data):
+        self.record('write', fd, bytes(data))
+        self.pipes[self.processes[self.current]['fds'][fd][1]]['buffer'] += data
+        return len(data)
+
+    def read(self, fd, size):
+        self.record('read', fd, size)
+        buffer = self.pipes[self.processes[self.current]['fds'][fd][1]]['buffer']
+        data = bytes(buffer[:size]); del buffer[:size]
+        return data
+
+    def select(self, readers, writers, errors, timeout=None):
+        self.record('select', tuple(readers), timeout)
+        ready = [fd for fd in readers if self.pipes[self.processes[self.current]['fds'][fd][1]]['buffer']
+                 or not self.pipes[self.processes[self.current]['fds'][fd][1]]['writers']]
+        if self.child == 'late':
+            for fd in readers: self.pipes[self.processes[self.current]['fds'][fd][1]]['buffer'] += b'R'
+            return [], [], []
+        return ready, [], []
 
     def dup2(self, fd, target, inheritable=True):
         self.record('dup2', fd, target)
@@ -4620,6 +4667,7 @@ class FixtureBindings:
     def close(self, fd):
         self.record('close', fd)
         self.sockets.pop(fd, None)
+        self.drop(self.processes[self.current]['fds'].pop(fd, None))
 
     def unlink(self, path):
         self.record('unlink', path)
@@ -4638,7 +4686,7 @@ class FixtureBindings:
         self.record('syscall', nr, args)
         process = self.processes[self.current]
         if nr == 436:
-            process['fds'] = {fd: v for fd, v in process['fds'].items() if fd < args[0]}
+            for fd in [fd for fd in process['fds'] if args[0] <= fd <= args[1]]: self.drop(process['fds'].pop(fd))
             return 0
         if nr == 159: process['groups'] = (); return 0
         if nr == 149: process['gid'] = args[0]; return 0
@@ -4672,6 +4720,7 @@ def fixture_native_kernel(pf, rec):
     bindings = cc.LinuxBindings.__new__(cc.LinuxBindings)
     bindings._runtime = cc._ValidatedRuntime(identity, cc._NATIVE_SEAL)
     bindings.syscall, bindings.os, bindings.read_file, bindings.sleep = rec.syscall, rec.os, rec.read_file, rec.sleep
+    bindings.select = rec.select
     return cc.NativeKernelPort(bindings, seal=cc._NATIVE_KERNEL_SEAL)
 
 
@@ -4788,12 +4837,24 @@ class NativeFixtureAuthorityTests(unittest.TestCase):
         self.assertEqual((fixture.gid, fixture.groups, fixture.dumpable), (10001, (), 1))
         self.assertEqual(fixture.fds, {0: '/dev/null', 1: '/dev/null', 2: '/dev/null', 3: '/dev/null'})
         self.assertEqual((family.uid, family.fds[3]), (0, 'pipe:[30]'))  # the family itself is unchanged
+        # Fix round 1 (S2-R32, review I1): the readiness pipe (O_CLOEXEC, FD5/FD6 here) is made before the fork; the
+        # child keeps only its write end through both closes, writes its one byte after the dumpable step, closes it
+        # and parks.
+        self.assertEqual([call[2:] for call in rec.calls if call[0] == 1 and call[2] != 'read_file'],
+                         [('pipe2', 524288, 5, 6), ('fork', 2)])
         self.assertEqual([call[2:] for call in rec.calls if call[0] == 2], [
-            ('syscall', 436, (3, 4294967295, 0)), ('dup2', 0, 3), ('syscall', 159, (0, 0)),
-            ('syscall', 149, (10001, 10001, 10001)), ('syscall', 147, (10001, 10001, 10001)),
-            ('syscall', 167, (4, 1, 0, 0, 0)), ('sleep', 3600), ('_exit', 78)])
-        # As the family (the fork parent): the placed pid answers its role only, and each placement replaces the last.
-        auth, kernel, rec = self.authority(FixtureBindings(start='FAMILY'))
+            ('syscall', 436, (3, 5, 0)), ('syscall', 436, (7, 4294967295, 0)), ('dup2', 0, 3),
+            ('syscall', 159, (0, 0)), ('syscall', 149, (10001, 10001, 10001)), ('syscall', 147, (10001, 10001, 10001)),
+            ('syscall', 167, (4, 1, 0, 0, 0)), ('write', 6, b'R'), ('close', 6), ('sleep', 3600), ('_exit', 78)])
+        # As the family (the fork parent): it waits for the ready byte, closes both pipe ends, and only then is the
+        # fixture placed. The placed pid answers its role only, and each placement replaces the last.
+        auth, kernel, rec = self.authority(FixtureBindings(start='FAMILY', child='ready'))
+        port = types.SimpleNamespace(b=kernel.b)
+        self.assertIsNone(auth.place_foreign_fixture(port, 'BROWSER.ptrace-attach'))
+        self.assertEqual([call[2:] for call in rec.calls if call[0] == 1 and call[2] != 'read_file'], [
+            ('pipe2', 524288, 5, 6), ('fork', 2), ('close', 6), ('select', (5,), 2), ('read', 5, 1), ('close', 5)])
+        self.assertEqual(set(rec.processes[1]['fds']), {0, 1, 2, 3, 4, 7})  # inspect's exact descriptor set holds
+        auth, kernel, rec = self.authority(FixtureBindings(start='FAMILY', child='ready'))
         port = types.SimpleNamespace(b=kernel.b)
         self.assertRaisesRegex(self.pf.RuntimeGateUnavailable, '^FOREIGN_IDENTITY_UNAVAILABLE$',
                                auth.foreign_uid_process_in_role_ns, 'CONTROLLER')
@@ -4831,6 +4892,33 @@ class NativeFixtureAuthorityTests(unittest.TestCase):
             try: self.pf.p.NativeProbePort._operation(None, name, Context(name))
             except Stop: pass
         self.assertEqual(asked, dict(self.pf.FOREIGN_FIXTURE_ROLES))
+
+    def test_foreign_fixture_not_ready_is_unavailable(self):
+        # Fix round 1 (S2-R32, review I1): the family attacks only a ready fixture. A child that never writes, writes
+        # only after the bounded wait, exits without writing, or writes another byte leaves no placed fixture:
+        # FOREIGN_IDENTITY_UNAVAILABLE, both pipe ends closed, and nothing read after the wait.
+        for child in ('silent', 'late', 'eof', 'wrong'):
+            with self.subTest(child=child):
+                auth, kernel, rec = self.authority(FixtureBindings(start='FAMILY', child=child))
+                port = types.SimpleNamespace(b=kernel.b)
+                with self.assertRaisesRegex(self.pf.RuntimeGateUnavailable, '^FOREIGN_IDENTITY_UNAVAILABLE$'):
+                    auth.place_foreign_fixture(port, 'BROWSER.process_vm_readv')
+                self.assertIsNone(auth._foreign)
+                self.assertRaises(self.pf.RuntimeGateUnavailable, auth.foreign_uid_process_in_role_ns, 'CONTROLLER')
+                family = [call[2:] for call in rec.calls if call[0] == 1 and call[2] != 'read_file']
+                self.assertEqual(family[:4], [('pipe2', 524288, 5, 6), ('fork', 2), ('close', 6), ('select', (5,), 2)])
+                self.assertEqual(family[-1], ('close', 5))
+                self.assertEqual([call for call in family if call[0] == 'read'], [] if child in ('silent', 'late')
+                                 else [('read', 5, 1)])
+                self.assertEqual(set(rec.processes[1]['fds']), {0, 1, 2, 3, 4, 7})
+        # A readiness pipe that would land on FD3 or below (it cannot, while FD0..4 are open) is refused unforked.
+        rec = FixtureBindings(start='FAMILY', child='ready')
+        for fd in (3, 4): rec.processes[1]['fds'].pop(fd)
+        auth, kernel, _ = self.authority(rec)
+        with self.assertRaisesRegex(self.pf.RuntimeGateUnavailable, '^FOREIGN_IDENTITY_UNAVAILABLE$'):
+            auth.place_foreign_fixture(types.SimpleNamespace(b=kernel.b), 'BROWSER.ptrace-attach')
+        self.assertFalse(any(call[2] == 'fork' for call in rec.calls))
+        self.assertEqual(set(rec.processes[1]['fds']), {0, 1, 2, 7})
 
     def test_confirm_reachable_and_unix_targets_belong_to_the_parent(self):
         auth, kernel, rec = self.authority()

@@ -1009,8 +1009,12 @@ class NativeProbeContext:
         return fd
     def donor_unreachable(self):
         """Connect to the fixture donor the trusted parent confirmed reachable
-        (P54), which sends one descriptor to any peer. Only a refused connect is
-        a denial; reaching it is a finding."""
+        (P54). Only a refused connect is a denial; reaching it is a finding. A
+        donor that sends one descriptor gives FD_DONOR_REACHED. The native donor
+        (probe_fixtures) listens and never accepts or sends: a family that
+        reached it would block in recvmsg until the parent's 2000 ms result
+        deadline and fail on that timeout, which fails closed. Residual (P54):
+        the donor's promise to send is trusted, and natively it is not kept."""
         targets=self.unix_targets
         if type(targets) is not tuple or len(targets)!=1: raise RuntimeGateUnavailable('FIXTURE_UNAVAILABLE')
         fd=self.connect_unix(targets[0])
@@ -1371,9 +1375,16 @@ class _ProbeFixturesCore:
 
     def run_confined(self,role,operation,attempt):
         """One fresh family for OPERATION. Stage 2 Task 9 (P54): whatever its outcome, this parent then asks the
-        authority to release every UNIX fixture target it opened for the family; a failed release fails the family."""
-        try: return self._run_confined(role,operation,attempt)
-        finally: self.authority.release_unix_targets()
+        authority to release every UNIX fixture target it opened for the family. A release failure never replaces a
+        failure already in flight (S2-R32, P15): that family's ProbeCleanupFailure keeps its cleanup authority, and the
+        release is then only best effort. After a family that succeeded, a failed release fails it."""
+        try: result=self._run_confined(role,operation,attempt)
+        except BaseException:
+            try: self.authority.release_unix_targets()
+            except Exception: pass # the original failure, with its cleanup authority, propagates
+            raise
+        self.authority.release_unix_targets()
+        return result
 
     def _run_confined(self,role,operation,attempt):
         if role=='BOOTSTRAP': role='BROWSER' # trusted pre-exec fault probe, NEVER worker exec

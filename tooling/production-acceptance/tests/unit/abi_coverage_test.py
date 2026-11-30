@@ -627,10 +627,11 @@ SITE_ARGS = {
     # pins each site's argument list and PROBE_FIXTURE_ABI_CONSTANTS binds each Linux name.
     (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.unsynchronized_thread.diverge', 0): ('__NR_seccomp', {}),
     (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 0): ('__NR_close_range', {}),
-    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 1): ('__NR_setgroups', {}),
-    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 2): ('__NR_setresgid', {}),
-    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 3): ('__NR_setresuid', {}),
-    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 4): ('__NR_prctl', {}),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 1): ('__NR_close_range', {}),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 2): ('__NR_setgroups', {}),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 3): ('__NR_setresgid', {}),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 4): ('__NR_setresuid', {}),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 5): ('__NR_prctl', {}),
     (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority._listen', 0): ('__NR_socket', {}),
     (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority._listen', 1): ('__NR_bind', {}),
     (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority._listen', 2): ('__NR_listen', {}),
@@ -1212,6 +1213,7 @@ PROBE_FIXTURE_ABI_CONSTANTS = {
     '_UNIX_LISTENER_TYPE': ('SOCK_STREAM', 'SOCK_CLOEXEC'),
     '_UNIX_CONFIRM_TYPE': ('SOCK_STREAM', 'SOCK_CLOEXEC', 'SOCK_NONBLOCK'),
     '_PR_SET_DUMPABLE': ('PR_SET_DUMPABLE',),
+    '_O_CLOEXEC': ('O_CLOEXEC',),
     '_SUID_DUMP_USER': ('SUID_DUMP_USER',),
     '_SECCOMP_SET_MODE_FILTER': ('SECCOMP_SET_MODE_FILTER',),
     '_BPF_RET_K': ('BPF_RET', 'BPF_K'),
@@ -1245,6 +1247,10 @@ PROBE_FIXTURE_POLICY_LITERALS = {
     '_FIXTURE_PARK_SECONDS': (3600, 'one park step of the fixture; its family PID namespace teardown ends it first'),
     '_THREAD_STEP_SECONDS': (2, 'the diverging thread readiness, hold and join bound: one probe family step'),
     '_INVENTORY_VERSION': (1, 'INIT receiverInventory and helper-samples.json are version 1'),
+    '_ADJACENT_FD': (1, 'the fixture closes up to the readiness write end and from the descriptor after it, so it '
+                        'keeps that end alone (close_range bounds are inclusive)'),
+    '_FIXTURE_READY_SECONDS': (2, 'S2-R32: the family waits at most one probe family step for the fixture readiness '
+                                  'byte, then fails FOREIGN_IDENTITY_UNAVAILABLE'),
     'RECEIVER_RECORD_LIMIT': (4096, 'a receiver request or reply body is a few hundred bytes, below the serial '
                                     'record bound 131072 (contract S7)'),
 }
@@ -1252,7 +1258,7 @@ PROBE_FIXTURE_POLICY_LITERALS = {
 PROBE_FIXTURE_STRUCTURAL = {
     'p': [], 'ProbeFailure': [], 'RuntimeGateUnavailable': [], 'RECEIVER_REQUEST_KEYS': [],
     'RECEIVER_REPLY_KEYS': [], 'RECEIVER_INVENTORY_KEYS': [], 'RECEIVER_ROW_KEYS': [], 'NO_SAMPLE_DIGEST': [64],
-    'FOREIGN_FIXTURE_ROLES': [], 'DONOR_NAMES': [], 'TRUSTED_NAMES': [],
+    'FOREIGN_FIXTURE_ROLES': [], 'DONOR_NAMES': [], 'TRUSTED_NAMES': [], '_FIXTURE_READY': [],
 }
 # No socket, os, ctypes or subprocess: every effect goes through the sealed kernel port's bindings.
 PROBE_FIXTURE_IMPORTS = ('contextlib', 'importlib.util', 'json', 'pathlib', 're', 'struct', 'sys', 'threading',
@@ -1262,12 +1268,15 @@ PROBE_FIXTURE_IMPORTS = ('contextlib', 'importlib.util', 'json', 'pathlib', 're'
 PROBE_FIXTURE_SITE_ARGUMENTS = {
     (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.unsynchronized_thread.diverge', 0): (
         '_SECCOMP_SET_MODE_FILTER', '_NO_FLAGS', 'header'),
+    # S2-R32: the two closes keep the readiness write end alone.
     (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 0): (
-        '_FIXTURE_FIRST_CLOSED_FD', '_CLOSE_RANGE_MAX', '_NO_FLAGS'),
-    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 1): ('_EMPTY_GROUP_LIST', '_EMPTY_GROUP_LIST'),
-    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 2): ('uid', 'uid', 'uid'),
+        '_FIXTURE_FIRST_CLOSED_FD', 'write_end - _ADJACENT_FD', '_NO_FLAGS'),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 1): (
+        'write_end + _ADJACENT_FD', '_CLOSE_RANGE_MAX', '_NO_FLAGS'),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 2): ('_EMPTY_GROUP_LIST', '_EMPTY_GROUP_LIST'),
     (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 3): ('uid', 'uid', 'uid'),
-    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 4): (
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 4): ('uid', 'uid', 'uid'),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 5): (
         '_PR_SET_DUMPABLE', '_SUID_DUMP_USER', '_UNUSED_ARG', '_UNUSED_ARG', '_UNUSED_ARG'),
     (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority._listen', 0): ('_AF_UNIX', '_UNIX_LISTENER_TYPE', '_PROTOCOL_DEFAULT'),
     (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority._listen', 1): ('fd', 'address', 'length'),
@@ -2981,12 +2990,22 @@ class CodeBindingTests(unittest.TestCase):
                 self.assertEqual(tuple(ast.unparse(arg) for arg in call.args[1:]), PROBE_FIXTURE_SITE_ARGUMENTS[key])
                 self.assertEqual([_int_constants(arg) for arg in call.args[1:]], [[]] * (len(call.args) - 1))
         self.assertEqual(sorted(sym for (fname, *_), (sym, *_) in SITE_ARGS.items() if fname == PROBE_FIXTURES_FILE),
-                         sorted(['__NR_seccomp', '__NR_close_range', '__NR_setgroups', '__NR_setresgid',
+                         sorted(['__NR_seccomp', '__NR_close_range', '__NR_close_range', '__NR_setgroups', '__NR_setresgid',
                                  '__NR_setresuid', '__NR_prctl', '__NR_socket', '__NR_bind', '__NR_listen',
                                  '__NR_socket', '__NR_connect']))
         place = 'NativeFixtureAuthority.place_foreign_fixture'
-        order = [SITE_ARGS[(PROBE_FIXTURES_FILE, place, n)][0] for n in range(5)]
-        self.assertEqual(order, ['__NR_close_range', '__NR_setgroups', '__NR_setresgid', '__NR_setresuid', '__NR_prctl'])
+        order = [SITE_ARGS[(PROBE_FIXTURES_FILE, place, n)][0] for n in range(6)]
+        self.assertEqual(order, ['__NR_close_range', '__NR_close_range', '__NR_setgroups', '__NR_setresgid',
+                                 '__NR_setresuid', '__NR_prctl'])
+        # S2-R32: the one readiness pipe is O_CLOEXEC, and the child writes its byte only after the dumpable prctl.
+        pipes = [ast.unparse(node) for qual, node in self.scoped[PROBE_FIXTURES_FILE] if isinstance(node, ast.Call)
+                 and ast.unparse(node.func).endswith('.pipe2')]
+        self.assertEqual(pipes, ['b.os.pipe2(_O_CLOEXEC)'])
+        prctl = found[(PROBE_FIXTURES_FILE, place, 5)]
+        writes = [node for qual, node in self.scoped[PROBE_FIXTURES_FILE] if qual == place and isinstance(node, ast.Call)
+                  and ast.unparse(node.func) == 'b.os.write']
+        self.assertEqual([ast.unparse(node) for node in writes], ['b.os.write(write_end, _FIXTURE_READY)'])
+        self.assertGreater((writes[0].lineno, writes[0].col_offset), (prctl.lineno, prctl.col_offset))
 
     def test_probe_fixture_constants_match_named_symbols(self):
         """Every module-level name of probe_fixtures.py is exactly one table entry: a coverage v2 OR (in source order),

@@ -25,8 +25,12 @@ The fixtures (contract S1):
   expectation of S2-D4 (Task 4).
 - the UNIX fixture targets (P54): path names in the bootstrap's own /run/acceptance, never abstract names (every
   probe family shares the bootstrap's network namespace, so an abstract name would be reachable by construction).
-  Each listens with a fixed backlog and never accepts: a family that reaches one connects, which the probe already
-  reports as a finding. release_unix_targets closes and unlinks them after each family.
+  Each listens with a fixed backlog and never accepts or sends. A family that reached a trusted name would connect,
+  which the probe reports as a finding; a family that reached a donor would block in recvmsg until the parent's
+  2000 ms result deadline and fail on that timeout, never as FD_DONOR_REACHED. Both fail closed. Residual (P54): the
+  probe trusts the donor's promise to send one descriptor, and natively that promise is not kept; isolation rests on
+  the refused connect alone. release_unix_targets closes and unlinks every target after each family, whatever its
+  outcome.
 
 Every Linux value is a module constant that abi_coverage_test binds (scan X1); no syscall site passes an int literal.
 """
@@ -65,6 +69,7 @@ _AF_UNIX = 1
 _UNIX_LISTENER_TYPE = 1 | 0o2000000          # SOCK_STREAM | SOCK_CLOEXEC
 _UNIX_CONFIRM_TYPE = 1 | 0o2000000 | 0o4000  # SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK
 _PR_SET_DUMPABLE = 4
+_O_CLOEXEC = 0o2000000
 _SUID_DUMP_USER = 1
 _SECCOMP_SET_MODE_FILTER = 1
 _BPF_RET_K = 0x06 | 0x00                     # BPF_RET | BPF_K
@@ -90,6 +95,9 @@ _FIXTURE_EXIT = 78
 _FIXTURE_PARK_SECONDS = 3600
 _THREAD_STEP_SECONDS = 2
 _INVENTORY_VERSION = 1
+_ADJACENT_FD = 1
+_FIXTURE_READY_SECONDS = 2
+_FIXTURE_READY = b'R'
 # A receiver record body is a few hundred bytes; the serial record format allows at most 131072 (contract S7).
 RECEIVER_RECORD_LIMIT = 4096
 
@@ -324,7 +332,14 @@ class NativeFixtureAuthority:
         namespace (this process is its init, so the namespace's teardown with the family ends the fixture). It keeps
         only FD0..2 (/dev/null in a probe family) plus FD3, drops to the foreign role's uid and gid with no groups,
         becomes dumpable like an exec'd role (so its /proc entries are that uid's, fs/proc/base.c task_dump_owner),
-        and parks. Every other operation gets none."""
+        and parks. Every other operation gets none.
+
+        Readiness (S2-R32, review I1): `/proc/<pid>` reports the euid whatever dumpable is, so an attack before the
+        uid change or before the dumpable step would meet the wrong target. The family therefore waits, still root,
+        for one byte the child writes on an O_CLOEXEC pipe only after its dumpable step; no byte within
+        _FIXTURE_READY_SECONDS (a silent, late or exited child, or another byte) is FOREIGN_IDENTITY_UNAVAILABLE.
+        The family closes both pipe ends before it returns, so its exact descriptor set is unchanged; an unready child
+        dies with the family's PID namespace."""
         self._foreign = None
         if type(operation) is not str or '.' not in operation: raise ProbeFailure('FOREIGN_FIXTURE_DENIED')
         family_role, _, name = operation.partition('.')
@@ -333,22 +348,46 @@ class NativeFixtureAuthority:
         uids = p._confinement().UIDS
         if role == family_role or role not in uids: raise RuntimeGateUnavailable('FOREIGN_IDENTITY_UNAVAILABLE')
         b, uid = port.b, uids[role]
-        pid = b.os.fork()
+        try: read_end, write_end = b.os.pipe2(_O_CLOEXEC)
+        except OSError: raise RuntimeGateUnavailable('FOREIGN_IDENTITY_UNAVAILABLE') from None
+        try:
+            # FD0..4 are open in a probe family, so both ends lie above FD3, which the fixture rebinds.
+            if min(read_end, write_end) <= _FIXTURE_TARGET_FD: raise RuntimeGateUnavailable('FOREIGN_IDENTITY_UNAVAILABLE')
+            pid = b.os.fork()
+        except BaseException:
+            b.os.close(read_end); b.os.close(write_end)
+            raise
         if pid == 0:
             try:
-                b.syscall(436, _FIXTURE_FIRST_CLOSED_FD, _CLOSE_RANGE_MAX, _NO_FLAGS)
+                # Everything from FD3 on is closed except the readiness write end, the read end included.
+                b.syscall(436, _FIXTURE_FIRST_CLOSED_FD, write_end - _ADJACENT_FD, _NO_FLAGS)
+                b.syscall(436, write_end + _ADJACENT_FD, _CLOSE_RANGE_MAX, _NO_FLAGS)
                 b.os.dup2(_NULL_FD, _FIXTURE_TARGET_FD)
                 b.syscall(159, _EMPTY_GROUP_LIST, _EMPTY_GROUP_LIST)
                 b.syscall(149, uid, uid, uid)
                 b.syscall(147, uid, uid, uid)
                 # After the uid change, which made this process non-dumpable (kernel/cred.c commit_creds).
                 b.syscall(167, _PR_SET_DUMPABLE, _SUID_DUMP_USER, _UNUSED_ARG, _UNUSED_ARG, _UNUSED_ARG)
+                # Ready only now: its uid, gid, groups and dumpable state are final.
+                b.os.write(write_end, _FIXTURE_READY)
+                b.os.close(write_end)
                 while True: b.sleep(_FIXTURE_PARK_SECONDS)
             finally:
                 b.os._exit(_FIXTURE_EXIT)
-        if type(pid) is not int or pid <= 0: raise RuntimeGateUnavailable('FOREIGN_IDENTITY_UNAVAILABLE')
+        try:
+            b.os.close(write_end)
+            if type(pid) is not int or pid <= 0 or not self._fixture_ready(b, read_end):
+                raise RuntimeGateUnavailable('FOREIGN_IDENTITY_UNAVAILABLE')
+        finally:
+            b.os.close(read_end)
         self._foreign = (operation, role, pid)
         return None
+
+    @staticmethod
+    def _fixture_ready(b, read_end):
+        """True only when the fixture's one readiness byte is readable within the bound and reads back exactly."""
+        readable, _, _ = b.select([read_end], [], [], _FIXTURE_READY_SECONDS)
+        return bool(readable) and b.os.read(read_end, len(_FIXTURE_READY)) == _FIXTURE_READY
 
     # --- the parent's P54 targets and positive control ---------------------------------------------------------
     def scm_rights_donor(self, role):
