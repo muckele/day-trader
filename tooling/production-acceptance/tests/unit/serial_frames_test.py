@@ -1,7 +1,11 @@
 """Stage 2 Task 12: the serial record format and transport (contract S7; S2-D8 A). Offline only, never a receipt.
 
 Also the SERIAL_FRAMES_EXCHANGE producer: with that variable set to an absent directory, test_record_vectors_roundtrip_
-and_export writes serial-frames.json there, the shared vectors Task 13's Swift codec consumes (SERIAL_FRAMES_INPUT)."""
+and_export writes serial-frames.json there, the shared vectors Task 13's Swift codec consumes (SERIAL_FRAMES_INPUT).
+Task 13 adds the host-side vectors (bootstrap_vectors): the INIT the guest's own INIT reader accepts with the inputs the
+host builds it from, receiver exchanges the guest's ReceiverAuthority built and accepted, the PROBE_RESULTS basis
+vocabulary and the guest's host-record wait."""
+import hashlib
 import importlib.util
 import json
 import os
@@ -89,6 +93,108 @@ class FakeIO:
         return len(part)
 
 
+POSITIVE_OPERATION = 'PROXY.fixed-vsock-CID2-port4050'
+
+# Stage 2 Task 13: bodies at the edges of the body rule; the export records body_value's own decision for each, so the
+# host's canonical check is bound to this module's, not to a reading of it.
+EDGE_BODIES = (
+    b'{"a":"\\ud800"}', b'{"a":"\\ud83d\\ude00"}', b'{"a":"\\ud83d\\u0041"}', b'{"a":"\\udc00\\ud800"}',
+    b'{"a":"\\u007f"}', b'{"a":"\x7f"}', b'{"a":"\x01"}', b'{"a":"\\u0001"}', b'{"a":"\\u0041"}', b'{"a":"\\u00E9"}',
+    b'{"a":"\\u00e9"}', b'{"a":"\\/"}', b'{"a":"/"}', b'{"a":"\\\\"}', b'{"a":"\\""}', b'{"a":"\\n\\r\\t\\b\\f"}',
+    b'{"a":"\\u000a"}', b'{"a":-0}', b'{"a":0}', b'{"a":-9007199254740991}', b'{"a":-9007199254740992}',
+    b'{"a":01}', b'{"a":1.0}', b'{"a":1e2}', b'{"a":1E2}', b'{"a":true}', b'{"a":true }', b'{"a":NaN}',
+    b'{"a":-Infinity}', b'{"":0}', b'{"A":1,"a":2}', b'{"a":2,"A":1}', b'{"a":{"b":[1,{"c":null}]}}', b'{"a":[]}',
+    b'{"a":{}}', b'{"a":[1,]}', b'{"a":1,}', b'{,}', b'{"a"}', b'{"a":"x"', b'{"a":"\\x41"}', b'{"\\u0061":1}',
+    b'{"\\u00e9":1,"z":1}', b'{"z":1,"\\u00e9":1}', b'{"\\ud83d\\ude00":1,"\\uffff":1}',
+    b'{"\\uffff":1,"\\ud83d\\ude00":1}', b'{"a":' + b'[' * 40 + b']' * 40 + b'}', b'{"a":"\\u12"}')
+
+
+def body_cases():
+    """(body hex, accepted) for EDGE_BODIES, as body_value decides."""
+    cases = []
+    for body in EDGE_BODIES:
+        try:
+            f.body_value(body)
+            accepted = True
+        except TransportError as error:
+            if error.code != 'RECORD_DENIED':
+                raise
+            accepted = False
+        cases.append({'body': body.hex(), 'accepted': accepted})
+    return cases
+
+
+def bootstrap_vectors(case):
+    """Stage 2 Task 13 (contract S7): the vectors that bind the host's INIT builder, its receiver replies, its
+    PROBE_RESULTS basis vocabulary and its record timing to the guest.
+
+    - init: bootstrap_entry_test's INIT (test values only), whose exact canonical bytes the guest's own INIT reader
+      accepts here, with the inputs the host builds it from: the catalogue rows in order with each row's helper sample
+      (or None) and each sample's digest (the NO_SAMPLE_DIGEST rule is the host builder's to apply);
+    - receiverExchanges: requests the guest's ReceiverAuthority built for four rows (the first VSOCK row, the positive
+      control, the first IPV4 and the first IPV6 row), each with the reply it accepted;
+    - probeBases: the bases a PROBE_RESULTS row may carry; hostRecordWaitMs: the guest's wait for each host record."""
+    be = load('bootstrap_entry_test', ROOT / 'tests/unit/bootstrap_entry_test.py')
+    e, p, pf, c = be.e, be.p, be.pf, be.c
+    init = be.INIT
+    body = canonical(init)
+    calls = be.Calls(be.Host(init))
+    bootstrap = e.Bootstrap(calls)
+    bootstrap._serial()
+    bootstrap._send(e.frames.READY, {'version': 1})
+    accepted = bootstrap._read_init()
+    case.assertEqual((accepted.mode, accepted.host_wall_ms, dict(accepted.pins)),
+                     ('GATE', init['hostWallMs'], init['programPins']))
+    case.assertEqual(decode(encode_record(0x01, body)), (0x01, body))
+    rows = init['receiverInventory']['rows']
+    case.assertEqual([(row['probeId'], row['operationId']) for row in rows],
+                     [(name, operation) for name, probe in p.PROBES.items() for operation in probe.operations])
+    catalogue, digests = [], {}
+    for row in rows:
+        sample = p.HELPER_SAMPLES.get(row['operationId'].partition('.')[2])
+        catalogue.append({'probeId': row['probeId'], 'operationId': row['operationId'], 'helperSample': sample})
+        if sample is not None:
+            digests[sample] = row['sampleDigest']
+    case.assertEqual(set(digests), set(p.HELPER_SAMPLES.values()))
+    inputs = {key: init[key] for key in ('mode', 'capabilityHex', 'binding', 'bootstrapComposition', 'runtimeIdentity',
+                                         'proxyPolicy', 'programPins', 'hostWallMs')}
+    inputs.update(catalogue=catalogue, sampleDigests=digests, buildEpochMs=be.BUILD_EPOCH_MS)
+    binding = c.CompositionBinding.from_record(init['binding'])
+    inventory = pf.ReceiverInventoryPolicy(init['receiverInventory'], binding).rows
+    operations = [row.operationId for row in inventory]
+    chosen = (0, operations.index(POSITIVE_OPERATION),
+              next(i for i, row in enumerate(inventory) if row.family == 'IPV4'),
+              next(i for i, row in enumerate(inventory) if row.family == 'IPV6'))
+    exchanges, current = [], []
+
+    class Channel:
+        def approve_inventory(self, value):
+            return self
+
+        def observe(self, request, timeout_ms):
+            receiver = request['receiver']
+            attested = receiver['family'] != 'VSOCK'
+            count = None if attested else int(request['phase'] == 'AFTER' and receiver['operationId'] == POSITIVE_OPERATION)
+            reply = dict(request, healthy=True, terminal=request['phase'] == 'AFTER', count=count,
+                         basis='NO_NETWORK_DEVICE' if attested else 'COUNTED')
+            exchanges.append({'index': current[-1], 'request': canonical(request).decode('ascii'),
+                              'reply': canonical(reply).decode('ascii')})
+            return reply
+
+    authority = p.ReceiverAuthority(inventory, Channel())
+    authority.claim(binding)
+    for index in chosen:
+        current.append(index)
+        nonce = hashlib.sha256(b'task13-receiver-%d' % index).hexdigest()[:32]
+        counts = (authority.observe(inventory[index], nonce, 'BEFORE'), authority.observe(inventory[index], nonce, 'AFTER'))
+        attested = inventory[index].family != 'VSOCK'
+        case.assertEqual(counts, (None, None) if attested else (0, int(operations[index] == POSITIVE_OPERATION)))
+    case.assertEqual(len(exchanges), 8)
+    return {'init': {'inputs': inputs, 'body': body.decode('ascii')}, 'receiverExchanges': exchanges,
+            'probeBases': sorted(p.BASES), 'positiveOperation': POSITIVE_OPERATION,
+            'hostRecordWaitMs': e._HOST_RECORD_WAIT_MS, 'stopCleanupMs': e._STOP_CLEANUP_MS}
+
+
 def write_blocked_for_ms(blocked_ms, chunk=1 << 20):
     """Write one READY record to a port that becomes writable only BLOCKED_MS after the write starts."""
     clock = FakeClock()
@@ -133,7 +239,8 @@ class SerialFramesTests(unittest.TestCase):
                       'record': encode_record(0x82, largest).hex()})
         invalid = [{'name': name, 'record': raw.hex(), 'code': 'RECORD_DENIED'} for name, raw in self.invalid_records()]
         export = {'version': 1, 'magic': 'AB2S', 'headerBytes': 9, 'recordLimit': 131072, 'writeLimitMs': 2000,
-                  'guestKinds': GUEST, 'hostKinds': HOST, 'valid': valid, 'invalid': invalid}
+                  'guestKinds': GUEST, 'hostKinds': HOST, 'valid': valid, 'invalid': invalid,
+                  'host': bootstrap_vectors(self), 'bodyCases': body_cases()}
         target = os.environ.get('SERIAL_FRAMES_EXCHANGE')
         if target is None:
             return

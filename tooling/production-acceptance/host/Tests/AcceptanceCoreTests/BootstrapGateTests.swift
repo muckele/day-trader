@@ -108,11 +108,32 @@ private final class BootstrapActivationFake: BootstrapActivationPort, @unchecked
     }
 }
 
+// Stage 2 Task 13: the manifest schema's bootstrapComposition record at INDEX of its enums (0: v1, 1: v2), read from
+// the repository's schema file (no digest literal), as bootstrap_entry_test's composition_record does.
+private func schemaCompositionRecord(_ index:Int) throws -> [String:Any] {
+    let schemaURL = URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("appliance/manifest.schema.json")
+    let schema = try #require(try JSONSerialization.jsonObject(with:Data(contentsOf:schemaURL)) as? [String:Any])
+    let definitions = try #require(schema["definitions"] as? [String:Any])
+    let policy = try #require(definitions["policy"] as? [String:Any])
+    let fields = try #require((policy["fields"] as? [String:Any])?["bootstrapComposition"] as? [String:Any])
+    let rules = try #require(fields["fields"] as? [String:[String:Any]])
+    return try rules.mapValues { rule in
+        let values = try #require(rule["values"] as? [Any])
+        return values[values.count > 1 ? index:0]
+    }
+}
+
 private struct BootstrapRunFixture {
     let run:RunConfiguration
-    init(legacy:Bool = false,incomplete:Bool = false,durationMs:Int = 30) throws {
+    init(legacy:Bool = false,incomplete:Bool = false,durationMs:Int = 30,nativeComposition:Bool = false) throws {
         let applianceFixture = try ApplianceFixture()
         var applianceObject = legacy ? applianceFixture.legacyObject():applianceFixture.object
+        if nativeComposition {
+            var policy = applianceObject["policy"] as! [String:Any]
+            policy["bootstrapComposition"] = try schemaCompositionRecord(1)
+            applianceObject["policy"] = policy
+        }
         var components = applianceObject["components"] as! [[String:Any]]
         for (index,id) in ["controller","guestBootstrap","guestProbes","proxy","rolePolicy","routePolicy","seccompPolicy","verifier"].enumerated() {
             if components.contains(where:{ $0["id"] as? String == id }) { continue }
@@ -2156,5 +2177,130 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
                 #expect(throws:VMFailure.terminal) { _=try q.requireBrowserAdmission() }
             }
         }
+    }
+
+    // MARK: Stage 2 Task 13 (contract S7, S13; S2-D21 A): supervision over the serial port
+
+    private struct SupervisedRun {
+        let supervisor:BootstrapSupervisor, port:SerialBootstrapPort, guest:ScriptedSerialGuest, stop:GuestStopFake
+        let qualification:BootstrapQualification, result:Result<SupervisionOutcome,any Error>, anchor:Int
+    }
+    // A composition (v2) qualification whose probe and lifecycle port is the serial port over a scripted guest: the
+    // full probe epoch, the initial HANDOFF and PROBE_RESULTS, then the supervisor. The current check FAILINGAT (1..15)
+    // answers a challenge it was not given.
+    private func supervisedRun(failingAt:Int? = nil) throws -> SupervisedRun {
+        let run=try BootstrapRunFixture(durationMs:60000).run, originals=runtimeRows()
+        let clock=SerialTestClock(monotonic:10,wall:100)
+        let guest=ScriptedSerialGuest(clock:clock) { challenge,sequence in
+            try self.compositionHandoff(run,originals:originals,sequence:sequence,
+                                        challenge:sequence == (failingAt ?? -1) + 1 ? String(repeating:"f",count:32):challenge)
+        }
+        let port=try openedSerialPort(guest)
+        let composition=try OfflineVMHost.composeBootstrapV1(run:run,probe:port,lifecycle:port,
+            population:try BootstrapPopulationFixture(run).authority,
+            eventOwner:try OfflineVMHost.installBootstrapEvents(run:run,rolePolicyDigest:String(repeating:"d",count:64),
+                epoch:1,generation:1,sourceID:String(repeating:"a",count:32),lostCount:0),
+            clock:clock,originalRoleRuntime:originals,rolePolicyDigest:String(repeating:"d",count:64),epoch:1,generation:1,
+            probeEpochDigest:String(repeating:"e",count:64),fixtureInventoryDigest:String(repeating:"f",count:64),
+            proxyRuntimeID:String(repeating:"b",count:32),nonces:BootstrapCountingNonceFake())
+        let q=try OfflineVMHost.bootstrapCheck(run:run,composition:composition)
+        let anchor=try #require(port.lastGuestRecordAt)
+        let stop=GuestStopFake()
+        let supervisor=BootstrapSupervisor(port:port,clock:clock,pause:SerialClockPause(clock:clock),guest:stop)
+        let result=Result { try supervisor.supervise(qualification:q) }
+        return SupervisedRun(supervisor:supervisor,port:port,guest:guest,stop:stop,qualification:q,result:result,anchor:anchor)
+    }
+    private func supervise(failingAt:Int) throws -> SupervisionOutcome { try supervisedRun(failingAt:failingAt).result.get() }
+
+    @Test func supervision_issues_15_checks_2000ms_apart_then_stop() throws {
+        #expect(SupervisionSchedule.standard == SupervisionSchedule(checks:15,intervalMs:2000,windowMs:30000))
+        let r=try supervisedRun()
+        let outcome=try r.result.get()
+        let log=r.supervisor.log
+        let expectedSchedule=(1...15).map { SupervisionEvent.check($0,atMs:r.anchor + 2000*$0) } + [.stop(atMs:r.anchor + 30000)]
+        #expect(log == expectedSchedule)
+        // The CHALLENGE records leave at those instants (after the initial one), and STOP follows the fifteenth HANDOFF.
+        let sent=r.port.events.filter { $0.direction == .host && ($0.kind == .challenge || $0.kind == .stop) }.dropFirst()
+        #expect(sent.map(\.atMs) == (1...15).map { r.anchor + 2000*$0 } + [r.anchor + 30000])
+        #expect(sent.map(\.kind) == Array(repeating:.challenge,count:15) + [.stop])
+        #expect(outcome == SupervisionOutcome(currentChecks:15,verified:15,windowMs:30000,
+            terminal:SerialTerminal(code:"STOPPED",generation:1,lostCount:0,cleanupStatus:"PROVEN",currentChecks:15),
+            cleanupProven:true,guestStop:.poweredOff))
+        #expect(r.supervisor.outcome == outcome)
+        #expect(r.stop.waits == [PostTerminalStop.boundMs] && r.stop.hostStops == 0)
+        // Each check was a fresh resample: sixteen distinct challenges in issue order, each answered once.
+        let challenges=r.guest.hostRecords.filter { $0.kind == .challenge }.compactMap { try? SerialJSON.parseCanonical($0.body)["challenge"]?.stringValue }
+        #expect(challenges == (1...16).map { countingChallenge(sequence:$0) })
+        #expect(r.port.events.filter { $0.direction == .guest && $0.kind == .handoff }.count == 16)
+        // A supervisor runs once.
+        #expect(throws:VMFailure.terminal) { _=try r.supervisor.supervise(qualification:r.qualification) }
+    }
+
+    @Test func one_failed_current_check_fails_supervision() throws {
+        #expect(throws:VMFailure.admissionUnavailable) { try supervise(failingAt:7) }
+        let r=try supervisedRun(failingAt:7)
+        #expect(r.supervisor.log == (1...7).map { SupervisionEvent.check($0,atMs:r.anchor + 2000*$0) })
+        let outcome=try #require(r.supervisor.outcome)
+        #expect(outcome.currentChecks == 7 && outcome.verified == 6 && outcome.windowMs == 30000)
+        // The qualification's own terminal path stopped the port once (STOP, then the TERMINAL kept for diagnostics),
+        // and the guest stop was still bounded.
+        #expect(r.guest.hostKinds.filter { $0 == .stop }.count == 1)
+        #expect(outcome.terminal?.code == "STOPPED" && outcome.terminal?.currentChecks == 7)
+        #expect(outcome.guestStop == .poweredOff && r.stop.waits == [PostTerminalStop.boundMs])
+        for check in [1,15] { #expect(throws:VMFailure.admissionUnavailable) { try supervise(failingAt:check) } }
+    }
+
+    @Test func every_host_record_arrives_within_the_guest_wait() throws {  // Task 12 C7
+        let wait=try #require(try serialHostVector()["hostRecordWaitMs"] as? Int)
+        #expect(wait == SerialBootstrapPort.guestHostRecordWaitMs && wait == 10000)
+        #expect(SupervisionSchedule.standard.intervalMs < wait)
+        let r=try supervisedRun()
+        _=try r.result.get()
+        // After the guest's last record before each INIT, CHALLENGE and STOP, the host record follows within one
+        // supervision interval, so far below the guest's wait.
+        let events=r.port.events
+        var gaps:[Int]=[]
+        for (index,event) in events.enumerated() where event.direction == .host && [.hostInit,.challenge,.stop].contains(event.kind) {
+            let previous=try #require(events[..<index].last { $0.direction == .guest })
+            gaps.append(event.atMs - previous.atMs)
+        }
+        #expect(gaps.count == 18)
+        #expect(gaps.allSatisfy { $0 >= 0 && $0 <= SupervisionSchedule.standard.intervalMs })
+        #expect((gaps.max() ?? wait) < wait)
+    }
+
+    @Test func init_maps_the_run_binding_limits_and_manifest_composition() throws {
+        let run=try BootstrapRunFixture(durationMs:60000,nativeComposition:true).run
+        // The pins are the literal test table's: the offline member sidecar is bound to the unmodified manifest.
+        let pins=pythonProgramPins, inventory=try serialVectorInventory()
+        let runtime=BootstrapInit.RuntimeIdentity(libcPath:"/usr/lib/aarch64-linux-gnu/libc.so.6",
+            libcSHA256:String(repeating:"d",count:64),imageSHA256:String(repeating:"e",count:64))
+        func build(_ run:RunConfiguration) throws -> BootstrapInit {
+            try BootstrapInit.build(run:run,mode:.gate,rolePolicyDigest:String(repeating:"c",count:64),epoch:7,
+                runtimeIdentity:runtime,inventory:inventory,programPins:pins,hostWallMs:1764086400000,buildEpochMs:1764000000000)
+        }
+        let built=try build(run)
+        let value=try SerialJSON.parseCanonical(built.serialBody), b=run.binding
+        #expect(value["proxyPolicy"] == .record(["origins":.record(["FRONTEND":.string(b.origins[.frontend]!),
+            "BACKEND":.string(b.origins[.backend]!)]),"firstSequence":.integer(b.firstSequence),
+            "aggregateBytes":.integer(b.manifest.limits.bytes),"idleTimeoutMs":.integer(b.manifest.limits.idleMs),
+            "runTimeoutMs":.integer(b.manifest.durationMs)]))
+        #expect(value["binding"] == .record(["version":.integer(1),"runId":.string(b.runID),
+            "manifestDigest":.string(run.appliance.manifest.digest),"configIdentity":.string(b.configIdentity),
+            "rolePolicyDigest":.string(String(repeating:"c",count:64)),"epoch":.integer(7),"expiresAtMs":.integer(b.expiresAt)]))
+        #expect(built.binding.record == value["binding"])
+        #expect(value["capabilityHex"]?.stringValue == run.capability.map { String(format:"%02x",$0) }.joined())
+        let manifest=try #require(try JSONSerialization.jsonObject(with:run.appliance.manifest.canonicalBytes()) as? [String:Any])
+        let record=try #require((manifest["policy"] as? [String:Any])?["bootstrapComposition"])
+        #expect(value["bootstrapComposition"] == (try SerialJSON.from(foundation:record)))
+        #expect(value["bootstrapComposition"]?["version"]?.integerValue == 2)
+        #expect(value["programPins"] == .record(pins.mapValues { .string($0) }))
+        #expect(value["runtimeIdentity"] == .record(["libcPath":.string(runtime.libcPath),"libcSHA256":.string(runtime.libcSHA256),
+                                                     "imageSHA256":.string(runtime.imageSHA256)]))
+        #expect(value["receiverInventory"] == inventory.record)
+        #expect(value["mode"]?.stringValue == "GATE" && value["profile"]?.stringValue == "NETWORKLESS_V1" && value["version"] == .integer(1))
+        #expect(value["hostWallMs"] == .integer(1764086400000))
+        // A v1 composition never builds a native INIT.
+        #expect(throws:VMFailure.admissionUnavailable) { _=try build(try BootstrapRunFixture(durationMs:60000).run) }
     }
 }

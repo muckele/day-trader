@@ -133,6 +133,11 @@ enum BootstrapChallengeKind: Sendable, Equatable { case initial, current }
 struct BootstrapChallenge: Sendable {
     let kind:BootstrapChallengeKind, value:String
     fileprivate let id:UUID, issuedAt:Int
+    // Stage 2 Task 13 (contract S7, S13): the serial port's read bound for this check's answer, the same host
+    // monotonic deadline consume enforces (R4; never widened). Read-only: it grants nothing.
+    var deadlineMonotonic:Int {
+        issuedAt + (kind == .initial ? BOOTSTRAP_CHALLENGE_INITIAL_MS:BOOTSTRAP_CHALLENGE_CURRENT_MS)
+    }
 }
 final class BootstrapChallengeIssuer: @unchecked Sendable {
     private let nonces:any BootstrapNonceSource, lock=NSLock()
@@ -1075,6 +1080,14 @@ public final class BootstrapQualification: BootstrapCleanupOwner, @unchecked Sen
     }
     fileprivate func topologyDrifted() {
         latch()
+    }
+    // Stage 2 Task 13 (contract S13, S2-D21 A): after the supervision window the STOP is the host's own terminal
+    // decision (E7, C1). It funnels into latch like every other terminal path: the shared 60000 ms cleanup end starts
+    // here, and every owned lifecycle (the serial port among them: STOP, then TERMINAL) stops through it. True only
+    // when no cleanup stays unresolved. The qualification is terminal afterwards.
+    func stopSupervised() -> Bool {
+        latch()
+        return !cleanupUncertain
     }
 }
 
