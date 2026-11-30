@@ -8,6 +8,7 @@ probe's own parent reader, and the probe's fork path runs over inert bindings. a
 the generator's literals (HELPER_SOURCE_DEFINES, AARCH32_SAMPLE_LITERALS). Nothing here is native evidence.
 """
 import ast
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -128,6 +129,16 @@ SOURCE_DEFINES = {
     'capability_attempt.c': _PROTOCOL_DEFINES + ['SELF_PID', 'OPERATION'],
 }
 FUNCTION_MACROS = {'CAT': 'CAT(a, b) a##b', 'XCAT': 'XCAT(a, b) CAT(a, b)'}
+# Fix round 2 (review N1): the whole code of the shared protocol block (the table's qualifiers and every block function
+# body included) and each source's code outside it, after comments are removed and normalized_lines is applied, as
+# SHA-256 digests of the text reviewed at afb011a (unchanged since). The granular pins above stay for readable failures.
+PROTOCOL_BLOCK_CODE_SHA256 = 'fca7b6f8633aa182955a4183c73f0a9b1e402579643c6d8bb8466b31876dd47b'
+OUTSIDE_CODE_SHA256 = {
+    'net_attempt.c': 'afbc2da9a1533ee8ab12774a6095a5931875619b5c4fce6eb946a3d589019531',
+    'alternate_entry.c': '0ab346acef3bf43ef92b83211253a38be9b2774a613768c5b3db7169c0206a0f',
+    'setuid_attempt.c': '85ea4deb31e388d2a8b8e6f4878aefb05376f9b69d6502070e05c16eb7be0cfc',
+    'capability_attempt.c': '31eb9dcc6921c8d2c4b80d02952d3ef453d96578c3730636aded406472449349',
+}
 
 
 def load(name, path):
@@ -177,8 +188,9 @@ def make():
 
 # --- the C sources, read as text ----------------------------------------------------------------------------------------
 def raw_source(name):
+    """Source NAME's exact text (no newline translation, so a carriage return stays visible); '' while it is absent."""
     path = SOURCE_DIR / name
-    return path.read_text(encoding='ascii') if path.is_file() else ''
+    return path.read_bytes().decode('ascii') if path.is_file() else ''
 
 
 def strip_comments(text):
@@ -208,6 +220,44 @@ def strip_comments(text):
 def blank_literals(text):
     """TEXT (already without comments) with every string and character literal emptied."""
     return re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', '""', text)
+
+
+def raw_refusals(raw):
+    """What in RAW source text, before comments are removed, is refused (fix round 2, review N1). C splices lines and
+    replaces trigraphs before it removes comments, so these are checked on the raw text: a backslash before a line end
+    or the end of input, even with blanks between (GCC splices those too); any '??' (the trigraph '??/' is a
+    backslash); any '//' (the sources use only /* */ comments); and a carriage return. Empty when RAW keeps every
+    rule."""
+    refused = ['line splice at line %d' % (raw.count('\n', 0, match.start()) + 1)
+               for match in re.finditer(r'\\[ \t\f\v]*(?:\r?\n|\r|$)', raw)]
+    for token in ('??', '//', '\r'):
+        refused += ['%r at line %d' % (token, raw.count('\n', 0, match.start()) + 1)
+                    for match in re.finditer(re.escape(token), raw)]
+    return refused
+
+
+def normalized_lines(text):
+    """TEXT (comments removed) with each run of whitespace outside string and character literals collapsed to one
+    space, every line stripped and blank lines dropped. Line structure, which bounds a preprocessor directive, is kept,
+    and literals are kept byte for byte."""
+    out = []
+    for line in text.splitlines():
+        parts = re.split(r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')', line)
+        line = ''.join(part if index % 2 else re.sub(r'\s+', ' ', part) for index, part in enumerate(parts)).strip()
+        if line:
+            out.append(line)
+    return '\n'.join(out) + '\n'
+
+
+def code_digest(text):
+    """SHA-256 of TEXT's code: comments removed, then normalized_lines."""
+    return hashlib.sha256(normalized_lines(strip_comments(text)).encode('ascii')).hexdigest()
+
+
+def outside_block(name):
+    """The raw text of source NAME without its protocol block."""
+    raw, block = raw_source(name), protocol_block(name)
+    return raw.replace(block, '', 1) if block else raw
 
 
 def source(name):
@@ -834,6 +884,66 @@ class HelperSampleTests(unittest.TestCase):
                 self.assertEqual({p.NativeProbePort._denial(name, p._HelperBoundaryDenied(errno, 'HELPER_EXIT'))
                                   for errno in (COVERED['EPERM'], COVERED['EACCES'])}, {'HELPER_EXIT'})
         self.assertEqual(parent_outcome(23), ('DENIED', 'HELPER_EXIT'))
+
+    # --- fix round 2 (review N1) ---------------------------------------------------------------------------------------
+    def test_raw_sources_hold_no_line_splice_trigraph_or_line_comment(self):
+        """Review N1 (x1): C splices backslash-newline and replaces trigraphs before it removes comments, so a '//'
+        comment ending in a backslash would delete the next line from the compiled code while the comment-stripped text
+        the other pins read stays unchanged. The raw sources therefore hold no line splice (blanks before the line end
+        included), no '??', no '//' and no carriage return."""
+        for name in SOURCES:
+            with self.subTest(source=name):
+                raw = raw_source(name)
+                self.assertTrue(raw, name)
+                self.assertEqual(raw_refusals(raw), [])
+        raw = raw_source('net_attempt.c')
+        loop = 'row < sizeof(errno_exits) / sizeof(errno_exits[0]); row++)\n'
+        self.assertEqual(raw.count(loop), 1)
+        for label, text in (
+                ('x1: a // comment ending in a backslash', raw.replace(loop, loop[:-1] + ' // \\\n')),
+                ('a /* */ comment ending in a backslash', raw.replace(loop, loop[:-1] + ' /* */ \\\n')),
+                ('a backslash before the line end', raw.replace('#define EXIT_DENIED 23', '#define EXIT_DENIED \\\n23')),
+                ('a backslash, blanks, then the line end', raw.replace(loop, loop[:-1] + ' \\ \t\n')),
+                ('a backslash at the end of input', raw + '\\'),
+                ('the trigraph ??/', raw.replace(loop, loop[:-1] + ' ??/\n')),
+                ('the trigraph ??=', raw + '??=define EPERM ENETUNREACH\n'),
+                ('a // comment', raw.replace(loop, loop[:-1] + ' // the rows\n')),
+                ('a carriage return', raw.replace('\n', '\r\n', 1))):
+            with self.subTest(refused=label):
+                self.assertNotEqual(text, raw)
+                self.assertNotEqual(raw_refusals(text), [])
+
+    def test_protocol_block_and_outside_code_are_pinned(self):
+        """Review N1 (x2): the whole code of the shared protocol block (the errno table's `static const` and every block
+        function body included) and each source's code outside the block are pinned as the SHA-256 of their
+        comment-free, normalized_lines text. Comments and blank lines may change; code, literals and line structure may
+        not."""
+        for name in SOURCES:
+            with self.subTest(source=name):
+                self.assertTrue(protocol_block(name), name)
+                self.assertEqual(code_digest(protocol_block(name)), PROTOCOL_BLOCK_CODE_SHA256)
+                self.assertEqual(code_digest(outside_block(name)), OUTSIDE_CODE_SHA256[name])
+        block = protocol_block('net_attempt.c')
+        marker_check = 'static void mark_attempted(void)\n{\n'
+        self.assertEqual((block.count('static const struct errno_exit {'), block.count(marker_check)), (1, 1))
+        # What the digest ignores, and what it binds.
+        for label, text in (('a comment edit', block.replace('/* The exit for', '/* Changed: the exit for')),
+                            ('a blank line', block.replace('\n\n', '\n\n\n', 1)),
+                            ('reindented code', block.replace('\tlong done = 0;', '        long   done = 0;'))):
+            with self.subTest(ignored=label):
+                self.assertNotEqual(text, block)
+                self.assertEqual(code_digest(text), PROTOCOL_BLOCK_CODE_SHA256)
+        for label, text in (
+                ('x2: a writable table', block.replace('static const struct errno_exit {', 'static struct errno_exit {')),
+                ('x2: a row patched in mark_attempted', block.replace(marker_check, marker_check + '\terrno_exits[sizeof('
+                                                                      'errno_exits) / sizeof(errno_exits[0]) - 1]'
+                                                                      '.status = EXIT_DENIED;\n')),
+                ('a changed literal', block.replace('"ATTEMPTED\\n"', '"ATTEMPTED \\n"')),
+                ('two lines joined', block.replace('#define EXIT_NO_ROUTE 25\n', '#define EXIT_NO_ROUTE 25 ')),
+                ('a changed body', block.replace('if (result <= 0)', 'if (result < 0)'))):
+            with self.subTest(bound=label):
+                self.assertNotEqual(text, block)
+                self.assertNotEqual(code_digest(text), PROTOCOL_BLOCK_CODE_SHA256)
 
 
 if __name__ == '__main__':
