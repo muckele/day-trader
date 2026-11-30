@@ -318,6 +318,8 @@ def run(**options):
             init.main(rec)
         except Stop as stop:
             rec.stop = type(stop)
+        except KeyboardInterrupt:  # escaped main: recorded, so a test fails on its own assertion, not the runner
+            rec.stop = KeyboardInterrupt
     rec.output = out.getvalue() + err.getvalue()
     return rec
 
@@ -492,10 +494,13 @@ class InitTests(unittest.TestCase):
         for index in range(len(expected)):
             with self.subTest(index=index):
                 rec = Recorder(fail_at=index, error=KeyboardInterrupt, reboot_error=KeyboardInterrupt())
-                out = io.StringIO()
+                out, escaped = io.StringIO(), None
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-                    with self.assertRaises(Parked):
+                    try:
                         init._entry(lambda: rec)
+                    except BaseException as error:  # a KeyboardInterrupt here would end PID 1
+                        escaped = type(error)
+                self.assertIs(escaped, Parked)
                 self.assertEqual(rec.calls, expected[:index + 1]
                                  + [('reboot', cov('LINUX_REBOOT_CMD_POWER_OFF')), ('park',)])
                 self.assertEqual(out.getvalue(), '')
