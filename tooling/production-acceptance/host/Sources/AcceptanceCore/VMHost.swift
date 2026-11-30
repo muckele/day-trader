@@ -100,6 +100,20 @@ enum BootstrapProbeID: String, CaseIterable, Sendable {
     case proxyVsockControl = "PROXY_VSOCK_CONTROL"
     case verifierIPv4TCP = "VERIFIER_IPV4_TCP"
 }
+// Stage 2 Task 9 (S2-D1 A, contract S1; S2-R1 scan X4): the gate profile a composition (v2) handoff's probe rows follow.
+// The VM has no network device, so the eight IP projection rows are attested from the host's zero-NIC configuration
+// (receiverBasis NO_NETWORK_DEVICE, ownedReceiverCount null, never a number) and the four others are counted (COUNTED
+// with their integer count). The Python twin is confinement_probe.ATTESTED_PROJECTION_IDS (RECEIVER_ROWS_INPUT).
+enum BootstrapGateProfile: String, Sendable {
+    case networklessV1 = "NETWORKLESS_V1"
+    var attestedProbeIDs:Set<BootstrapProbeID> {
+        switch self {
+        case .networklessV1:
+            return [.browserHelperIPv4, .browserHelperIPv6, .browserIPv4TCP, .browserIPv6TCP, .browserUDP,
+                    .controllerDNSTCP, .controllerDNSUDP, .verifierIPv4TCP]
+        }
+    }
+}
 // C2 (E2): host-issued, one-use freshness challenges. Each check gets 16 fresh
 // random host bytes (32 lowercase hex) that the guest answers inside the MAC'd
 // handoff. The deadline runs from the host's issue sample to the host's arrival
@@ -325,6 +339,8 @@ struct BootstrapCompositionExpectation: @unchecked Sendable {
     let probeEpochDigest:String, fixtureInventoryDigest:String
     let eventSourceID:String, proxyRuntimeID:String
     let originalRoleRuntime:[[String:Any]]
+    // Stage 2 Task 9 (S2-R1, scan X4): the host learns the gate profile here; it selects the composition probe rows.
+    let profile:BootstrapGateProfile
 }
 
 final class OfflineBootstrapPopulationAuthority: @unchecked Sendable {
@@ -618,12 +634,26 @@ enum BootstrapHandoff {
             for (rawPin,path) in zip(pins,programs) { let pin = try object(rawPin); guard Set(pin.keys) == ["path","sha256"], try string(pin["path"]) == path, try string(pin["sha256"]) == programPins[path] else { throw VMFailure.admissionUnavailable } }
         }
     }
-    private static func validateProbes(_ value:Any?) throws {
+    // The 12 fixed probe rows. A v1 literal-wire handoff (PROFILE nil) keeps four keys and an integer count. A
+    // composition (v2) row adds receiverBasis under PROFILE (Stage 2 Task 9, S2-R1 scan X4; contract S1): an attested
+    // identifier carries NO_NETWORK_DEVICE and a null count, never a number; every other carries COUNTED and its count.
+    static func validateProbes(_ value:Any?, profile:BootstrapGateProfile?) throws {
         let rows = try array(value), expected = BootstrapProbeID.allCases; guard rows.count == expected.count else { throw VMFailure.admissionUnavailable }
+        var keys:Set<String> = ["attempted","identifier","outcome","ownedReceiverCount"]
+        if profile != nil { keys.insert("receiverBasis") }
         for (raw,id) in zip(rows,expected) { let row = try object(raw), positive = id == .proxyVsockControl
-            guard Set(row.keys) == ["attempted","identifier","outcome","ownedReceiverCount"], try string(row["identifier"]) == id.rawValue, boolean(row["attempted"],true),
-                  try string(row["outcome"]) == (positive ? "ALLOWED":"DENIED"),
-                  integer(row["ownedReceiverCount"],0,1) == (positive ? 1:0) else { throw VMFailure.admissionUnavailable } }
+            guard Set(row.keys) == keys, try string(row["identifier"]) == id.rawValue, boolean(row["attempted"],true),
+                  try string(row["outcome"]) == (positive ? "ALLOWED":"DENIED") else { throw VMFailure.admissionUnavailable }
+            if let profile, profile.attestedProbeIDs.contains(id) {
+                guard try string(row["receiverBasis"]) == "NO_NETWORK_DEVICE", row["ownedReceiverCount"] is NSNull
+                      else { throw VMFailure.admissionUnavailable }
+            } else {
+                if profile != nil {
+                    guard try string(row["receiverBasis"]) == "COUNTED" else { throw VMFailure.admissionUnavailable }
+                }
+                guard integer(row["ownedReceiverCount"],0,1) == (positive ? 1:0) else { throw VMFailure.admissionUnavailable }
+            }
+        }
     }
     static func verify(data:Data,expectedRunID:String,manifestIdentity:String,configIdentity:String,expiresAt:Int,capability:Data,executables:BootstrapExecutableAuthority,composition:BootstrapCompositionExpectation? = nil,challenge:BootstrapChallenge?) throws -> AdmissionProof {
         do {
@@ -691,7 +721,7 @@ enum BootstrapHandoff {
             } else {
                 try validateRoles(payload["roles"],runID:expectedRunID,programPins:programPins)
             }
-            try validateProbes(payload["probes"])
+            try validateProbes(payload["probes"],profile:composition?.profile)
             let proxy = try object(payload["proxy"])
             guard Set(proxy.keys) == ["configIdentity","expiresAt","hostCid","listenAddress","listenPort","manifestIdentity","runId","servicePort","uid"],
                   try string(proxy["runId"]) == expectedRunID, try string(proxy["manifestIdentity"]) == manifestIdentity,
@@ -1218,7 +1248,8 @@ enum OfflineVMHost {
         let expectation=BootstrapCompositionExpectation(rolePolicyDigest:rolePolicyDigest,
             epoch:epoch,generation:generation,probeEpochDigest:probeEpochDigest,
             fixtureInventoryDigest:fixtureInventoryDigest,eventSourceID:eventOwner.sourceID,
-            proxyRuntimeID:proxyRuntimeID,originalRoleRuntime:retainedRuntime)
+            proxyRuntimeID:proxyRuntimeID,originalRoleRuntime:retainedRuntime,
+            profile:.networklessV1)  // S2-D1 A: the single gate profile
         return try BootstrapCompositionV1(run:run,probe:probe,lifecycle:lifecycle,
             population:population,eventOwner:eventOwner,clock:clock,expectation:expectation,nonces:nonces)
     }

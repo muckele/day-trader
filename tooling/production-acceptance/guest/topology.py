@@ -2189,10 +2189,14 @@ class Listener:
 
 @dataclass(frozen=True)
 class ProbeResult:
+    """One fixed projection row. receiver_basis is None on the v1 literal wire (four keys); a composition (v2) row
+    always carries it (Stage 2 Task 9, S2-R1 scan X4): COUNTED with an integer count, or NO_NETWORK_DEVICE with a null
+    count for the NETWORKLESS_V1 attested identifiers (_PROBES.ATTESTED_PROJECTION_IDS)."""
     identifier: str
     attempted: bool
     outcome: str
-    owned_receiver_count: int
+    owned_receiver_count: object
+    receiver_basis: object = None
 
 
 @dataclass(frozen=True)
@@ -2424,19 +2428,48 @@ def _listener(value):
             'address': value.address, 'port': value.port, 'uid': value.uid}
 
 
-def _probe(value, identifier):
+def _probe(value, identifier, *, composition=False):
     if (type(value) is not ProbeResult or value.identifier != identifier
             or type(value.attempted) is not bool or value.attempted is not True
-            or type(value.outcome) is not str
-            or not _integer(value.owned_receiver_count, 0, 1)):
+            or type(value.outcome) is not str):
         _fail('PROBE_DENIED')
+    row = {'attempted': True, 'identifier': identifier, 'outcome': value.outcome,
+           'ownedReceiverCount': value.owned_receiver_count}
+    if composition:
+        row['receiverBasis'] = value.receiver_basis
+    elif value.receiver_basis is not None:
+        _fail('PROBE_DENIED')
+    _check_probe_row(row, identifier, composition=composition, failure='PROBE_DENIED')
+    return row
+
+
+def _check_probe_row(row, identifier, *, composition, failure):
+    """One projection row on the wire, for the producer and the consumer alike. The v1 literal wire keeps four keys and
+    an integer count. A composition (v2) row adds receiverBasis under NETWORKLESS_V1 (Stage 2 Task 9, contract S1):
+    the attested IP identifiers carry NO_NETWORK_DEVICE and a null count, never a number; every other identifier
+    carries COUNTED and its integer count."""
     positive = identifier == 'PROXY_VSOCK_CONTROL'
-    if ((value.outcome, value.owned_receiver_count)
-            != (('ALLOWED', 1) if positive else ('DENIED', 0))):
-        _fail('PROBE_DENIED')
-    return {'attempted': True, 'identifier': identifier,
-            'outcome': value.outcome,
-            'ownedReceiverCount': value.owned_receiver_count}
+    keys = ('attempted', 'identifier', 'outcome', 'ownedReceiverCount') + (('receiverBasis',) if composition else ())
+    attested = composition and identifier in _PROBES.ATTESTED_PROJECTION_IDS
+    if (not _keys(row, keys) or row['identifier'] != identifier
+            or type(row['attempted']) is not bool or row['attempted'] is not True
+            or row['outcome'] != ('ALLOWED' if positive else 'DENIED')
+            or (composition and (type(row['receiverBasis']) is not str
+                                 or row['receiverBasis'] != ('NO_NETWORK_DEVICE' if attested else 'COUNTED')))
+            or (attested and row['ownedReceiverCount'] is not None)
+            or (not attested and (type(row['ownedReceiverCount']) is not int
+                                  or row['ownedReceiverCount'] != (1 if positive else 0)))):
+        _fail(failure)
+
+
+def validate_probe_rows(rows, *, composition):
+    """The 12 fixed projection rows of a handoff (FIXED_PROBE_IDS order), as _validate_payload checks them: the v1
+    literal wire when COMPOSITION is False, the composition (v2) NETWORKLESS_V1 rows when True. HANDOFF_DENIED else."""
+    if type(rows) is not list or len(rows) != len(FIXED_PROBE_IDS):
+        _fail('HANDOFF_DENIED')
+    for row, identifier in zip(rows, FIXED_PROBE_IDS):
+        _check_probe_row(row, identifier, composition=composition, failure='HANDOFF_DENIED')
+    return rows
 
 
 def _strings(values, *, empty=False, limit=256):
@@ -2447,7 +2480,8 @@ def _strings(values, *, empty=False, limit=256):
     return list(values)
 
 
-def _payload(snapshot, expected, before, after):
+def _payload(snapshot, expected, before, after, *, composition=False):
+    """The handoff payload of SNAPSHOT; COMPOSITION selects the composition (v2) probe rows (Stage 2 Task 9)."""
     _authority(expected)
     if type(snapshot) is not TopologySnapshot:
         _fail('SNAPSHOT_DENIED')
@@ -2500,7 +2534,7 @@ def _payload(snapshot, expected, before, after):
         _fail('ROLE_DENIED')
     if type(snapshot.probes) is not tuple or len(snapshot.probes) != len(FIXED_PROBE_IDS):
         _fail('PROBE_DENIED')
-    probes = [_probe(item, identifier)
+    probes = [_probe(item, identifier, composition=composition)
               for item, identifier in zip(snapshot.probes, FIXED_PROBE_IDS)]
     runtime = snapshot.proxy_runtime
     if (type(runtime) is not ProxyRuntime
@@ -2536,8 +2570,9 @@ def _payload(snapshot, expected, before, after):
     }
 
 
-def _validate_payload(payload, expected):
-    """Strict common wire schema and semantic policy used by both producer/consumer."""
+def _validate_payload(payload, expected, *, composition=False):
+    """Strict common wire schema and semantic policy used by both producer/consumer. COMPOSITION selects the
+    composition (v2) probe rows (Stage 2 Task 9); the v1 literal wire keeps its four keys."""
     top = ('configIdentity', 'devices', 'expiresAt', 'manifestIdentity',
            'observedMonotonic', 'observedWall', 'probes', 'proxy', 'roles',
            'runId', 'sequence')
@@ -2626,19 +2661,7 @@ def _validate_payload(payload, expected):
         pids.append(row['pid'])
     if len(set(pids)) != len(pids):
         _fail('HANDOFF_DENIED')
-    probes = payload['probes']
-    if type(probes) is not list or len(probes) != len(FIXED_PROBE_IDS):
-        _fail('HANDOFF_DENIED')
-    for row, identifier in zip(probes, FIXED_PROBE_IDS):
-        positive = identifier == 'PROXY_VSOCK_CONTROL'
-        if (not _keys(row, ('attempted', 'identifier', 'outcome',
-                            'ownedReceiverCount'))
-                or row['identifier'] != identifier
-                or type(row['attempted']) is not bool or row['attempted'] is not True
-                or row['outcome'] != ('ALLOWED' if positive else 'DENIED')
-                or type(row['ownedReceiverCount']) is not int
-                or row['ownedReceiverCount'] != (1 if positive else 0)):
-            _fail('HANDOFF_DENIED')
+    validate_probe_rows(payload['probes'], composition=composition)
     proxy = payload['proxy']
     expected_proxy = {
         'configIdentity': expected.config_identity, 'expiresAt': expected.expires_at,
@@ -3836,7 +3859,7 @@ def _validate_composition_payload(payload, expected, binding, owner=None):
         challenge = base.pop('hostChallenge')
         if type(challenge) is not str or _HOST_CHALLENGE.fullmatch(challenge) is None:
             _fail('HANDOFF_DENIED')
-    _validate_payload(base, expected)
+    _validate_payload(base, expected, composition=True)
     if (not _keys(composition, ('binding','probeEpochDigest',
             'fixtureInventoryDigest','eventCheckpoint','proxyRuntimeId',
             'roleRuntime')) or not _digest(composition['probeEpochDigest'])
@@ -4253,8 +4276,9 @@ class BootstrapComposition:
             self.binding, self._probe_epoch.fixture_inventory_digest, final[0])
         self._checkpoint(token)
         self._sequence += 1
-        probes = tuple(ProbeResult(name, attempted, outcome, count)
-                       for name, attempted, outcome, count
+        # Stage 2 Task 9 (S2-R1, scan X4): composition rows always carry the receiver basis.
+        probes = tuple(ProbeResult(name, attempted, outcome, count, basis)
+                       for name, attempted, outcome, count, basis
                        in self._probe_epoch.task10_projection)
         snapshot = TopologySnapshot(
             self._sequence, observed[0], observed[1], self.binding.runId,
@@ -4265,7 +4289,7 @@ class BootstrapComposition:
                 self.binding.configIdentity, self.binding.expiresAtMs,
                 _PROXY._LISTEN_ADDRESS, _PROXY._LISTEN_PORT, _PROXY._HOST_CID,
                 _PROXY._VSOCK_SERVICE, _CONFINEMENT.UIDS['PROXY']))
-        base = _payload(snapshot, self._expected, observed, final)
+        base = _payload(snapshot, self._expected, observed, final, composition=True)
         composition = dict(binding=self.binding.to_record(),
             probeEpochDigest=self._probe_epoch.digest,
             fixtureInventoryDigest=self._probe_epoch.fixture_inventory_digest,

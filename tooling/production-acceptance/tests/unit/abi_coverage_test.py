@@ -30,7 +30,7 @@ ARCHIVE = Path('/Users/Matt/day-trader-references/m4-linux-aarch64-offline-repai
 ARCHIVE_SHA = 'c969dea4e8bb6be991bbf7c010ba0e0a5643a3a8d8fb0a2aaa053406f1e965f3'
 INVENTORY = ROOT / 'appliance/abi-inventory.json'
 COVERAGE_V2 = ROOT / 'appliance/abi-coverage-v2.json'
-COVERAGE_V2_SHA = '2481c899f53b4fcaa3638cb68aac8ae12c934d2d4890e8f019dcb0f42f520f6a'
+COVERAGE_V2_SHA = 'b82c153689299dec343ccafd17ff8f4ab239bfcc358d3970c090e44a69c2e9f8'
 EVENT_REFERENCE = ROOT / 'appliance/bootstrap-event-reference.json'
 EVENT_REFERENCE_SHA = 'a2e1be5762976e07f270c6646ce5e4d94c48efcc2c78dacaf29ed3e32471be7d'
 # Stage 2 Task 2: the event reference v2 (contract S3), one of its five digest pins.
@@ -271,6 +271,11 @@ EVENT_PORT_FILE = 'event_port.py'
 # Stage 2 Task 5 (scan X1): the native storage port's syscall site joins the per-site tables, and its Linux values are
 # named storage.py module constants (STORAGE_PORT_ABI_CONSTANTS and the tables after it).
 STORAGE_FILE = 'storage.py'
+# Stage 2 Task 9 (scan X1): the native probe fixtures join the probe binding. Every Linux value of
+# tests/guest/probe_fixtures.py is a named module constant (PROBE_FIXTURE_ABI_CONSTANTS and the tables after it) and
+# each of its syscall sites passes named arguments only (PROBE_FIXTURE_SITE_ARGUMENTS).
+PROBE_FIXTURES_FILE = 'probe_fixtures.py'
+PROBE_FIXTURES_PATH = ROOT / 'tests/guest' / PROBE_FIXTURES_FILE
 _conf_spec = importlib.util.spec_from_file_location('abi_coverage_confinement', GUEST / 'confinement.py')
 confinement = importlib.util.module_from_spec(_conf_spec)
 sys.modules[_conf_spec.name] = confinement
@@ -346,11 +351,11 @@ RETIRED_BROWSER_FILTER_DIGESTS = frozenset({
 # syscall symbol -> files whose native syscall(...) call sites invoke it (R6). Direct call sites only: the rest of the
 # BPF deny list appears in the filter but is not called. Task 10 adds the probe catalogue's attempts (PROBE_FILE).
 SYSCALL_SITES = {
-    '__NR_bind': frozenset({EVENT_PORT_FILE}),
+    '__NR_bind': frozenset({EVENT_PORT_FILE, PROBE_FIXTURES_FILE}),
     '__NR_capset': frozenset({'confinement.py', PROBE_FILE}),
     '__NR_chroot': frozenset({PROBE_FILE}),
-    '__NR_close_range': frozenset({'confinement.py', PROBE_FILE}),
-    '__NR_connect': frozenset({PROBE_FILE}),
+    '__NR_close_range': frozenset({'confinement.py', PROBE_FILE, PROBE_FIXTURES_FILE}),
+    '__NR_connect': frozenset({PROBE_FILE, PROBE_FIXTURES_FILE}),
     '__NR_fchmodat2': frozenset({STORAGE_FILE}),
     '__NR_fcntl': frozenset({'confinement.py'}),
     '__NR_getsockopt': frozenset({EVENT_PORT_FILE}),
@@ -359,22 +364,23 @@ SYSCALL_SITES = {
     '__NR_io_uring_enter': frozenset({PROBE_FILE}),
     '__NR_io_uring_register': frozenset({PROBE_FILE}),
     '__NR_io_uring_setup': frozenset({PROBE_FILE}),
+    '__NR_listen': frozenset({PROBE_FIXTURES_FILE}),
     '__NR_mount': frozenset({'confinement.py'}),
     '__NR_pidfd_getfd': frozenset({PROBE_FILE}),
     '__NR_pidfd_open': frozenset({PROBE_FILE}),
     '__NR_pivot_root': frozenset({'confinement.py'}),
-    '__NR_prctl': frozenset({'confinement.py'}),
+    '__NR_prctl': frozenset({'confinement.py', PROBE_FIXTURES_FILE}),
     '__NR_process_vm_readv': frozenset({PROBE_FILE}),
     '__NR_process_vm_writev': frozenset({PROBE_FILE}),
     '__NR_ptrace': frozenset({PROBE_FILE}),
     '__NR_recvmsg': frozenset({PROBE_FILE, EVENT_PORT_FILE}),
-    '__NR_seccomp': frozenset({'confinement.py', PROBE_FILE}),
+    '__NR_seccomp': frozenset({'confinement.py', PROBE_FILE, PROBE_FIXTURES_FILE}),
     '__NR_sendto': frozenset({PROBE_FILE, EVENT_PORT_FILE}),
-    '__NR_setgroups': frozenset({'confinement.py'}),
+    '__NR_setgroups': frozenset({'confinement.py', PROBE_FIXTURES_FILE}),
     '__NR_setsockopt': frozenset({EVENT_PORT_FILE}),
-    '__NR_setresgid': frozenset({'confinement.py'}),
-    '__NR_setresuid': frozenset({'confinement.py', PROBE_FILE}),
-    '__NR_socket': frozenset({PROBE_FILE, EVENT_PORT_FILE}),
+    '__NR_setresgid': frozenset({'confinement.py', PROBE_FIXTURES_FILE}),
+    '__NR_setresuid': frozenset({'confinement.py', PROBE_FILE, PROBE_FIXTURES_FILE}),
+    '__NR_socket': frozenset({PROBE_FILE, EVENT_PORT_FILE, PROBE_FIXTURES_FILE}),
     '__NR_socketpair': frozenset({PROBE_FILE}),
     '__NR_umount2': frozenset({'confinement.py'}),
     '__NR_unshare': frozenset({'confinement.py', PROBE_FILE}),
@@ -617,6 +623,19 @@ SITE_ARGS = {
     # guest/storage.py (Stage 2 Task 5, C10-67): chmod through the descriptor itself, named arguments only
     # (STORAGE_PORT_SITE_ARGUMENTS).
     (STORAGE_FILE, 'NativeStoragePort.chmod', 0): ('__NR_fchmodat2', {}),
+    # tests/guest/probe_fixtures.py (Stage 2 Task 9, scan X1): named module constants only; PROBE_FIXTURE_SITE_ARGUMENTS
+    # pins each site's argument list and PROBE_FIXTURE_ABI_CONSTANTS binds each Linux name.
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.unsynchronized_thread.diverge', 0): ('__NR_seccomp', {}),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 0): ('__NR_close_range', {}),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 1): ('__NR_setgroups', {}),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 2): ('__NR_setresgid', {}),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 3): ('__NR_setresuid', {}),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 4): ('__NR_prctl', {}),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority._listen', 0): ('__NR_socket', {}),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority._listen', 1): ('__NR_bind', {}),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority._listen', 2): ('__NR_listen', {}),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.confirm_reachable', 0): ('__NR_socket', {}),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.confirm_reachable', 1): ('__NR_connect', {}),
 }
 # SYSCALL_SITES is derived from the per-site table (nr symbol -> files); the test also checks it against the AST.
 
@@ -976,10 +995,10 @@ PROBE_PACK_VALUES = {
     ('NativeProbeContext.receive_rights', 5): ('_SCM_FD', {}),
     ('NativeProbeContext.receive_rights', 6): ('_SCM_FD', {}),
     ('NativeProbeContext._helper', 0): ('_FRAME_LENGTH', {}),
-    ('_ProbeFixturesCore.run_confined.child', 0): ('_FRAME_LENGTH', {}),
-    ('_ProbeFixturesCore.run_confined.child', 1): ('_FRAME_LENGTH', {}),
-    ('_ProbeFixturesCore.run_confined.child', 2): ('_FRAME_LENGTH', {}),
-    ('_ProbeFixturesCore.run_confined', 0): ('_FRAME_LENGTH', {}),
+    ('_ProbeFixturesCore._run_confined.child', 0): ('_FRAME_LENGTH', {}),
+    ('_ProbeFixturesCore._run_confined.child', 1): ('_FRAME_LENGTH', {}),
+    ('_ProbeFixturesCore._run_confined.child', 2): ('_FRAME_LENGTH', {}),
+    ('_ProbeFixturesCore._run_confined', 0): ('_FRAME_LENGTH', {}),
 }
 
 # --- Stage 2 Task 10: the helper sample sources and the AArch32 sample generator (S2-D15 A; scan X1, X37) ------------
@@ -1184,6 +1203,92 @@ EVENT_PORT_BODY_INTS = {
     'NativeEventPort.audit_request': [0],               # the owner's sequence is non-zero
     'NativeEventPort._wait': [0],                       # no time left
     'NativeEventPort.send_audit_marker': [0, 0],        # marker and netlink sequences are non-zero
+}
+
+# Stage 2 Task 9 (scan X1, X7; contract S1): tests/guest/probe_fixtures.py. Every module-level name is exactly one
+# entry of these tables. An ABI constant is the OR of its coverage v2 symbols, in source order.
+PROBE_FIXTURE_ABI_CONSTANTS = {
+    '_AF_UNIX': ('AF_UNIX',),
+    '_UNIX_LISTENER_TYPE': ('SOCK_STREAM', 'SOCK_CLOEXEC'),
+    '_UNIX_CONFIRM_TYPE': ('SOCK_STREAM', 'SOCK_CLOEXEC', 'SOCK_NONBLOCK'),
+    '_PR_SET_DUMPABLE': ('PR_SET_DUMPABLE',),
+    '_SUID_DUMP_USER': ('SUID_DUMP_USER',),
+    '_SECCOMP_SET_MODE_FILTER': ('SECCOMP_SET_MODE_FILTER',),
+    '_BPF_RET_K': ('BPF_RET', 'BPF_K'),
+    '_SECCOMP_RET_ALLOW': ('SECCOMP_RET_ALLOW',),
+}
+PROBE_FIXTURE_LAYOUT_LITERALS = {
+    '_SOCK_FPROG': ('<H6xQ', 16, 'linux-6.8/include/uapi/linux/filter.h:31-34 struct sock_fprog {unsigned short len; '
+                                 'struct sock_filter *filter;} on LP64: 2 bytes, 6 padding, an 8-byte pointer'),
+    '_SOCK_FPROG_FILTER': (8, None, 'linux-6.8/include/uapi/linux/filter.h:33 offsetof(struct sock_fprog, filter) on '
+                                    'LP64: the pointer follows the 2-byte len padded to its 8-byte alignment'),
+}
+# Fixture policy values, not ABI: name -> (value, justification).
+PROBE_FIXTURE_POLICY_LITERALS = {
+    '_PROTOCOL_DEFAULT': (0, 'socket protocol default 0 for the AF_UNIX stream fixture sockets'),
+    '_NO_FLAGS': (0, 'close_range(2) and seccomp(2) flags: none; the diverging thread passes no TSYNC'),
+    '_UNUSED_ARG': (0, 'unused trailing prctl arguments are zero'),
+    '_EMPTY_GROUP_LIST': (0, 'setgroups(0, NULL): the fixture process keeps no supplementary group'),
+    '_NULL_FD': (0, 'FD0 of a probe family is /dev/null (spawn_waiting); the fixture duplicates it to FD3'),
+    '_FIXTURE_TARGET_FD': (3, 'FD3, the descriptor proc-controller-fd, proc-proxy-fd and pidfd_getfd target in a '
+                              'foreign role process'),
+    '_FIXTURE_FIRST_CLOSED_FD': (3, 'the fixture keeps FD0..2 and closes from FD3 on, the family endpoints and pins '
+                                    'included'),
+    '_CLOSE_RANGE_MAX': (4294967295, 'close_range upper bound ~0U: every remaining descriptor'),
+    '_LISTEN_BACKLOG': (4, 'a fixture listener is connected at most twice by the parent (before and after one '
+                           'family) and never accepts; a full queue fails the non-blocking confirm, never blocks it'),
+    '_ONE_INSTRUCTION': (1, 'the diverging thread filter is one instruction'),
+    '_POINTER_SLOT': (0, 'the sock_fprog filter pointer, relocated by the NativeMemory pointer map at the call'),
+    '_NO_JUMP': (0, 'a return instruction carries no jump offsets'),
+    '_SYSCALL_SUCCESS': (0, 'seccomp(2) returns 0 when the filter is installed'),
+    '_FIXTURE_EXIT': (78, "the probe module's setup-error exit, for a fixture process that ever returns"),
+    '_FIXTURE_PARK_SECONDS': (3600, 'one park step of the fixture; its family PID namespace teardown ends it first'),
+    '_THREAD_STEP_SECONDS': (2, 'the diverging thread readiness, hold and join bound: one probe family step'),
+    '_INVENTORY_VERSION': (1, 'INIT receiverInventory and helper-samples.json are version 1'),
+    'RECEIVER_RECORD_LIMIT': (4096, 'a receiver request or reply body is a few hundred bytes, below the serial '
+                                    'record bound 131072 (contract S7)'),
+}
+# The remaining module names, each holding exactly these int constants (in source order) and no Linux value.
+PROBE_FIXTURE_STRUCTURAL = {
+    'p': [], 'ProbeFailure': [], 'RuntimeGateUnavailable': [], 'RECEIVER_REQUEST_KEYS': [],
+    'RECEIVER_REPLY_KEYS': [], 'RECEIVER_INVENTORY_KEYS': [], 'RECEIVER_ROW_KEYS': [], 'NO_SAMPLE_DIGEST': [64],
+    'FOREIGN_FIXTURE_ROLES': [], 'DONOR_NAMES': [], 'TRUSTED_NAMES': [],
+}
+# No socket, os, ctypes or subprocess: every effect goes through the sealed kernel port's bindings.
+PROBE_FIXTURE_IMPORTS = ('contextlib', 'importlib.util', 'json', 'pathlib', 're', 'struct', 'sys', 'threading',
+                         'types.MappingProxyType')
+# Each syscall site's argument list after the number, exactly (unparsed), in SITE_ARGS order. The dumpable prctl
+# follows the uid change, which made the process non-dumpable (kernel/cred.c commit_creds).
+PROBE_FIXTURE_SITE_ARGUMENTS = {
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.unsynchronized_thread.diverge', 0): (
+        '_SECCOMP_SET_MODE_FILTER', '_NO_FLAGS', 'header'),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 0): (
+        '_FIXTURE_FIRST_CLOSED_FD', '_CLOSE_RANGE_MAX', '_NO_FLAGS'),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 1): ('_EMPTY_GROUP_LIST', '_EMPTY_GROUP_LIST'),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 2): ('uid', 'uid', 'uid'),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 3): ('uid', 'uid', 'uid'),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.place_foreign_fixture', 4): (
+        '_PR_SET_DUMPABLE', '_SUID_DUMP_USER', '_UNUSED_ARG', '_UNUSED_ARG', '_UNUSED_ARG'),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority._listen', 0): ('_AF_UNIX', '_UNIX_LISTENER_TYPE', '_PROTOCOL_DEFAULT'),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority._listen', 1): ('fd', 'address', 'length'),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority._listen', 2): ('fd', '_LISTEN_BACKLOG'),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.confirm_reachable', 0): (
+        '_AF_UNIX', '_UNIX_CONFIRM_TYPE', '_PROTOCOL_DEFAULT'),
+    (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.confirm_reachable', 1): ('fd', 'address', 'length'),
+}
+# The int constants inside each function body (innermost qualname), in source order, exactly, apart from each syscall
+# site's number (SITE_ARGS); every other value is a bound module name.
+PROBE_FIXTURE_BODY_INTS = {
+    'SerialReceiverChannel.observe': [0, 0],                     # a deadline and a reply are non-empty
+    'ReceiverInventoryPolicy.__init__': [2],                     # an operation's name after its role prefix
+    'NativeFixtureAuthority.audit_abi_termination': [0],         # a pid is positive
+    'NativeFixtureAuthority.foreign_uid_process_in_role_ns': [1, 2],  # the placed (operation, role, pid) fields
+    'NativeFixtureAuthority.place_foreign_fixture': [0, 0],      # fork(2) returns 0 in the child; a pid is positive
+}
+# Every comparison with a wait status, signal or errno: qualname -> [(left, operator, comparator)] in source order.
+PROBE_FIXTURE_STATUS_COMPARES = {
+    'NativeFixtureAuthority.audit_abi_termination': [
+        ('self.kernel.b.os.waitstatus_to_exitcode(status)', 'NotEq', '-p._SIGSYS')],
 }
 
 # Stage 2 Task 5 (contract S6; C10-65, C10-67): guest/storage.py NativeStoragePort. Linux values are module constants:
@@ -1417,8 +1522,10 @@ class CodeBindingTests(unittest.TestCase):
         cls.trees = {name: ast.parse((GUEST / name).read_text())
                      for name in ('confinement.py', 'topology.py', EVENT_PORT_FILE, STORAGE_FILE)}
         cls.trees[PROBE_FILE] = ast.parse(PROBE_PATH.read_text())
+        cls.trees[PROBE_FIXTURES_FILE] = ast.parse(PROBE_FIXTURES_PATH.read_text())
         cls.scoped = {name: _scoped_nodes(ast.parse((GUEST / name).read_text())) for name in GUEST_MODULES}
         cls.scoped[PROBE_FILE] = _scoped_nodes(cls.trees[PROBE_FILE])
+        cls.scoped[PROBE_FIXTURES_FILE] = _scoped_nodes(cls.trees[PROBE_FIXTURES_FILE])
         decl = next(r['declaration'] for r in cls.cov['records'] if r['id'] == 'seccomp_data.args')
         cls.args_count = int(re.search(r'args\[(\d+)\]', decl).group(1))
         cls.stride = (V['seccomp_data.sizeof'] - V['seccomp_data.args']) // cls.args_count
@@ -2843,6 +2950,109 @@ class CodeBindingTests(unittest.TestCase):
                 compares.setdefault(qual, []).append(
                     (ast.unparse(node.left), type(node.ops[0]).__name__, ast.unparse(node.comparators[0])))
         self.assertEqual(compares, EVENT_PORT_ERRNO_COMPARES)
+
+
+    # --- Stage 2 Task 9: tests/guest/probe_fixtures.py joins the probe binding (scan X1; contract S1) ---------------
+    def probe_fixture_module_values(self):
+        """name -> value node of every module-level assignment in probe_fixtures.py; a name bound twice fails."""
+        found = {}
+        for node in self.nodes(PROBE_FIXTURES_FILE, '<module>', ast.Assign):
+            self.assertEqual(len(node.targets), 1, ast.unparse(node))
+            self.assertIsInstance(node.targets[0], ast.Name, ast.unparse(node))
+            self.assertNotIn(node.targets[0].id, found, node.targets[0].id)
+            found[node.targets[0].id] = node.value
+        return found
+
+    def test_probe_fixture_syscall_sites_use_covered_numbers_and_named_arguments(self):
+        """Each syscall(...) site of tests/guest/probe_fixtures.py is a SITE_ARGS row with a covered literal number, no
+        int literal argument, no nested int constant and exactly its PROBE_FIXTURE_SITE_ARGUMENTS list. The fixture
+        process drops to its uid before it becomes dumpable, and the diverging thread's seccomp passes no flag."""
+        found = {key: call for key, (call, _) in self.site_table().items() if key[0] == PROBE_FIXTURES_FILE}
+        rows = {key for key in SITE_ARGS if key[0] == PROBE_FIXTURES_FILE}
+        self.assertEqual(set(found), rows)
+        self.assertEqual(set(PROBE_FIXTURE_SITE_ARGUMENTS), rows)
+        opaque = [ast.unparse(call.func) for call in _syscall_calls(self.trees[PROBE_FIXTURES_FILE])
+                  if not (call.args and isinstance(call.args[0], ast.Constant) and type(call.args[0].value) is int)]
+        self.assertEqual(opaque, [])
+        for key, call in found.items():
+            with self.subTest(site=key):
+                self.assertEqual(SITE_ARGS[key][1:], ({},))
+                self.assertEqual(call.keywords, [])
+                self.assertEqual(tuple(ast.unparse(arg) for arg in call.args[1:]), PROBE_FIXTURE_SITE_ARGUMENTS[key])
+                self.assertEqual([_int_constants(arg) for arg in call.args[1:]], [[]] * (len(call.args) - 1))
+        self.assertEqual(sorted(sym for (fname, *_), (sym, *_) in SITE_ARGS.items() if fname == PROBE_FIXTURES_FILE),
+                         sorted(['__NR_seccomp', '__NR_close_range', '__NR_setgroups', '__NR_setresgid',
+                                 '__NR_setresuid', '__NR_prctl', '__NR_socket', '__NR_bind', '__NR_listen',
+                                 '__NR_socket', '__NR_connect']))
+        place = 'NativeFixtureAuthority.place_foreign_fixture'
+        order = [SITE_ARGS[(PROBE_FIXTURES_FILE, place, n)][0] for n in range(5)]
+        self.assertEqual(order, ['__NR_close_range', '__NR_setgroups', '__NR_setresgid', '__NR_setresuid', '__NR_prctl'])
+
+    def test_probe_fixture_constants_match_named_symbols(self):
+        """Every module-level name of probe_fixtures.py is exactly one table entry: a coverage v2 OR (in source order),
+        an R13 layout literal, a justified policy value, or a structural value holding only its listed ints. The
+        imports reach no socket, os, ctypes or subprocess module."""
+        values = self.probe_fixture_module_values()
+        tables = (PROBE_FIXTURE_ABI_CONSTANTS, PROBE_FIXTURE_LAYOUT_LITERALS, PROBE_FIXTURE_POLICY_LITERALS,
+                  PROBE_FIXTURE_STRUCTURAL)
+        names = [name for table in tables for name in table]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(set(values), set(names))
+        for name, symbols in PROBE_FIXTURE_ABI_CONSTANTS.items():
+            with self.subTest(constant=name):
+                self.assertEqual(self.or_elements(values[name]), [self.covered(s) for s in symbols], name)
+        # The dumpable value is SUID_DUMP_USER, never the filter's SUID_DUMP_DISABLE (kernel/sys.c PR_SET_DUMPABLE
+        # takes only those two).
+        self.assertNotEqual(self.covered('SUID_DUMP_USER'), self.covered('SUID_DUMP_DISABLE'))
+        for name, (value, reason) in PROBE_FIXTURE_POLICY_LITERALS.items():
+            with self.subTest(policy=name):
+                self.assertIs(type(value), int)
+                self.assertGreater(len(reason), 30, name)
+                self.assertEqual(_eval_int(values[name]), value, name)
+                self.assertNotIn(name, self.V)
+        for name, ints in PROBE_FIXTURE_STRUCTURAL.items():
+            self.assertEqual(_int_constants(values[name]), ints, name)
+        imports = []
+        for node in self.nodes(PROBE_FIXTURES_FILE, '<module>', (ast.Import, ast.ImportFrom)):
+            imports += [alias.name if isinstance(node, ast.Import) else node.module + '.' + alias.name
+                        for alias in node.names]
+        self.assertEqual(tuple(imports), PROBE_FIXTURE_IMPORTS)
+
+    def test_probe_fixture_layout_and_function_bodies_hold_only_listed_values(self):
+        """The sock_fprog layout is its cited R13 literal and equals the probe's SOCK_FPROG_BYTES; the one struct call
+        names it and passes no int literal; each function body holds exactly its PROBE_FIXTURE_BODY_INTS (syscall
+        numbers aside); the only status comparison is the SIGSYS wait status (ruling Q3)."""
+        values = self.probe_fixture_module_values()
+        for name, (literal, size, reason) in PROBE_FIXTURE_LAYOUT_LITERALS.items():
+            with self.subTest(layout=name):
+                self.assertIsInstance(values[name], ast.Constant)
+                self.assertEqual(values[name].value, literal)
+                self.assertRegex(reason, r'linux-6\.8/[A-Za-z0-9_/.-]+\.h:\d+')
+                if type(literal) is str: self.assertEqual(struct.calcsize(literal), size, name)
+                else: self.assertIsNone(size, name)
+        fprog = PROBE_FIXTURE_LAYOUT_LITERALS['_SOCK_FPROG'][0]
+        self.assertEqual(struct.calcsize(fprog), R13_LITERALS['SOCK_FPROG_BYTES'][0])
+        self.assertEqual(PROBE_FIXTURE_LAYOUT_LITERALS['_SOCK_FPROG_FILTER'][0], struct.calcsize(fprog[:-1]))
+        struct_calls = [node for qual, node in self.scoped[PROBE_FIXTURES_FILE] if isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == 'struct']
+        self.assertEqual([ast.unparse(call) for call in struct_calls],
+                         ['struct.pack(_SOCK_FPROG, _ONE_INSTRUCTION, _POINTER_SLOT)'])
+        numbers = {id(call.args[0]) for call in _syscall_calls(self.trees[PROBE_FIXTURES_FILE]) if call.args}
+        found = {}
+        for qual, node in self.scoped[PROBE_FIXTURES_FILE]:
+            if qual != '<module>' and isinstance(node, ast.Constant) and type(node.value) is int and id(node) not in numbers:
+                found.setdefault(qual, []).append(node)
+        self.assertEqual({qual: [n.value for n in _source_order(nodes)] for qual, nodes in found.items()},
+                         PROBE_FIXTURE_BODY_INTS)
+        compares = {}
+        for qual, node in self.scoped[PROBE_FIXTURES_FILE]:
+            text = ast.unparse(node) if isinstance(node, ast.Compare) else ''
+            if any(word in text for word in ('errno', 'waitstatus', '_SIG')):
+                self.assertEqual(len(node.ops), 1, text)
+                compares.setdefault(qual, []).append(
+                    (ast.unparse(node.left), type(node.ops[0]).__name__, ast.unparse(node.comparators[0])))
+        self.assertEqual(compares, PROBE_FIXTURE_STATUS_COMPARES)
 
 
     # --- Stage 2 Task 5: the native storage port (guest/storage.py; contract S6, C10-65, C10-67) -------------------

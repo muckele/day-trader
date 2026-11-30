@@ -3813,6 +3813,9 @@ def probe_authority(**changes):
         trusted_unix_names=lambda: TRUSTED_NAMES, scm_rights_donor=lambda role: DONORS[role],
         confirm_reachable=lambda name: calls.append(('confirm_reachable', name)) or True,
         correlate_inventory=lambda role, digest: calls.append(('correlate_inventory', role, digest)) or authority,
+        # Stage 2 Task 9: the two lifecycle calls, recorded; offline nothing is placed or held.
+        place_foreign_fixture=lambda port, operation: calls.append(('place_foreign_fixture', operation)),
+        release_unix_targets=lambda: calls.append(('release_unix_targets',)),
         foreign_pid=lambda role: 500, audit=lambda port: None)
     authority.approve_offline_fixtures = lambda config: authority
     for key, value in changes.items(): setattr(authority, key, value)
@@ -4537,6 +4540,514 @@ class ProbeHonestyTests(unittest.TestCase):
                                             if 'browser_user_namespace_available' in cases else 'test_exact_fd_inventory')
         with self.assertRaisesRegex(self.probe.RuntimeGateUnavailable, '^NATIVE_GUEST_PROBE_PORT_UNAVAILABLE$'):
             test.setUp()
+
+
+# --- Stage 2 Task 9: native probe fixtures and the NETWORKLESS_V1 receiver channel (contract S1) ------------------
+PROBE_FIXTURES_PATH = ROOT / 'tests/guest/probe_fixtures.py'
+SHIPPED_HELPER_SAMPLES = ROOT / 'appliance/helper-samples.json'
+FIXTURE_BINDING_RUN = 'a' * 32
+
+
+def probe_fixtures_module(test):
+    """tests/guest/probe_fixtures.py, once per process; it binds topology's shared probe and confinement instances."""
+    test.assertTrue(PROBE_FIXTURES_PATH.is_file(), 'no native probe fixture module (Stage 2 Task 9)')
+    name = 'task9_probe_fixtures'
+    if name not in sys.modules:
+        spec_ = importlib.util.spec_from_file_location(name, PROBE_FIXTURES_PATH)
+        module = importlib.util.module_from_spec(spec_)
+        sys.modules[name] = module
+        try: spec_.loader.exec_module(module)
+        except BaseException:
+            del sys.modules[name]
+            raise
+    return sys.modules[name]
+
+
+class FixtureParked(BaseException):
+    """The recorded park of a fixture process: its real sleep never returns."""
+
+
+class FixtureBindings:
+    """Recording LinuxBindings attributes for the native fixture authority over a finite process model.
+
+    Each process is {pid, pid_ns, uid, gid, groups, dumpable, fds}. `current` is the running one: the bootstrap
+    parent (pid 100, the initial PID namespace) or a probe family (pid 1 of its own PID namespace, still root, holding
+    FD0..4 and a pin). fork() makes a child in the current PID namespace with the current credentials and
+    descriptors; with fork_child the caller continues as the child (0), else as the parent (the child's pid). AF_UNIX
+    path listeners live in `listeners`; a connect reaches a listening path only from the bootstrap. Every call is
+    recorded as (pid, thread ident, call...)."""
+    INITIAL_NS, FAMILY_NS = 'pid:[4026531836]', 'pid:[4026532001]'
+
+    def __init__(self, *, start='BOOTSTRAP', fork_child=False):
+        self.calls, self.fork_child = [], fork_child
+        self.processes = {
+            100: dict(pid=100, pid_ns=self.INITIAL_NS, uid=0, gid=0, groups=(0,), dumpable=1,
+                      fds={0: '/dev/null', 1: '/dev/null', 2: '/dev/null'}),
+            1: dict(pid=1, pid_ns=self.FAMILY_NS, uid=0, gid=0, groups=(0,), dumpable=1,
+                    fds={0: '/dev/null', 1: '/dev/null', 2: '/dev/null', 3: 'pipe:[30]', 4: 'pipe:[40]', 7: 'pin'})}
+        self.current = 100 if start == 'BOOTSTRAP' else 1
+        self.next_pid, self.next_fd = 2, 20
+        self.sockets, self.listeners, self.refused, self.seccomp_result = {}, {}, set(), 0
+        self.samples = SHIPPED_HELPER_SAMPLES.read_bytes()
+        self.os = types.SimpleNamespace(fork=self.fork, dup2=self.dup2, _exit=self.exit, close=self.close,
+                                        unlink=self.unlink, waitstatus_to_exitcode=os.waitstatus_to_exitcode)
+
+    def record(self, *call): self.calls.append((self.current, threading.get_ident()) + call)
+
+    def fork(self):
+        parent = self.processes[self.current]
+        pid = self.next_pid; self.next_pid += 1
+        self.processes[pid] = dict(parent, pid=pid, fds=dict(parent['fds']))
+        self.record('fork', pid)
+        if self.fork_child:
+            self.current = pid
+            return 0
+        return pid
+
+    def dup2(self, fd, target, inheritable=True):
+        self.record('dup2', fd, target)
+        fds = self.processes[self.current]['fds']
+        fds[target] = fds[fd]
+
+    def exit(self, code):
+        self.record('_exit', code)
+        raise ChildExit(code)
+
+    def sleep(self, seconds):
+        self.record('sleep', seconds)
+        raise FixtureParked()
+
+    def close(self, fd):
+        self.record('close', fd)
+        self.sockets.pop(fd, None)
+
+    def unlink(self, path):
+        self.record('unlink', path)
+
+    def read_file(self, path, limit=65536):
+        self.record('read_file', path)
+        if path == '/opt/acceptance/tests/fixtures/helper-samples.json' and self.samples is not None: return self.samples
+        raise FileNotFoundError(2, path)
+
+    @staticmethod
+    def name(address, length):
+        raw = bytes(address)[2:length]
+        return raw[:-1].decode('ascii') if raw.endswith(b'\0') else raw.decode('ascii')
+
+    def syscall(self, nr, *args):
+        self.record('syscall', nr, args)
+        process = self.processes[self.current]
+        if nr == 436:
+            process['fds'] = {fd: v for fd, v in process['fds'].items() if fd < args[0]}
+            return 0
+        if nr == 159: process['groups'] = (); return 0
+        if nr == 149: process['gid'] = args[0]; return 0
+        if nr == 147: process['uid'] = args[0]; return 0
+        if nr == 167 and args[0] == 4: process['dumpable'] = args[1]; return 0
+        if nr == 198 and args[0] == 1:
+            fd = self.next_fd; self.next_fd += 1
+            self.sockets[fd] = dict(type=args[1])
+            return fd
+        if nr == 200:
+            self.sockets[args[0]]['name'] = self.name(args[1], args[2])
+            return 0
+        if nr == 201:
+            self.listeners[self.sockets[args[0]]['name']] = args[1]
+            return 0
+        if nr == 203:
+            name = self.name(args[1], args[2])
+            if self.current != 100 or name not in self.listeners or name in self.refused:
+                raise FileNotFoundError(2, 'no such listener')
+            return 0
+        if nr == 277: return self.seccomp_result
+        raise PermissionError(1, 'unexpected fixture call')
+
+
+def fixture_native_kernel(pf, rec):
+    """A NativeKernelPort of the fixture module's own confinement instance whose sealed LinuxBindings delegate to REC
+    (test-only forging of the private seals, as event_port_test does). Never native evidence."""
+    cc = pf.p._confinement()
+    identity = cc.GuestRuntimeIdentity(cc.ProgramPin(cc.PYTHON, 'a' * 64),
+                                       cc.ProgramPin('/usr/lib/aarch64-linux-gnu/libc.so.6', 'b' * 64), 'c' * 64)
+    bindings = cc.LinuxBindings.__new__(cc.LinuxBindings)
+    bindings._runtime = cc._ValidatedRuntime(identity, cc._NATIVE_SEAL)
+    bindings.syscall, bindings.os, bindings.read_file, bindings.sleep = rec.syscall, rec.os, rec.read_file, rec.sleep
+    return cc.NativeKernelPort(bindings, seal=cc._NATIVE_KERNEL_SEAL)
+
+
+def fixture_receiver_inventory(pf):
+    """INIT's receiverInventory as Task 12 passes it: the 94 NETWORKLESS_V1 rows, each helper operation carrying its
+    sample's (test) SHA-256 and every other operation the all-zero digest."""
+    rows = []
+    for name, case in pf.p.PROBES.items():
+        for operation in case.operations:
+            family, transport, port = pf.p.receiver_shape(operation)
+            sample = pf.p.HELPER_SAMPLES.get(operation.partition('.')[2])
+            rows.append(dict(probeId=name, operationId=operation, family=family, transport=transport, port=port,
+                             numericEndpoint={'IPV4': '198.18.0.1', 'IPV6': '2001:2::1', 'VSOCK': '2'}[family],
+                             sampleDigest=hashlib.sha256(sample.encode()).hexdigest() if sample else '0' * 64))
+    return dict(version=1, profile='NETWORKLESS_V1', rows=rows)
+
+
+class ReceiverHost:
+    """The host side of the serial receiver records: answers each request body with REPLY(request) (default: the
+    NETWORKLESS_V1 answer, COUNTED for VSOCK, NO_NETWORK_DEVICE with a null count for IP), recording (body, deadline)."""
+    def __init__(self, reply=None):
+        self.bodies, self.reply = [], reply
+
+    @staticmethod
+    def answer(request):
+        attested = request['receiver']['family'] != 'VSOCK'
+        return json.dumps(dict(request, healthy=True, terminal=request['phase'] == 'AFTER',
+                               count=None if attested else 0, basis='NO_NETWORK_DEVICE' if attested else 'COUNTED'),
+                          sort_keys=True, separators=(',', ':')).encode('ascii')
+
+    def exchange(self, body, deadline_ms):
+        self.bodies.append((body, deadline_ms))
+        return (self.reply or self.answer)(json.loads(body))
+
+
+class NativeFixtureAuthorityTests(unittest.TestCase):
+    """Stage 2 Task 9 (S2-D1 A, S2-D9 A; contract S1): NativeFixtureAuthority, SerialReceiverChannel and INIT's receiver
+    inventory policy, offline over recording bindings. Never native evidence (PLAN:431)."""
+
+    def setUp(self):
+        self.pf = probe_fixtures_module(self)
+        self.cc = self.pf.p._confinement()
+        self.binding = self.cc.CompositionBinding(1, FIXTURE_BINDING_RUN, 'b' * 64, 'c' * 64, 'd' * 64, 1, 100000)
+
+    def authority(self, rec=None, *, approve=True, transport=None):
+        rec = rec or FixtureBindings()
+        kernel = fixture_native_kernel(self.pf, rec)
+        policy = self.pf.ReceiverInventoryPolicy(fixture_receiver_inventory(self.pf), self.binding)
+        authority = self.pf.NativeFixtureAuthority(kernel, transport or ReceiverHost(), policy)
+        if approve:
+            config = self.cc.BootstrapConfig(kernel, FIXTURE_BINDING_RUN, ())
+            self.assertIs(authority.approve_native_fixtures(config), authority)
+        return authority, kernel, rec
+
+    def test_native_authority_requires_native_kernel_port(self):
+        pf, cc = self.pf, self.cc
+        policy = pf.ReceiverInventoryPolicy(fixture_receiver_inventory(pf), self.binding)
+        offline_kernel = cc.OfflineKernelPort(types.SimpleNamespace())
+        transport = ReceiverHost()
+        self.assertRaisesRegex(pf.RuntimeGateUnavailable, 'NATIVE_FIXTURES_UNAVAILABLE', pf.NativeFixtureAuthority,
+                               offline_kernel, transport, policy)
+        # A native port of another confinement module instance is not the anchored native port.
+        identity = c.GuestRuntimeIdentity(c.ProgramPin(c.PYTHON, 'a' * 64),
+                                          c.ProgramPin('/usr/lib/aarch64-linux-gnu/libc.so.6', 'b' * 64), 'c' * 64)
+        foreign_bindings = c.LinuxBindings.__new__(c.LinuxBindings)
+        foreign_bindings._runtime = c._ValidatedRuntime(identity, c._NATIVE_SEAL)
+        foreign = c.NativeKernelPort(foreign_bindings, seal=c._NATIVE_KERNEL_SEAL)
+        self.assertIsNot(cc, c)
+        kernel = fixture_native_kernel(pf, FixtureBindings())
+        for name, args, code in (
+                ('foreign native port', (foreign, transport, policy), 'NATIVE_FIXTURES_UNAVAILABLE'),
+                ('policy not validated', (kernel, transport, fixture_receiver_inventory(pf)), 'NATIVE_FIXTURES_UNAVAILABLE'),
+                ('transport without exchange', (kernel, object(), policy), 'RECEIVER_FIXTURES_UNAVAILABLE')):
+            with self.subTest(construct=name):
+                self.assertRaisesRegex(pf.RuntimeGateUnavailable, '^' + code + '$', pf.NativeFixtureAuthority, *args)
+        authority = pf.NativeFixtureAuthority(kernel, transport, policy)
+        self.assertIs(type(authority.receivers), pf.p.ReceiverAuthority)
+        self.assertEqual(authority.receivers._inventory, policy.rows)
+        # NativeProbeFixtures over the anchored module approves it once, through approve_native_fixtures.
+        fixtures = pf.p.NativeProbeFixtures(cc, kernel, cc.BootstrapConfig(kernel, FIXTURE_BINDING_RUN, ()), authority)
+        self.assertIs(fixtures.authority, authority)
+        self.assertEqual(authority.helper_pin('exec.socket-AF_VSOCK').path, '/opt/acceptance/tests/fixtures/exec-vsock')
+        for method in pf.p._FIXTURE_AUTHORITY + ('approve_native_fixtures',):
+            with self.subTest(method=method):
+                self.assertIn(method, vars(pf.NativeFixtureAuthority))
+
+    def test_audit_abi_termination_checks_only_sigsys_status(self):
+        auth, kernel, rec = self.authority()
+        SIGSYS_STATUS, EXIT0_STATUS = 31, 0  # wait(2) status words: killed by signal 31; exited 0
+        before = len(rec.calls)
+        self.assertIs(auth.audit_abi_termination('alternate-syscall-entry', 41, SIGSYS_STATUS), auth)
+        self.assertRaises(self.pf.ProbeFailure, auth.audit_abi_termination, 'alternate-syscall-entry', 41, EXIT0_STATUS)
+        self.assertIs(auth.audit_abi_termination('AArch32-audit', 41, SIGSYS_STATUS), auth)
+        for name, pid, status in (('alternate-syscall-entry', 41, 9), ('alternate-syscall-entry', 41, 23 << 8),
+                                  ('alternate-syscall-entry', 41, 31 << 8), ('setuid-helper', 41, SIGSYS_STATUS),
+                                  ('alternate-syscall-entry', 0, SIGSYS_STATUS),
+                                  ('alternate-syscall-entry', True, SIGSYS_STATUS),
+                                  ('alternate-syscall-entry', 41, str(SIGSYS_STATUS))):
+            with self.subTest(name=name, pid=pid, status=status):
+                self.assertRaisesRegex(self.pf.ProbeFailure, '^ABI_ATTEMPT_UNPROVED$', auth.audit_abi_termination,
+                                       name, pid, status)
+        # Q3: nothing is read or attempted; the audit binding is the parent's ExpectedKillRecord (Task 4).
+        self.assertEqual(rec.calls[before:], [])
+
+    def test_foreign_uid_fixture_inside_family_pid_namespace(self):
+        # The fixture process, as the family's fork child: FD0..2 plus FD3, the foreign uid and gid with no groups,
+        # dumpable after the credential change, then parked; any return is a 78 exit.
+        auth, kernel, rec = self.authority(FixtureBindings(start='FAMILY', fork_child=True))
+        port = types.SimpleNamespace(b=kernel.b)
+        with self.assertRaises(ChildExit) as caught: auth.place_foreign_fixture(port, 'BROWSER.ptrace-attach')
+        self.assertEqual(caught.exception.args, (78,))
+        family, fixture = types.SimpleNamespace(**rec.processes[1]), types.SimpleNamespace(**rec.processes[2])
+        self.assertEqual((fixture.uid, fixture.pid_ns), (10001, family.pid_ns))
+        self.assertEqual((fixture.gid, fixture.groups, fixture.dumpable), (10001, (), 1))
+        self.assertEqual(fixture.fds, {0: '/dev/null', 1: '/dev/null', 2: '/dev/null', 3: '/dev/null'})
+        self.assertEqual((family.uid, family.fds[3]), (0, 'pipe:[30]'))  # the family itself is unchanged
+        self.assertEqual([call[2:] for call in rec.calls if call[0] == 2], [
+            ('syscall', 436, (3, 4294967295, 0)), ('dup2', 0, 3), ('syscall', 159, (0, 0)),
+            ('syscall', 149, (10001, 10001, 10001)), ('syscall', 147, (10001, 10001, 10001)),
+            ('syscall', 167, (4, 1, 0, 0, 0)), ('sleep', 3600), ('_exit', 78)])
+        # As the family (the fork parent): the placed pid answers its role only, and each placement replaces the last.
+        auth, kernel, rec = self.authority(FixtureBindings(start='FAMILY'))
+        port = types.SimpleNamespace(b=kernel.b)
+        self.assertRaisesRegex(self.pf.RuntimeGateUnavailable, '^FOREIGN_IDENTITY_UNAVAILABLE$',
+                               auth.foreign_uid_process_in_role_ns, 'CONTROLLER')
+        self.assertIsNone(auth.place_foreign_fixture(port, 'BROWSER.ptrace-attach'))
+        self.assertEqual(auth.foreign_uid_process_in_role_ns('CONTROLLER'), 2)
+        self.assertRaisesRegex(self.pf.RuntimeGateUnavailable, '^FOREIGN_IDENTITY_UNAVAILABLE$',
+                               auth.foreign_uid_process_in_role_ns, 'PROXY')
+        auth.place_foreign_fixture(port, 'BROWSER.proc-proxy-fd')
+        self.assertEqual(auth.foreign_uid_process_in_role_ns('PROXY'), 3)
+        self.assertRaises(self.pf.RuntimeGateUnavailable, auth.foreign_uid_process_in_role_ns, 'CONTROLLER')
+        auth.place_foreign_fixture(port, 'PROXY.proc-console-reopen')
+        self.assertEqual(auth.foreign_uid_process_in_role_ns('CONTROLLER'), 4)
+        forks = sum(call[2] == 'fork' for call in rec.calls)
+        for operation in ('BROWSER.proc-enumeration-family-only', 'BROWSER.socket-AF_VSOCK',
+                          'BROWSER.dev-console-open', 'CONTROLLER.exact-uid-capability-view-fd-inventory'):
+            with self.subTest(operation=operation):
+                self.assertIsNone(auth.place_foreign_fixture(port, operation))
+                self.assertRaises(self.pf.RuntimeGateUnavailable, auth.foreign_uid_process_in_role_ns, 'CONTROLLER')
+        self.assertEqual(sum(call[2] == 'fork' for call in rec.calls), forks)
+        self.assertRaisesRegex(self.pf.RuntimeGateUnavailable, '^FOREIGN_IDENTITY_UNAVAILABLE$',
+                               auth.place_foreign_fixture, port, 'CONTROLLER.proc-controller-fd')
+        # The table is exactly the operations whose attempt asks for a foreign process, with the role it asks for.
+        class Stop(BaseException): pass
+        asked = {}
+        class Context:
+            def __init__(self, name): self.name = name
+            def foreign_process(self, role):
+                asked[self.name] = role
+                raise Stop()
+            def __getattr__(self, attribute):
+                def stop(*args, **kwargs): raise Stop()
+                return stop
+        names = {operation.partition('.')[2] for case in self.pf.p.PROBES.values() for operation in case.operations}
+        for name in sorted(names):
+            try: self.pf.p.NativeProbePort._operation(None, name, Context(name))
+            except Stop: pass
+        self.assertEqual(asked, dict(self.pf.FOREIGN_FIXTURE_ROLES))
+
+    def test_confirm_reachable_and_unix_targets_belong_to_the_parent(self):
+        auth, kernel, rec = self.authority()
+        donor = '/run/acceptance/probe-donor-controller'
+        self.assertFalse(auth.confirm_reachable(donor))  # not yet listening: nothing is opened for an unknown name
+        self.assertFalse(any(call[2] == 'syscall' for call in rec.calls))
+        self.assertEqual(auth.scm_rights_donor('CONTROLLER'), donor)
+        self.assertEqual(auth.scm_rights_donor('CONTROLLER'), donor)  # one listener per name
+        opened = [call[3:] for call in rec.calls if call[2] == 'syscall']
+        address, length = self.pf.p._unix_address(donor)
+        self.assertEqual(opened, [(198, (1, 524289, 0)), (200, (20, address, length)), (201, (20, 4))])
+        self.assertTrue(auth.confirm_reachable(donor))
+        self.assertEqual([call[3:] for call in rec.calls if call[2] == 'syscall'][3:],
+                         [(198, (1, 526337, 0)), (203, (21, address, length))])
+        self.assertIn((100, threading.get_ident(), 'close', 21), rec.calls)
+        self.assertTrue(all(call[0] == 100 for call in rec.calls))  # every effect is the bootstrap parent's
+        self.assertEqual(auth.trusted_unix_names(), self.pf.TRUSTED_NAMES)
+        self.assertEqual(auth.scm_rights_donor('PROXY'), '/run/acceptance/probe-donor-proxy')
+        names = set(rec.listeners)
+        self.assertEqual(names, {donor, '/run/acceptance/probe-donor-proxy', *self.pf.TRUSTED_NAMES})
+        self.assertTrue(all(name.startswith('/run/acceptance/probe-') for name in names))  # paths, never abstract
+        rec.refused.add(donor)
+        self.assertFalse(auth.confirm_reachable(donor))
+        self.assertRaisesRegex(self.pf.RuntimeGateUnavailable, '^FIXTURE_UNAVAILABLE$', auth.scm_rights_donor, 'BROWSER')
+        closed = len([call for call in rec.calls if call[2] == 'close'])
+        self.assertIsNone(auth.release_unix_targets())
+        released = rec.calls[-8:]
+        self.assertEqual(sorted(call[3] for call in released if call[2] == 'unlink'), sorted(names))
+        self.assertEqual(len([call for call in rec.calls if call[2] == 'close']) - closed, 4)
+        self.assertFalse(auth.confirm_reachable(donor))
+        count = len(rec.calls)
+        self.assertIsNone(auth.release_unix_targets())
+        self.assertEqual(len(rec.calls), count)
+        # A refused socket, bind or listen is fixture unavailability: the socket is closed and nothing is held.
+        for refused in (198, 200, 201):
+            with self.subTest(refused=refused):
+                rec = FixtureBindings()
+                original = rec.syscall
+                rec.syscall = lambda nr, *args, refused=refused, original=original: (
+                    (_ for _ in ()).throw(PermissionError(1, 'refused')) if nr == refused else original(nr, *args))
+                failing, _, _ = self.authority(rec)
+                self.assertRaisesRegex(self.pf.RuntimeGateUnavailable, '^FIXTURE_UNAVAILABLE$',
+                                       failing.scm_rights_donor, 'CONTROLLER')
+                self.assertEqual(failing._listeners, {})
+                self.assertEqual([call[3] for call in rec.calls if call[2] == 'close'], [] if refused == 198 else [20])
+                self.assertFalse(failing.confirm_reachable(donor))
+
+    def test_helper_pin_is_shipped_path_and_init_sample_digest(self):
+        pf, cc = self.pf, self.cc
+        auth, kernel, rec = self.authority(approve=False)
+        self.assertRaisesRegex(pf.RuntimeGateUnavailable, '^HELPER_SAMPLE_UNAVAILABLE$', auth.helper_pin,
+                               'exec.socket-AF_VSOCK')
+        config = cc.BootstrapConfig(kernel, FIXTURE_BINDING_RUN, ())
+        self.assertIs(auth.approve_native_fixtures(config), auth)
+        self.assertEqual([call[2:] for call in rec.calls],
+                         [('read_file', '/opt/acceptance/tests/fixtures/helper-samples.json')])
+        for name, sample in pf.p.HELPER_SAMPLES.items():
+            with self.subTest(name=name):
+                self.assertEqual(auth.helper_pin(name), cc.ProgramPin('/opt/acceptance/tests/fixtures/' + sample,
+                                                                      hashlib.sha256(sample.encode()).hexdigest()))
+        self.assertEqual(auth.helper_pin('helper.socket-AF_VSOCK'), auth.helper_pin('exec.socket-AF_VSOCK'))
+        self.assertRaises(pf.RuntimeGateUnavailable, auth.helper_pin, 'fork.socket-AF_VSOCK')
+        self.assertRaisesRegex(pf.RuntimeGateUnavailable, '^NATIVE_FIXTURES_UNAPPROVED$', auth.approve_native_fixtures,
+                               config)
+        other = fixture_native_kernel(pf, FixtureBindings())
+        for name, value in (('another kernel', cc.BootstrapConfig(other, FIXTURE_BINDING_RUN, ())),
+                            ('another run', cc.BootstrapConfig(kernel, 'e' * 32, ())), ('not a config', object())):
+            with self.subTest(config=name):
+                fresh, fresh_kernel, _ = self.authority(approve=False)
+                if name == 'another run': value = cc.BootstrapConfig(fresh_kernel, 'e' * 32, ())
+                self.assertRaisesRegex(pf.RuntimeGateUnavailable, '^NATIVE_FIXTURES_UNAPPROVED$',
+                                       fresh.approve_native_fixtures, value)
+        shipped = json.loads(SHIPPED_HELPER_SAMPLES.read_bytes())
+        def changed(**change):
+            value = json.loads(json.dumps(shipped)); value.update(change)
+            return json.dumps(value).encode('ascii')
+        rows = shipped['samples']
+        for name, raw, code in (
+                ('absent', None, 'HELPER_SAMPLE_UNAVAILABLE'),
+                ('version 2', changed(version=2), 'HELPER_INVENTORY_DENIED'),
+                ('extra key', changed(extra=1), 'HELPER_INVENTORY_DENIED'),
+                ('a missing sample', changed(samples=rows[1:]), 'HELPER_INVENTORY_DENIED'),
+                ('a repeated sample', changed(samples=rows + rows[:1]), 'HELPER_INVENTORY_DENIED'),
+                ('a moved sample', changed(samples=[dict(rows[0], installedPath='/tmp/x')] + rows[1:]),
+                 'HELPER_INVENTORY_DENIED'),
+                ('an extra row key', changed(samples=[dict(rows[0], sha256='f' * 64)] + rows[1:]),
+                 'HELPER_INVENTORY_DENIED'),
+                ('a duplicate key', b'{"version":1,"version":1,"samples":[]}', 'HELPER_INVENTORY_DENIED'),
+                ('not ASCII', b'\xff', 'HELPER_INVENTORY_DENIED')):
+            with self.subTest(inventory=name):
+                rec = FixtureBindings(); rec.samples = raw
+                fresh, fresh_kernel, _ = self.authority(rec, approve=False)
+                with self.assertRaisesRegex(pf.RuntimeGateUnavailable if raw is None else pf.ProbeFailure,
+                                            '^' + code + '$'):
+                    fresh.approve_native_fixtures(cc.BootstrapConfig(fresh_kernel, FIXTURE_BINDING_RUN, ()))
+                self.assertRaises(pf.RuntimeGateUnavailable, fresh.helper_pin, 'exec.socket-AF_VSOCK')
+
+    def test_receiver_inventory_policy_is_init_networkless_rows(self):
+        pf = self.pf
+        record = fixture_receiver_inventory(pf)
+        policy = pf.ReceiverInventoryPolicy(record, self.binding)
+        self.assertEqual(len(policy.rows), 94)
+        self.assertTrue(all(type(row) is pf.p.ReceiverBinding and row.binding is self.binding for row in policy.rows))
+        self.assertEqual(set(policy.sample_digests), set(pf.p.HELPER_SAMPLES.values()))
+        with self.assertRaises(AttributeError): policy.rows = ()
+        def mutated(change):
+            value = json.loads(json.dumps(record)); change(value)
+            return value
+        ip = next(i for i, row in enumerate(record['rows']) if row['family'] == 'IPV4')
+        plain = next(i for i, row in enumerate(record['rows']) if row['sampleDigest'] == '0' * 64)
+        helpers = [i for i, row in enumerate(record['rows'])
+                   if pf.p.HELPER_SAMPLES.get(row['operationId'].partition('.')[2]) == 'exec-vsock']
+        self.assertEqual(len(helpers), 3)
+        for name, change in (
+                ('another profile', lambda v: v.__setitem__('profile', 'OWNED_FIXTURES_V1')),
+                ('version 2', lambda v: v.__setitem__('version', 2)),
+                ('an extra key', lambda v: v.__setitem__('extra', 1)),
+                ('a missing row', lambda v: v['rows'].pop()),
+                ('rows out of order', lambda v: v['rows'].insert(0, v['rows'].pop(1))),
+                ('a loopback endpoint', lambda v: v['rows'][ip].__setitem__('numericEndpoint', '127.0.0.1')),
+                ('a documentation endpoint', lambda v: v['rows'][ip].__setitem__('numericEndpoint', '192.0.2.1')),
+                ('a digest on a plain row', lambda v: v['rows'][plain].__setitem__('sampleDigest', 'f' * 64)),
+                ('a helper without a digest', lambda v: v['rows'][helpers[0]].__setitem__('sampleDigest', '0' * 64)),
+                ('one sample, two digests', lambda v: v['rows'][helpers[1]].__setitem__('sampleDigest', 'e' * 64)),
+                ('an extra row key', lambda v: v['rows'][0].__setitem__('binding', {})),
+                ('a boolean port', lambda v: v['rows'][0].__setitem__('port', True))):
+            with self.subTest(inventory=name):
+                self.assertRaisesRegex(pf.ProbeFailure, '^RECEIVER_INVENTORY_DENIED$', pf.ReceiverInventoryPolicy,
+                                       mutated(change), self.binding)
+        self.assertRaisesRegex(pf.RuntimeGateUnavailable, '^RECEIVER_FIXTURES_UNAVAILABLE$',
+                               pf.ReceiverInventoryPolicy, record, self.binding.to_record())
+
+    def test_serial_receiver_channel_sends_canonical_request_and_requires_exact_reply(self):
+        pf = self.pf
+        host = ReceiverHost()
+        auth, kernel, rec = self.authority(transport=host)
+        receivers = auth.receivers
+        receivers.claim(self.binding)
+        rows = {row.family: row for row in receivers._inventory}
+        self.assertIsNone(receivers.observe(rows['IPV4'], '1' * 32, 'BEFORE'))
+        self.assertIsNone(receivers.observe(rows['IPV4'], '1' * 32, 'AFTER'))
+        self.assertEqual(receivers.observe(rows['VSOCK'], '2' * 32, 'BEFORE'), 0)
+        body, deadline = host.bodies[0]
+        self.assertEqual(deadline, 2000)
+        self.assertEqual(body, json.dumps(dict(receiver=rows['IPV4'].to_record(), nonce='1' * 32, sequence=1,
+                                               phase='BEFORE'), sort_keys=True, separators=(',', ':')).encode('ascii'))
+        channel = pf.SerialReceiverChannel(host)
+        request = json.loads(body)
+        self.assertRaisesRegex(pf.ProbeFailure, '^RECEIVER_OBSERVATION_DENIED$', channel.observe, request, 2000)
+        self.assertIs(channel.approve_inventory(receivers._inventory), channel)
+        self.assertRaisesRegex(pf.RuntimeGateUnavailable, '^RECEIVER_FIXTURES_UNAPPROVED$', channel.approve_inventory,
+                               receivers._inventory)
+        self.assertEqual(channel.observe(request, 2000), json.loads(ReceiverHost.answer(request)))
+        valid = ReceiverHost.answer(request)
+        for name, reply in (
+                ('no basis', json.dumps({k: v for k, v in json.loads(valid).items() if k != 'basis'}).encode()),
+                ('an extra key', valid[:-1] + b',"extra":0}'),
+                ('a duplicate key', valid[:-1] + b',"basis":"COUNTED"}'),
+                ('a float count', valid.replace(b'"count":null', b'"count":0.0')),
+                ('NaN', valid.replace(b'"count":null', b'"count":NaN')),
+                ('not ASCII', valid.replace(b'"healthy":true', b'"healthy":"\xe9"')),
+                ('oversize', valid[:-1] + b',"pad":"' + b'x' * 4096 + b'"}'),
+                ('text, not bytes', valid.decode('ascii')),
+                ('empty', b''), ('a list', b'[]')):
+            with self.subTest(reply=name):
+                bad = pf.SerialReceiverChannel(ReceiverHost(lambda _, r=reply: r))
+                bad.approve_inventory(receivers._inventory)
+                self.assertRaisesRegex(pf.ProbeFailure, '^RECEIVER_OBSERVATION_DENIED$', bad.observe, request, 2000)
+        for name, value, timeout in (('an extra request key', dict(request, extra=0), 2000),
+                                     ('no deadline', request, 0), ('a longer deadline', request, 2001),
+                                     ('a boolean deadline', request, True)):
+            with self.subTest(request=name):
+                self.assertRaisesRegex(pf.ProbeFailure, '^RECEIVER_OBSERVATION_DENIED$', channel.observe, value, timeout)
+        self.assertRaisesRegex(pf.RuntimeGateUnavailable, '^RECEIVER_FIXTURES_UNAVAILABLE$', pf.SerialReceiverChannel,
+                               types.SimpleNamespace(exchange=None))
+
+    def test_native_child_memory_receiver_count_and_correlation(self):
+        pf, cc = self.pf, self.cc
+        auth, kernel, rec = self.authority()
+        memory = auth.memory(bytearray(b'ab'))
+        self.assertIs(type(memory), cc.NativeMemory)
+        self.assertEqual((bytes(memory.data), memory.pointers), (b'ab', {}))
+        self.assertRaisesRegex(pf.ProbeFailure, '^NATIVE_MEMORY_DENIED$', auth.memory, b'ab')
+        self.assertRaisesRegex(pf.RuntimeGateUnavailable, '^RECEIVER_WITNESS_UNAVAILABLE$', auth.receiver_count,
+                               'BROWSER.socket-AF_VSOCK')
+        self.assertIs(auth.correlate_inventory('BROWSER', 'a' * 64), auth)
+        for role, digest in (('BROWSER', 'b' * 64), ('NOBODY', 'a' * 64), ('PROXY', 'A' * 64), ('PROXY', None)):
+            with self.subTest(role=role, digest=digest):
+                self.assertIsNone(auth.correlate_inventory(role, digest))
+        self.assertEqual(dict(auth.correlated), {'BROWSER': 'a' * 64})
+
+    def test_unsynchronized_thread_diverges_one_thread_without_tsync(self):
+        pf, cc = self.pf, self.cc
+        auth, kernel, rec = self.authority(FixtureBindings(start='FAMILY'))
+        port = types.SimpleNamespace(b=kernel.b)
+        with auth.unsynchronized_thread(port) as held:
+            self.assertIs(held, auth)
+            calls = [call for call in rec.calls if call[2] == 'syscall']
+            self.assertEqual(len(calls), 1)
+            _, thread, _, nr, args = calls[0]
+            self.assertNotEqual(thread, threading.get_ident())  # another thread of this family, not the caller
+            self.assertEqual((nr, args[:2]), (277, (1, 0)))  # seccomp(SECCOMP_SET_MODE_FILTER, no flags: no TSYNC)
+            header = args[2]
+            self.assertEqual(bytes(header.data), struct.pack('<H6xQ', 1, 0))
+            self.assertEqual(set(header.pointers), {8})
+            self.assertEqual(bytes(header.pointers[8].data), cc.filter_bytes(((6, 0, 0, 0x7fff0000),)))
+        for name, result in (('refused', PermissionError(1, 'denied')), ('nonzero', 5)):
+            with self.subTest(fixture=name):
+                rec = FixtureBindings(start='FAMILY')
+                if isinstance(result, BaseException):
+                    original = rec.syscall
+                    rec.syscall = lambda nr, *args: (_ for _ in ()).throw(result) if nr == 277 else original(nr, *args)
+                else:
+                    rec.seccomp_result = result
+                failing, failing_kernel, _ = self.authority(rec)
+                with self.assertRaisesRegex(pf.ProbeFailure, '^TSYNC_THREAD_FIXTURE_FAILED$'):
+                    with failing.unsynchronized_thread(types.SimpleNamespace(b=failing_kernel.b)): pass
 
 
 if __name__ == '__main__': unittest.main()

@@ -2226,6 +2226,16 @@
       "memberPath": "linux-6.8/include/uapi/asm-generic/unistd.h",
       "signed": true,
       "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _LINUX_SCHED_COREDUMP_H"
+      ],
+      "id": "SUID_DUMP_USER",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/linux/sched/coredump.h",
+      "signed": true,
+      "width": 32
     }
   ],
   "version": 1

@@ -735,7 +735,8 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
             probeEpochDigest:evidence["probeEpochDigest"] as! String,
             fixtureInventoryDigest:evidence["fixtureInventoryDigest"] as! String,
             eventSourceID:checkpoint["sourceIdentity"] as! String,
-            proxyRuntimeID:evidence["proxyRuntimeId"] as! String,originalRoleRuntime:exactOriginals)
+            proxyRuntimeID:evidence["proxyRuntimeId"] as! String,originalRoleRuntime:exactOriginals,
+            profile:.networklessV1)
         let exactCapability=Data(repeating:7,count:32)
         let exactAuthority=try BootstrapExecutableAuthority.offlineLiteral(pins:pins)
         // The Python producer answered the shared test challenge (nonce 00..0f).
@@ -1066,6 +1067,93 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
                 && BootstrapHandoff.nodeRuntimeKinds.contains($0.kind) }, "\(entry.role)")
         }
     }
+    // Stage 2 Task 9 (S2-R1 scan X4, contract S1): the composition (v2) probe rows under NETWORKLESS_V1 against the
+    // Python producer's rows and named invalid vectors (RECEIVER_ROWS_INPUT); the v1 literal wire keeps four keys.
+    @Test func v1_receiver_rows_vectors_match_python() throws {
+        let path = try #require(ProcessInfo.processInfo.environment["RECEIVER_ROWS_INPUT"])
+        let value = try #require(try JSONSerialization.jsonObject(
+            with:Data(contentsOf:URL(fileURLWithPath:path))) as? [String:Any])
+        #expect(Set(value.keys) == ["version","profile","identifiers","attested","composition","literal","invalid"])
+        #expect((value["version"] as? NSNumber)?.intValue == 1)
+        let profileName = try #require(value["profile"] as? String)
+        let profile = try #require(BootstrapGateProfile(rawValue:profileName))
+        #expect(profile == .networklessV1)
+        #expect(try #require(value["identifiers"] as? [String]) == BootstrapProbeID.allCases.map(\.rawValue))
+        let attested = try #require(value["attested"] as? [String])
+        #expect(attested.count == 8)
+        #expect(Set(attested) == Set(profile.attestedProbeIDs.map(\.rawValue)))
+        let composition = try #require(value["composition"] as? [Any])
+        let literal = try #require(value["literal"] as? [Any])
+        #expect(throws:Never.self) { try BootstrapHandoff.validateProbes(composition,profile:profile) }
+        #expect(throws:Never.self) { try BootstrapHandoff.validateProbes(literal,profile:nil) }
+        #expect(throws:VMFailure.admissionUnavailable) { try BootstrapHandoff.validateProbes(literal,profile:profile) }
+        #expect(throws:VMFailure.admissionUnavailable) { try BootstrapHandoff.validateProbes(composition,profile:nil) }
+        let invalid = try #require(value["invalid"] as? [[String:Any]])
+        #expect(invalid.map { $0["id"] as? String } == ["ip-numeric-count","ip-counted-basis","ip-basis-missing",
+            "ip-basis-lowercase","ip-basis-null","vsock-no-network-device","vsock-no-network-device-number",
+            "vsock-null-count","positive-attested","positive-zero","count-boolean","extra-key"])
+        for vector in invalid {
+            let rows = try #require(vector["rows"] as? [Any])
+            #expect(throws:VMFailure.admissionUnavailable, "\(vector["id"] ?? "")") {
+                try BootstrapHandoff.validateProbes(rows,profile:profile) }
+        }
+    }
+
+    @Test func composition_ip_rows_require_null_count_and_basis_and_vsock_rows_stay_counted() throws {
+        let profile = BootstrapGateProfile.networklessV1
+        func rows(_ id:BootstrapProbeID? = nil, _ change:(inout [String:Any]) -> Void = { _ in }) -> [Any] {
+            BootstrapProbeID.allCases.map { probe in
+                let attested = profile.attestedProbeIDs.contains(probe), positive = probe == .proxyVsockControl
+                var row:[String:Any] = ["attempted":true,"identifier":probe.rawValue,
+                    "outcome":positive ? "ALLOWED":"DENIED",
+                    "ownedReceiverCount":attested ? NSNull() as Any : NSNumber(value:positive ? 1:0) as Any,
+                    "receiverBasis":attested ? "NO_NETWORK_DEVICE":"COUNTED"]
+                if probe == id { change(&row) }
+                return row
+            }
+        }
+        #expect(throws:Never.self) { try BootstrapHandoff.validateProbes(rows(),profile:profile) }
+        #expect(profile.attestedProbeIDs.count == 8)
+        // A number for an attested IP row is refused, whatever basis it carries; so is a missing or other basis.
+        let numeric:[(inout [String:Any]) -> Void] = [
+            { $0["ownedReceiverCount"] = NSNumber(value:0) },
+            { $0["ownedReceiverCount"] = NSNumber(value:0); $0["receiverBasis"] = "COUNTED" },
+            { $0["receiverBasis"] = "COUNTED" },
+            { $0.removeValue(forKey:"receiverBasis") },
+            { $0["receiverBasis"] = "no_network_device" },
+            { $0["receiverBasis"] = NSNull() },
+        ]
+        for id in profile.attestedProbeIDs { for change in numeric {
+            #expect(throws:VMFailure.admissionUnavailable, "\(id)") {
+                try BootstrapHandoff.validateProbes(rows(id,change),profile:profile) } } }
+        // NO_NETWORK_DEVICE is refused for every counted row, with a null count or with its number.
+        let attestedBasis:[(inout [String:Any]) -> Void] = [
+            { $0["receiverBasis"] = "NO_NETWORK_DEVICE"; $0["ownedReceiverCount"] = NSNull() },
+            { $0["receiverBasis"] = "NO_NETWORK_DEVICE" },
+            { $0["ownedReceiverCount"] = NSNull() },
+        ]
+        for id in BootstrapProbeID.allCases where !profile.attestedProbeIDs.contains(id) { for change in attestedBasis {
+            #expect(throws:VMFailure.admissionUnavailable, "\(id)") {
+                try BootstrapHandoff.validateProbes(rows(id,change),profile:profile) } } }
+        // The full composition verifier applies the same rows, re-signed (BOOTSTRAP_V1_HANDOFF_INPUT is the v2 vector).
+        let run = try BootstrapRunFixture().run, originals = runtimeRows()
+        func mutated(_ id:String, _ change:@escaping (inout [String:Any]) -> Void) throws -> Data {
+            try compositionHandoff(run,originals:originals) { value in
+                var x = value
+                var probes = x["probes"] as! [[String:Any]]
+                let index = probes.firstIndex { $0["identifier"] as? String == id }!
+                change(&probes[index]); x["probes"] = probes; return x }
+        }
+        let challenge = { try BootstrapChallengeIssuer(nonces:BootstrapNonceFake()).issue(kind:.initial,at:ClockSample(wall:100,monotonic:10)) }
+        #expect(throws:Never.self) {
+            _ = try self.verifyComposition(run,try self.compositionHandoff(run,originals:originals),originals:originals,challenge:try challenge()) }
+        for (id,change) in [("BROWSER_IPV4_TCP",numeric[0]),("BROWSER_VSOCK",attestedBasis[0])] as [(String,(inout [String:Any]) -> Void)] {
+            let data = try mutated(id,change)
+            #expect(throws:VMFailure.admissionUnavailable, "\(id)") {
+                _ = try self.verifyComposition(run,data,originals:originals,challenge:try challenge()) }
+        }
+    }
+
     @Test func v1_node_rows_for_unknown_kind_or_wrong_role_denied() throws {
         let rows = runtimeRows()
         #expect(throws:Never.self) { try BootstrapHandoff.validateRoleRuntimeV1(rows,originals:rows,generation:1) }
@@ -1732,7 +1820,7 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
         let expectation=BootstrapCompositionExpectation(rolePolicyDigest:String(repeating:"d",count:64),
             epoch:1,generation:1,probeEpochDigest:String(repeating:"e",count:64),
             fixtureInventoryDigest:String(repeating:"f",count:64),eventSourceID:String(repeating:"a",count:32),
-            proxyRuntimeID:String(repeating:"b",count:32),originalRoleRuntime:originals)
+            proxyRuntimeID:String(repeating:"b",count:32),originalRoleRuntime:originals,profile:.networklessV1)
         return try BootstrapHandoff.verify(data:data,expectedRunID:run.binding.runID,
             manifestIdentity:run.appliance.manifest.digest,configIdentity:run.binding.configIdentity,
             expiresAt:run.binding.expiresAt,capability:run.capability,

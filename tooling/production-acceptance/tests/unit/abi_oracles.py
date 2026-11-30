@@ -234,4 +234,5 @@ ORACLES = {
     'O_DIRECTORY': 16384,  # linux-6.8/arch/arm64/include/uapi/asm/fcntl.h:23 #define O_DIRECTORY 040000 (octal = 0x4000 = 16384); inside #ifndef __ASM_FCNTL_H (:17); defined before the :28 include of asm-generic/fcntl.h, so the generic 00200000 at asm-generic/fcntl.h:54 is skipped by its #ifndef O_DIRECTORY (:53)
     'AT_EMPTY_PATH': 4096,  # linux-6.8/include/uapi/linux/fcntl.h:106 #define AT_EMPTY_PATH 0x1000 (= 4096); inside #ifndef _UAPI_LINUX_FCNTL_H (:2); no arm64 override
     '__NR_fchmodat2': 452,  # linux-6.8/include/uapi/asm-generic/unistd.h:821 #define __NR_fchmodat2 452; arm64 uapi/asm/unistd.h:25 includes asm-generic/unistd.h; outside conditionals (the #ifdef __ARCH_WANT_MEMFD_SECRET block at :808-811 is closed before it)
+    'SUID_DUMP_USER': 1,  # linux-6.8/include/linux/sched/coredump.h:8 #define SUID_DUMP_USER 1 /* Dump as user of process */ (inside #ifndef _LINUX_SCHED_COREDUMP_H (:2); no other definition in uapi/linux/prctl.h)
 }

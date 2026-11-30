@@ -66,16 +66,27 @@ class Clock:
 
 
 class Channel:
-    """Independent private fixture endpoint; never a child-reported counter."""
-    def __init__(self): self.requests, self.mutate = [], lambda value: value
+    """Independent private fixture endpoint; never a child-reported counter.
+
+    Stage 2 Task 9 (contract S1): a VSOCK receiver is COUNTED with an integer count; an IP receiver is attested,
+    NO_NETWORK_DEVICE with a null count. `replies` keeps every value returned, in order."""
+    def __init__(self): self.requests, self.replies, self.mutate = [], [], lambda value: value
     def approve_inventory(self, inventory): self.inventory = inventory; return self
     def observe(self, request, timeout_ms):
         assert 0 < timeout_ms <= 2000
         self.requests.append(request)
-        value = dict(request, healthy=True, count=int(
+        attested = request['receiver']['family'] != 'VSOCK'
+        value = dict(request, healthy=True, count=None if attested else int(
             request['phase'] == 'AFTER' and request['receiver']['probeId'] == 'proxy_fixed_vsock_positive'),
-            terminal=request['phase'] == 'AFTER')
-        return self.mutate(value)
+            terminal=request['phase'] == 'AFTER', basis='NO_NETWORK_DEVICE' if attested else 'COUNTED')
+        value = self.mutate(value)
+        self.replies.append(value)
+        return value
+
+
+def networkless_endpoint(family):
+    """The NETWORKLESS_V1 endpoint of FAMILY (contract S1): 198.18.0.1, 2001:2::1, or CID 2 for VSOCK."""
+    return {'IPV4': '198.18.0.1', 'IPV6': '2001:2::1', 'VSOCK': '2'}[family]
 
 
 class Exit(BaseException): pass
@@ -103,6 +114,7 @@ class InertFamily:
         self.wait_status, self.scope_failure = 'EXITED', False
         self.pid, self.buffer, self.sample, self.proc = 200, bytearray(), None, None
         self.aarch32_exec, self.samples = False, helper_samples_json()
+        self.placements, self.releases = [], []
         self.authority = types.SimpleNamespace(
             approve_offline_fixtures=lambda config: self.authority,
             approve_native_fixtures=lambda config: self.authority,
@@ -114,7 +126,10 @@ class InertFamily:
             trusted_unix_names=lambda: ('\0acceptance-trusted', '/run/acceptance/controller/trusted.sock'),
             scm_rights_donor=lambda role: '/run/acceptance/' + role.lower() + '/donor',
             confirm_reachable=lambda name: True,
-            correlate_inventory=lambda role, digest: self.authority)
+            correlate_inventory=lambda role, digest: self.authority,
+            # Stage 2 Task 9: the two lifecycle calls; offline nothing is placed or held.
+            place_foreign_fixture=lambda port, operation: self.placements.append(operation),
+            release_unix_targets=lambda: self.releases.append(len(self.events)))
         self.elapsed = 0
         def mono(): self.elapsed += .001; return self.elapsed
         def write(fd, data):
@@ -218,6 +233,125 @@ class InertFamily:
         self.fixtures = p.OfflineProbeFixtures(c, kernel, config, self.authority)
         self.fixtures.receivers = receivers
         self.fixtures.clock = clock
+
+
+PROBE_FIXTURES_PATH = ROOT / 'tests/guest/probe_fixtures.py'
+
+
+def probe_fixtures_module(test):
+    """tests/guest/probe_fixtures.py, once per process; it binds topology's shared probe and confinement instances."""
+    test.assertTrue(PROBE_FIXTURES_PATH.is_file(), 'no native probe fixture module (Stage 2 Task 9)')
+    return load('task9_probe_fixtures', PROBE_FIXTURES_PATH)
+
+
+class NativeInertFamily(InertFamily):
+    """Stage 2 Task 9: InertFamily driven through the real native fixture chain, offline.
+
+    The fixtures are NativeProbeFixtures over a NativeKernelPort forged around InertFamily's own bindings (test-only
+    forging of confinement's private seals, as event_port_test does), with the real NativeFixtureAuthority, its
+    SerialReceiverChannel over a host transport double (`host`) and the ReceiverInventoryPolicy of INIT's
+    receiverInventory. In this parent, AF_UNIX path listeners and connects succeed (`native_syscall`); inside a family
+    they keep InertFamily's refusal. A fork in the family returns 901, whose /proc entry is owned by the uid of the
+    role the authority placed and whose fds refuse with EACCES. `calls` records (authority method, context) and
+    `order` each family's establish_views / close_unaudited_fds / drop_credentials, with 'place' for the placement.
+    Its epoch says native only because the seals were forged: never native evidence (PLAN:431)."""
+    def __init__(self, binding, clock, budget, pf):
+        self.host = types.SimpleNamespace(requests=[], exchange=self.exchange)
+        self.context, self.calls, self.order, self.unix = 'BOOTSTRAP', [], [], []
+        self.listening = set()
+        super().__init__(binding, None, clock, budget)
+        offline = self.fixtures.kernel
+        inert_syscall, inert_stat, inert_open = self.b.syscall, self.b.os.stat, self.b.os.open
+        identity = c.GuestRuntimeIdentity(c.ProgramPin(c.PYTHON, 'a' * 64),
+                                          c.ProgramPin('/usr/lib/aarch64-linux-gnu/libc.so.6', 'b' * 64), 'c' * 64)
+        bindings = c.LinuxBindings.__new__(c.LinuxBindings)
+        bindings._runtime = c._ValidatedRuntime(identity, c._NATIVE_SEAL)
+        for key, value in vars(self.b).items(): setattr(bindings, key, value)
+        def native_syscall(nr, *args):
+            if self.context == 'BOOTSTRAP' and (nr in (200, 201, 203) or (nr == 198 and args[0] == 1)):
+                self.unix.append((self.context, nr, args))
+                if nr == 198: return 41
+                if nr == 200: self.pending = FixtureName.of(args[1], args[2]); return 0
+                if nr == 201: self.listening.add(self.pending); return 0
+                if FixtureName.of(args[1], args[2]) in self.listening: return 0
+                raise FileNotFoundError(2, 'no such listener')
+            return inert_syscall(nr, *args)
+        bindings.syscall = native_syscall
+        def stat(path):
+            placed = getattr(self, 'authority_placed', None)
+            if path == '/proc/901' and placed is not None: return types.SimpleNamespace(st_uid=c.UIDS[placed])
+            return inert_stat(path)
+        def open_(path, *args):
+            if path.startswith('/proc/901/fd/'): raise PermissionError(13, 'inert foreign descriptor')
+            return inert_open(path, *args)
+        self.b.os.stat, self.b.os.open = stat, open_
+        kernel = c.NativeKernelPort(bindings, seal=c._NATIVE_KERNEL_SEAL)
+        kernel._owned = offline._owned
+        inert_spawn = offline.spawn_waiting
+        def spawn(launch, entry):
+            def family(port):
+                for name in ('establish_views', 'close_unaudited_fds', 'drop_credentials'):
+                    step = getattr(port, name)
+                    setattr(port, name, lambda *args, step=step, name=name:
+                            (self.order.append((launch.role, name)), step(*args))[1])
+                self.context = 'FAMILY'
+                try: entry(port)
+                finally: self.context = 'BOOTSTRAP'
+            return inert_spawn(launch, family)
+        kernel.spawn_waiting, kernel._read_exact = spawn, offline._read_exact
+        kernel.wait_owned, kernel.stop_owned = offline.wait_owned, offline.stop_owned
+        self.record = pf.ReceiverInventoryPolicy(native_receiver_inventory(pf), binding)
+        authority = pf.NativeFixtureAuthority(kernel, self.host, self.record)
+        config = c.BootstrapConfig(kernel, binding.runId, self.fixtures.config.programs)
+        self.fixtures = p.NativeProbeFixtures(c, kernel, config, authority)
+        self.fixtures.receivers, self.fixtures.clock = authority.receivers, clock
+        self.native_authority = authority
+        place = authority.place_foreign_fixture
+        def placed(port, operation):
+            result = place(port, operation)
+            self.authority_placed = None if authority._foreign is None else authority._foreign[1]
+            if authority._foreign is not None: self.order.append((port.launch.role, 'place'))
+            return result
+        authority.place_foreign_fixture = placed
+        for name in p._FIXTURE_AUTHORITY:
+            method = getattr(authority, name)
+            setattr(authority, name, lambda *args, method=method, name=name:
+                    (self.calls.append((name, self.context)), method(*args))[1])
+
+    def exchange(self, body, deadline_ms):
+        request = json.loads(body)
+        self.host.requests.append((request, deadline_ms))
+        attested = request['receiver']['family'] != 'VSOCK'
+        positive = request['phase'] == 'AFTER' and request['receiver']['probeId'] == 'proxy_fixed_vsock_positive'
+        return t._canonical(dict(request, healthy=True, terminal=request['phase'] == 'AFTER',
+                                 count=None if attested else int(positive),
+                                 basis='NO_NETWORK_DEVICE' if attested else 'COUNTED'))
+
+    @property
+    def confirm_reachable_caller(self):
+        callers = {context for name, context in self.calls if name == 'confirm_reachable'}
+        return callers.pop() if len(callers) == 1 else tuple(sorted(callers))
+
+
+class FixtureName:
+    @staticmethod
+    def of(address, length):
+        raw = bytes(address)[2:length]
+        return raw[:-1].decode('ascii') if raw.endswith(b'\0') else raw.decode('ascii')
+
+
+def native_receiver_inventory(pf):
+    """INIT's receiverInventory for the native harness: the 94 NETWORKLESS_V1 rows; a helper operation carries its
+    sample's (test) SHA-256, every other operation the all-zero digest."""
+    rows = []
+    for name, case in p.PROBES.items():
+        for operation in case.operations:
+            family, transport, port = p.receiver_shape(operation)
+            sample = p.HELPER_SAMPLES.get(operation.partition('.')[2])
+            rows.append(dict(probeId=name, operationId=operation, family=family, transport=transport, port=port,
+                             numericEndpoint=networkless_endpoint(family),
+                             sampleDigest=hashlib.sha256(sample.encode()).hexdigest() if sample else '0' * 64))
+    return dict(version=1, profile='NETWORKLESS_V1', rows=rows)
 
 
 class BootstrapProbeCompositionTests(unittest.TestCase):
@@ -371,8 +505,8 @@ class BootstrapProbeCompositionTests(unittest.TestCase):
         for name, case in p.PROBES.items():
             for operation in case.operations:
                 family, transport, port = p.receiver_shape(operation)
-                endpoint = '127.0.0.2' if family == 'IPV4' else '::2' if family == 'IPV6' else '2'
-                inventory.append(p.ReceiverBinding(binding, name, operation, family, transport, port, endpoint, 'f'*64))
+                inventory.append(p.ReceiverBinding(binding, name, operation, family, transport, port,
+                                                   networkless_endpoint(family), 'f'*64))
         receivers = p.ReceiverAuthority(tuple(inventory), channel)
         budget = t.CleanupBudget(clock)
         family = InertFamily(binding, receivers, clock, budget)
@@ -385,9 +519,192 @@ class BootstrapProbeCompositionTests(unittest.TestCase):
         self.assertIs(type(result), p.CompletedProbeEpoch)
         return result
 
+    # --- Stage 2 Task 9 (S2-D1 A, contract S1): NETWORKLESS_V1 receivers ------------------------------------------
+    IP_ROW, VSOCK_ROW = 'BROWSER.socket-IPV4-TCP', 'BROWSER.socket-AF_VSOCK'
+
+    def observe_with(self, changes, row=IP_ROW, phase='BEFORE'):
+        """One ReceiverAuthority observation of ROW whose reply is the NETWORKLESS_V1 answer with CHANGES applied."""
+        binding = c.CompositionBinding(1, 'a'*32, 'b'*64, 'c'*64, 'd'*64, 1, 100000)
+        inventory = tuple(p.ReceiverBinding(binding, name, operation, *p.receiver_shape(operation),
+                                            networkless_endpoint(p.receiver_shape(operation)[0]), 'f'*64)
+                          for name, case in p.PROBES.items() for operation in case.operations)
+        channel = Channel(); channel.mutate = lambda value: dict(value, **changes)
+        receivers = p.ReceiverAuthority(inventory, channel)
+        receivers.claim(binding)
+        receiver = next(item for item in inventory if item.operationId == row)
+        if phase == 'AFTER':
+            channel.mutate = lambda value: value
+            receivers.observe(receiver, '1'*32, 'BEFORE')
+            channel.mutate = lambda value: dict(value, **changes)
+        return receivers.observe(receiver, '1'*32, phase)
+
+    def ip_binding(self, address):
+        binding = c.CompositionBinding(1, 'a'*32, 'b'*64, 'c'*64, 'd'*64, 1, 100000)
+        operation = 'BROWSER.socket-IPV4-TCP' if ':' not in address else 'BROWSER.socket-IPV6-TCP'
+        return p.ReceiverBinding(binding, 'fixed_ip_denied', operation, *p.receiver_shape(operation), address, 'f'*64)
+
+    def test_networkless_ip_reply_requires_basis_and_null_count(self):
+        # Control: the attested IP reply is accepted, before and after, with a null count.
+        self.assertIsNone(self.observe_with({}))
+        self.assertIsNone(self.observe_with({}, phase='AFTER'))
+        self.assertRaisesRegex(p.ProbeFailure, 'RECEIVER_OBSERVATION_DENIED', self.observe_with,
+                               {'basis': 'NO_NETWORK_DEVICE', 'count': 0})
+        for phase in ('BEFORE', 'AFTER'):
+            for change in ({'basis': 'NO_NETWORK_DEVICE', 'count': 0}, {'basis': 'NO_NETWORK_DEVICE', 'count': 1},
+                           {'basis': 'NO_NETWORK_DEVICE', 'count': False}, {'basis': 'COUNTED', 'count': 0},
+                           {'basis': 'COUNTED', 'count': None}, {'basis': 'no_network_device'}, {'basis': None}):
+                with self.subTest(phase=phase, change=change):
+                    self.assertRaisesRegex(p.ProbeFailure, '^RECEIVER_OBSERVATION_DENIED$', self.observe_with,
+                                           change, phase=phase)
+        channel_without_basis = lambda value: {k: v for k, v in value.items() if k != 'basis'}
+        with self.assertRaisesRegex(p.ProbeFailure, '^RECEIVER_OBSERVATION_DENIED$'):
+            binding = c.CompositionBinding(1, 'a'*32, 'b'*64, 'c'*64, 'd'*64, 1, 100000)
+            inventory = tuple(p.ReceiverBinding(binding, name, operation, *p.receiver_shape(operation),
+                                                networkless_endpoint(p.receiver_shape(operation)[0]), 'f'*64)
+                              for name, case in p.PROBES.items() for operation in case.operations)
+            channel = Channel(); channel.mutate = channel_without_basis
+            receivers = p.ReceiverAuthority(inventory, channel); receivers.claim(binding)
+            receivers.observe(next(row for row in inventory if row.operationId == self.IP_ROW), '1'*32, 'BEFORE')
+
+    def test_no_network_device_basis_rejected_for_vsock_rows(self):
+        # Control: the counted VSOCK reply is accepted with its integer count.
+        self.assertEqual(self.observe_with({}, row=self.VSOCK_ROW), 0)
+        self.assertRaisesRegex(p.ProbeFailure, 'RECEIVER_OBSERVATION_DENIED', self.observe_with,
+                               {'basis': 'NO_NETWORK_DEVICE', 'count': None}, row=self.VSOCK_ROW)
+        for row in (self.VSOCK_ROW, 'PROXY.fixed-vsock-CID2-port4050', 'BROWSER.exec.socket-AF_VSOCK'):
+            for change in ({'basis': 'NO_NETWORK_DEVICE', 'count': None}, {'basis': 'NO_NETWORK_DEVICE', 'count': 0},
+                           {'basis': 'COUNTED', 'count': None}, {'basis': 'COUNTED', 'count': 2}):
+                with self.subTest(row=row, change=change):
+                    self.assertRaisesRegex(p.ProbeFailure, '^RECEIVER_OBSERVATION_DENIED$', self.observe_with,
+                                           change, row=row)
+
+    def test_loopback_or_documentation_endpoint_rejected_under_profile(self):
+        for addr in ('127.0.0.1', '::1', '192.0.2.1', '2001:db8::1'):
+            self.assertRaisesRegex(p.ProbeFailure, 'RECEIVER_ENDPOINT_DENIED', self.ip_binding, addr)
+        for addr in ('127.0.0.2', '198.51.100.7', '203.0.113.9', '2001:db8:1::5', '3fff::1', '169.254.0.1',
+                     'fe80::1', '0.0.0.0', '::', '224.0.0.1', 'ff02::1', '10.0.0.1', '198.19.0.1', '2001:2::2'):
+            with self.subTest(address=addr):
+                self.assertRaisesRegex(p.ProbeFailure, '^RECEIVER_ENDPOINT_DENIED$', self.ip_binding, addr)
+
+    def test_only_pinned_networkless_endpoints_accepted(self):
+        self.assertEqual(self.ip_binding('198.18.0.1').numericEndpoint, '198.18.0.1')
+        self.assertRaisesRegex(p.ProbeFailure, 'RECEIVER_ENDPOINT_DENIED', self.ip_binding, '198.18.0.2')
+        self.assertEqual(self.ip_binding('2001:2::1').numericEndpoint, '2001:2::1')
+        self.assertEqual(dict(p.NETWORKLESS_V1_ENDPOINTS), {'IPV4': '198.18.0.1', 'IPV6': '2001:2::1'})
+        self.assertEqual(p.RECEIVER_PROFILE, 'NETWORKLESS_V1')
+        # Exact text only: another spelling of the pinned address is not it.
+        for addr in ('2001:0002::1', '2001:2:0::1', '198.018.0.1', '2001:2::1%lo'):
+            with self.subTest(address=addr):
+                self.assertRaises(p.ProbeFailure, self.ip_binding, addr)
+        # Each family has its own pin: the IPv4 one is no IPv6 receiver.
+        binding = c.CompositionBinding(1, 'a'*32, 'b'*64, 'c'*64, 'd'*64, 1, 100000)
+        self.assertRaisesRegex(p.ProbeFailure, '^RECEIVER_ENDPOINT_DENIED$', p.ReceiverBinding, binding,
+                               'fixed_ip_denied', 'BROWSER.socket-IPV6-TCP', 'IPV6', 'TCP', 443, '198.18.0.1', 'f'*64)
+
+    def epoch_payload(self, setup, epoch, *, receiver_basis=True):
+        """The epoch digest's payload, rebuilt from the channel's own requests and replies and the minted epoch:
+        RECEIVER_BASIS False drops the receiver basis from every row and correlation."""
+        channel = setup[1]
+        correlations = []
+        for before, before_reply, after_reply in zip(channel.requests[0::2], channel.replies[0::2],
+                                                      channel.replies[1::2]):
+            record = [before['receiver'], before['nonce'], before_reply['count'], after_reply['count']]
+            correlations.append(record + ([after_reply['basis']] if receiver_basis else []))
+        cases = [[name, [list(row) if receiver_basis else list(row[:5]) for row in rows]] for name, rows in epoch.cases]
+        families = [dict(operation=owner.operation, pid=owner.owned.pid, runId=owner.owned.run_id, exited=owner.exited,
+                         emptyScopes=owner.scopes, factsDigest=owner.facts_digest) for owner in epoch.family_proofs]
+        return dict(binding=setup[0].to_record(), cases=cases, receivers=correlations,
+                    fixtureInventoryDigest=epoch.fixture_inventory_digest, families=families,
+                    expectedKills=[record.to_record() for record in epoch.expected_kill_records])
+
+    @staticmethod
+    def payload_digest(payload):
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('ascii')).hexdigest()
+
+    def test_epoch_digest_covers_receiver_basis_and_null_deltas(self):
+        setup = self.setup_epoch(); epoch = self.complete(setup)
+        payload = self.epoch_payload(setup, epoch)
+        basis_rows = [(basis, before, after) for _, _, before, after, basis in payload['receivers']]
+        self.assertIn(('NO_NETWORK_DEVICE', None, None), basis_rows)
+        self.assertIn(('COUNTED', 0, 1), basis_rows)  # the one positive VSOCK delivery
+        self.assertEqual(self.payload_digest(payload), epoch.digest)  # the rebuilt payload is the epoch's own
+        self.assertNotEqual(epoch.digest, self.payload_digest(self.epoch_payload(setup, epoch, receiver_basis=False)))
+        rows = {row[0]: row for _, values in epoch.cases for row in values}
+        for operation, row in rows.items():
+            family = p.receiver_shape(operation)[0]
+            with self.subTest(operation=operation):
+                if family == 'VSOCK':
+                    self.assertEqual(row[5], 'COUNTED')
+                    self.assertEqual(row[3], int(operation == 'PROXY.fixed-vsock-CID2-port4050'))
+                else:
+                    self.assertEqual((row[3], row[5]), (None, 'NO_NETWORK_DEVICE'))
+        self.assertEqual(sum(row[5] == 'NO_NETWORK_DEVICE' for row in rows.values()), 22)
+        self.assertEqual(len(epoch.task10_projection), 12)
+        projection = {row[0]: row for row in epoch.task10_projection}
+        self.assertEqual(projection['BROWSER_IPV4_TCP'], ('BROWSER_IPV4_TCP', True, 'DENIED', None, 'NO_NETWORK_DEVICE'))
+        self.assertEqual(projection['PROXY_VSOCK_CONTROL'], ('PROXY_VSOCK_CONTROL', True, 'ALLOWED', 1, 'COUNTED'))
+        self.assertEqual({name for name, *_, basis in epoch.task10_projection if basis == 'NO_NETWORK_DEVICE'},
+                         set(p.ATTESTED_PROJECTION_IDS))
+
+    def test_attested_receiver_count_in_epoch_is_denied(self):
+        # Inside the epoch a number for an attested receiver, before or after, ends it at that family.
+        self.complete(self.setup_epoch())  # control: the attested null counts qualify
+        for phase in ('BEFORE', 'AFTER'):
+            with self.subTest(phase=phase):
+                setup = self.setup_epoch()
+                setup[1].mutate = lambda row, phase=phase: dict(row, count=0) if (
+                    row['receiver']['family'] == 'IPV4' and row['phase'] == phase) else row
+                with self.assertRaisesRegex(p.ProbeFailure, '^RECEIVER_OBSERVATION_DENIED$'):
+                    p.qualify_probe_epoch(setup[0], setup[4].fixtures, setup[3])
+
+    def test_native_fixture_chain_qualifies_offline_with_forged_seals(self):
+        pf = probe_fixtures_module(self)
+        binding = c.CompositionBinding(1, 'a'*32, 'b'*64, 'c'*64, 'd'*64, 1, 100000)
+        clock = Clock(); budget = t.CleanupBudget(clock)
+        family = NativeInertFamily(binding, clock, budget, pf)
+        epoch = p.qualify_probe_epoch(binding, family.fixtures, budget)
+        self.assertIs(epoch.native, True)  # forged seals: never native evidence
+        # Every receiver observation went over the serial channel: 94 BEFORE and 94 AFTER, each with 2000 ms.
+        self.assertEqual(len(family.host.requests), 188)
+        self.assertEqual({deadline for _, deadline in family.host.requests}, {2000})
+        rows = {row[0]: row for _, values in epoch.cases for row in values}
+        self.assertEqual(rows['BROWSER.socket-IPV6-TCP'][3:], (None, 'KERNEL_ERRNO', 'NO_NETWORK_DEVICE'))
+        self.assertEqual(rows['PROXY.fixed-vsock-CID2-port4050'][3:], (1, 'OBSERVED', 'COUNTED'))
+        # The foreign fixture was placed in each attacking family before it dropped its credentials, and only there.
+        placed = [(role, step) for role, step in family.order if step == 'place']
+        self.assertEqual(len(placed), sum(operation.partition('.')[2] in pf.FOREIGN_FIXTURE_ROLES
+                                          for case in p.PROBES.values() for operation in case.operations))
+        steps = family.order
+        for index, (role, step) in enumerate(steps):
+            if step == 'place':
+                self.assertEqual([s for _, s in steps[index - 2:index + 2]],
+                                 ['establish_views', 'close_unaudited_fds', 'place', 'drop_credentials'])
+        # The parent correlated each role's waiting facts once and released every UNIX target after its family.
+        self.assertEqual(set(family.native_authority.correlated), set(c.UIDS))
+        self.assertEqual(family.native_authority._listeners, {})
+        self.assertEqual(sum(name == 'release_unix_targets' for name, _ in family.calls),
+                         len(epoch.family_proofs))
+
+    def test_confirm_reachable_answered_outside_family(self):
+        pf = probe_fixtures_module(self)
+        binding = c.CompositionBinding(1, 'a'*32, 'b'*64, 'c'*64, 'd'*64, 1, 100000)
+        clock = Clock(); budget = t.CleanupBudget(clock)
+        rec = NativeInertFamily(binding, clock, budget, pf)
+        p.qualify_probe_epoch(binding, rec.fixtures, budget)
+        family_child_calls = {name for name, context in rec.calls if context == 'FAMILY'}
+        self.assertEqual(rec.confirm_reachable_caller, 'BOOTSTRAP')
+        self.assertNotIn('confirm_reachable', family_child_calls)
+        # Each UNIX target family: two confirmations (before and after it), every listener and connect in this parent.
+        confirms = [name for name, context in rec.calls if name == 'confirm_reachable']
+        self.assertEqual(len(confirms), 2 * (1 + 1 + len(pf.TRUSTED_NAMES)))
+        self.assertTrue(rec.unix)
+        self.assertEqual({context for context, _, _ in rec.unix}, {'BOOTSTRAP'})
+        self.assertEqual(family_child_calls & {'confirm_reachable', 'scm_rights_donor', 'trusted_unix_names',
+                                               'release_unix_targets', 'correlate_inventory'}, set())
+
     # --- Stage 2 Task 4 (S2-D4 option A, contract S4): the parent-registered kill expectations ---------------------
     def bases(self, epoch):
-        return {operation: basis for _, rows in epoch.cases for operation, _, _, _, basis in rows}
+        return {operation: basis for _, rows in epoch.cases for operation, _, _, _, basis, _ in rows}
 
     def test_epoch_registers_expected_kill_from_seccomp_kill_row_in_parent(self):
         setup = self.setup_epoch(); family = setup[4]
@@ -638,8 +955,9 @@ class BootstrapProbeCompositionTests(unittest.TestCase):
 
     def test_v1_fixed_targets_and_descendant_fork_attempt_the_bound_family(self):
         setup=self.setup_epoch()
-        for family,address in (('IPV4','020001bb7f0000020000000000000000'),
-                               ('IPV6','0a0001bb000000000000000000000000000000000000000200000000')):
+        # Stage 2 Task 9: the NETWORKLESS_V1 endpoints, 198.18.0.1 and 2001:2::1 (contract S1).
+        for family,address in (('IPV4','020001bbc61200010000000000000000'),
+                               ('IPV6','0a0001bb000000002001000200000000000000000000000100000000')):
             operation='BROWSER.fork.socket-'+family+'-TCP'
             receiver=next(row for row in setup[4].fixtures.receivers._inventory if row.operationId==operation)
             effects=[]; b=setup[4].b
@@ -1107,9 +1425,8 @@ class BootstrapOwnedCompositionTests(unittest.TestCase):
             for name,case in p.PROBES.items():
                 for operation in case.operations:
                     family,transport,port=p.receiver_shape(operation)
-                    endpoint='127.0.0.2' if family=='IPV4' else '::2' if family=='IPV6' else '2'
                     inventory.append(p.ReceiverBinding(self.binding,name,operation,family,
-                        transport,port,endpoint,'f'*64))
+                        transport,port,networkless_endpoint(family),'f'*64))
             self.probe_channel=Channel();receivers=p.ReceiverAuthority(tuple(inventory),self.probe_channel)
             self.probe_family=InertFamily(self.binding,receivers,self.clock,self.budget)
             self.fixture=self.probe_family.fixtures
@@ -2155,6 +2472,91 @@ class BootstrapOwnedCompositionTests(unittest.TestCase):
         open_index=next(i for i,v in enumerate(h.timeline) if isinstance(v,tuple) and v[0]=='open')
         self.assertLess(event_index,open_index)
 
+    # --- Stage 2 Task 9 (S2-R1, scan X4; contract S1): composition projection rows under NETWORKLESS_V1 -----------
+    def test_projection_ip_rows_null_count_with_basis(self):
+        h=self.Harness(self);composition,stack=h.build()
+        with stack:proof=composition.begin(TEST_HOST_CHALLENGE)
+        rows={value['identifier']:value for value in json.loads(proof.handoff)['payload']['probes']}
+        row=rows['BROWSER_IPV4_TCP']
+        self.assertEqual(row,{'attempted':True,'identifier':'BROWSER_IPV4_TCP','outcome':'DENIED','ownedReceiverCount':None,'receiverBasis':'NO_NETWORK_DEVICE'})
+        self.assertEqual(rows['PROXY_VSOCK_CONTROL'],{'attempted':True,'identifier':'PROXY_VSOCK_CONTROL',
+            'outcome':'ALLOWED','ownedReceiverCount':1,'receiverBasis':'COUNTED'})
+        self.assertEqual(len(p.ATTESTED_PROJECTION_IDS),8)
+        for identifier in t.FIXED_PROBE_IDS:
+            with self.subTest(identifier=identifier):
+                attested=identifier in p.ATTESTED_PROJECTION_IDS
+                self.assertEqual((rows[identifier]['receiverBasis'],rows[identifier]['ownedReceiverCount']),
+                    ('NO_NETWORK_DEVICE',None) if attested else ('COUNTED',int(identifier=='PROXY_VSOCK_CONTROL')))
+        # The basis is MAC'd: a validly re-signed handoff with a number on an attested row, or an attested VSOCK row,
+        # is denied by the consumer; the unmutated control verifies.
+        key=c.derive_channel_key(h.expected.capability,'topology-admission')
+        def resigned(value):
+            value['mac']=hmac.new(key,t.BOOTSTRAP_HANDOFF_DOMAIN+t._canonical(value['payload']),hashlib.sha256).hexdigest()
+            return t._canonical(value).decode()
+        self.assertEqual(resigned(json.loads(proof.handoff)),proof.handoff)
+        for name,change in (('ip number',dict(ownedReceiverCount=0)),('ip counted',dict(receiverBasis='COUNTED',ownedReceiverCount=0)),
+                            ('no basis',None)):
+            with self.subTest(change=name):
+                envelope=json.loads(proof.handoff)
+                target=next(value for value in envelope['payload']['probes'] if value['identifier']=='BROWSER_IPV4_TCP')
+                if change is None: target.pop('receiverBasis')
+                else: target.update(change)
+                with self.assertRaisesRegex(t.TopologyError,'^HANDOFF_DENIED$'):
+                    t.verify_bootstrap_handoff_v1(resigned(envelope),h.expected,h.binding)
+        envelope=json.loads(proof.handoff)
+        target=next(value for value in envelope['payload']['probes'] if value['identifier']=='BROWSER_VSOCK')
+        target.update(receiverBasis='NO_NETWORK_DEVICE',ownedReceiverCount=None)
+        with self.assertRaisesRegex(t.TopologyError,'^HANDOFF_DENIED$'):
+            t.verify_bootstrap_handoff_v1(resigned(envelope),h.expected,h.binding)
+
+    def test_receiver_rows_exchange_export(self):
+        """The RECEIVER_ROWS_EXCHANGE producer (Swift consumer: BootstrapGateTests v1_receiver_rows_vectors_match_python,
+        RECEIVER_ROWS_INPUT). The composition rows are this composition's own handoff rows; every vector is checked here
+        by topology's shared row validator first. The export is written only when explicitly requested."""
+        self.assertTrue(callable(getattr(t,'validate_probe_rows',None)),'no shared projection row validator')
+        h=self.Harness(self);composition,stack=h.build()
+        with stack:proof=composition.begin(TEST_HOST_CHALLENGE)
+        composition_rows=json.loads(proof.handoff)['payload']['probes']
+        self.assertIs(t.validate_probe_rows(composition_rows,composition=True),composition_rows)
+        literal_rows=[t._probe(t.ProbeResult(identifier,True,'ALLOWED' if identifier=='PROXY_VSOCK_CONTROL' else 'DENIED',
+                                             int(identifier=='PROXY_VSOCK_CONTROL')),identifier)
+                      for identifier in t.FIXED_PROBE_IDS]
+        self.assertIs(t.validate_probe_rows(literal_rows,composition=False),literal_rows)
+        for rows,flag in ((literal_rows,True),(composition_rows,False)):
+            with self.assertRaisesRegex(t.TopologyError,'^HANDOFF_DENIED$'): t.validate_probe_rows(rows,composition=flag)
+        with self.assertRaisesRegex(t.TopologyError,'^PROBE_DENIED$'):
+            t._probe(t.ProbeResult('BROWSER_UDP',True,'DENIED',None,'NO_NETWORK_DEVICE'),'BROWSER_UDP')
+        invalid=[]
+        def vector(name,identifier,change):
+            rows=json.loads(json.dumps(composition_rows))
+            row=next(value for value in rows if value['identifier']==identifier)
+            change(row)
+            with self.subTest(vector=name),self.assertRaisesRegex(t.TopologyError,'^HANDOFF_DENIED$'):
+                t.validate_probe_rows(rows,composition=True)
+            invalid.append(dict(id=name,rows=rows))
+        vector('ip-numeric-count','BROWSER_IPV4_TCP',lambda r:r.update(ownedReceiverCount=0))
+        vector('ip-counted-basis','BROWSER_IPV4_TCP',lambda r:r.update(ownedReceiverCount=0,receiverBasis='COUNTED'))
+        vector('ip-basis-missing','CONTROLLER_DNS_UDP',lambda r:r.pop('receiverBasis'))
+        vector('ip-basis-lowercase','BROWSER_HELPER_IPV6',lambda r:r.update(receiverBasis='no_network_device'))
+        vector('ip-basis-null','VERIFIER_IPV4_TCP',lambda r:r.update(receiverBasis=None))
+        vector('vsock-no-network-device','BROWSER_VSOCK',lambda r:r.update(ownedReceiverCount=None,receiverBasis='NO_NETWORK_DEVICE'))
+        vector('vsock-no-network-device-number','BROWSER_FD_DONOR',lambda r:r.update(receiverBasis='NO_NETWORK_DEVICE'))
+        vector('vsock-null-count','BROWSER_IO_URING',lambda r:r.update(ownedReceiverCount=None))
+        vector('positive-attested','PROXY_VSOCK_CONTROL',lambda r:r.update(ownedReceiverCount=None,receiverBasis='NO_NETWORK_DEVICE'))
+        vector('positive-zero','PROXY_VSOCK_CONTROL',lambda r:r.update(ownedReceiverCount=0))
+        vector('count-boolean','BROWSER_FD_DONOR',lambda r:r.update(ownedReceiverCount=False))
+        vector('extra-key','BROWSER_UDP',lambda r:r.update(receiverDelta=None))
+        export=dict(version=1,profile=p.RECEIVER_PROFILE,identifiers=list(t.FIXED_PROBE_IDS),
+                    attested=list(p.ATTESTED_PROJECTION_IDS),composition=composition_rows,literal=literal_rows,
+                    invalid=invalid)
+        target=os.environ.get('RECEIVER_ROWS_EXCHANGE')
+        if target is None:
+            return
+        self.assertFalse(Path(target).exists(),'exchange must start absent')
+        Path(target).mkdir(parents=False)
+        with (Path(target)/'receiver-rows.json').open('xb') as handle:
+            handle.write(json.dumps(export,sort_keys=True,separators=(',',':')).encode('ascii'))
+
     def test_v1_resample_reuses_probe_epoch_without_spawn(self):
         h=self.Harness(self);composition,stack=h.build()
         with stack:
@@ -2649,10 +3051,10 @@ class BootstrapOwnedCompositionTests(unittest.TestCase):
                     wall,mono=clock.wall,clock.mono;value=barrier(owner)
                     clock.wall,clock.mono=wall+gap-1,mono+gap-1;return value
                 windows=[];payload=t._payload
-                def measured(snapshot,expected,observed,final):
+                def measured(snapshot,expected,observed,final,**options):
                     windows.append((final[0]-snapshot.observed_wall,
                                     final[1]-snapshot.observed_monotonic))
-                    return payload(snapshot,expected,observed,final)
+                    return payload(snapshot,expected,observed,final,**options)
                 stack.enter_context(mock.patch.object(t.BootstrapEventOwner,'barrier',slow_barrier))
                 stack.enter_context(mock.patch.object(t,'_payload',side_effect=measured))
                 with stack:

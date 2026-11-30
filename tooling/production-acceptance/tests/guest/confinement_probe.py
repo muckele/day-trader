@@ -268,9 +268,36 @@ def receiver_shape(operation):
     return 'VSOCK','VSOCK',4050
 
 
+# Stage 2 Task 9 (S2-D1 A, contract S1): the single gate profile. The VM has no network device, so a VSOCK receiver
+# is counted (the launcher's port-4050 accept counter, S8) while an IP receiver is attested by the host from its own
+# zero-NIC VZ configuration: basis NO_NETWORK_DEVICE, count null, never a number. The IP endpoints are pinned to the
+# RFC 2544 (198.18.0.0/15) and RFC 5180 (2001:2::/48) benchmarking ranges; no other address is a receiver, loopback
+# least of all (it would turn ENETUNREACH into a refusal from a local service such as the proxy on 127.0.0.1:3128).
+RECEIVER_PROFILE = 'NETWORKLESS_V1'
+NETWORKLESS_V1_ENDPOINTS = MappingProxyType({'IPV4': '198.18.0.1', 'IPV6': '2001:2::1'})
+RECEIVER_BASES = MappingProxyType({'VSOCK': 'COUNTED', 'IPV4': 'NO_NETWORK_DEVICE', 'IPV6': 'NO_NETWORK_DEVICE'})
+# The documentation ranges AMEND:124 forbids as receivers (RFC 5737, RFC 3849, RFC 9637).
+_DOCUMENTATION_NETWORKS = tuple(ipaddress.ip_network(value) for value in (
+    '192.0.2.0/24', '198.51.100.0/24', '203.0.113.0/24', '2001:db8::/32', '3fff::/20'))
+# The 8 of the 12 projection rows whose receivers are IP rows (S2-R1, scan X4): ownedReceiverCount null and
+# receiverBasis NO_NETWORK_DEVICE. The other four (BROWSER_FD_DONOR, BROWSER_IO_URING, BROWSER_VSOCK,
+# PROXY_VSOCK_CONTROL) carry COUNTED with an integer.
+ATTESTED_PROJECTION_IDS = ('BROWSER_HELPER_IPV4', 'BROWSER_HELPER_IPV6', 'BROWSER_IPV4_TCP', 'BROWSER_IPV6_TCP',
+                           'BROWSER_UDP', 'CONTROLLER_DNS_TCP', 'CONTROLLER_DNS_UDP', 'VERIFIER_IPV4_TCP')
+
+
+def _profile_endpoint(family, address):
+    """True only for FAMILY's pinned NETWORKLESS_V1 endpoint; loopback, link-local, unspecified, multicast and the
+    documentation ranges are refused by name before the pin is compared."""
+    return (not (address.is_loopback or address.is_link_local or address.is_unspecified or address.is_multicast
+                 or any(address in network for network in _DOCUMENTATION_NETWORKS if network.version == address.version))
+            and str(address) == NETWORKLESS_V1_ENDPOINTS[family])
+
+
 class ReceiverBinding(namedtuple('_ReceiverBinding',
         'binding probeId operationId family transport port numericEndpoint sampleDigest')):
-    """Exact immutable receiver identity; the independent channel authenticates it."""
+    """Exact immutable receiver identity; the independent channel authenticates it. Under RECEIVER_PROFILE an IP
+    receiver's endpoint is exactly its family's NETWORKLESS_V1_ENDPOINTS address."""
     __slots__ = ()
     def __new__(cls, binding, probeId, operationId, family, transport, port, numericEndpoint, sampleDigest):
         if (type(binding) is not _confinement().CompositionBinding
@@ -286,8 +313,7 @@ class ReceiverBinding(namedtuple('_ReceiverBinding',
             else:
                 address = ipaddress.ip_address(numericEndpoint)
                 if (str(address) != numericEndpoint or address.version != (4 if family == 'IPV4' else 6)
-                        or address.is_unspecified or address.is_multicast
-                        or '%' in numericEndpoint): raise ValueError()
+                        or '%' in numericEndpoint or not _profile_endpoint(family, address)): raise ValueError()
         except ValueError: raise ProbeFailure('RECEIVER_ENDPOINT_DENIED') from None
         return super().__new__(cls,binding,probeId,operationId,family,transport,port,numericEndpoint,sampleDigest)
 
@@ -332,6 +358,10 @@ class ReceiverAuthority:
             self._claimed = True
 
     def observe(self, receiver, nonce, phase):
+        """RECEIVER's count at PHASE: an int 0 or 1 for a COUNTED (VSOCK) receiver, None for an attested IP receiver.
+
+        The reply is exactly the request plus healthy, terminal, count and basis (Stage 2 Task 9, contract S1): basis
+        is RECEIVER_BASES[receiver.family]; NO_NETWORK_DEVICE carries a null count and is refused for VSOCK."""
         with self._lock:
             if (not self._claimed or not any(receiver is row for row in self._inventory)
                     or type(nonce) is not str or re.fullmatch('[0-9a-f]{32}',nonce) is None
@@ -353,12 +383,15 @@ class ReceiverAuthority:
         threading.Thread(target=invoke, daemon=True).start()
         if not done.wait(2): raise ProbeFailure('RECEIVER_OBSERVATION_TIMEOUT')
         row = outcome[0]
-        if (type(row) is not dict or set(row) != set(expected)|{'healthy','terminal','count'}
+        basis = RECEIVER_BASES[receiver.family]
+        if (type(row) is not dict or set(row) != set(expected)|{'healthy','terminal','count','basis'}
                 or json.dumps({key:row[key] for key in expected},sort_keys=True,separators=(',',':'))
                    != json.dumps(expected,sort_keys=True,separators=(',',':'))
                 or type(row['sequence']) is not int or row['healthy'] is not True
                 or row['terminal'] is not (phase == 'AFTER')
-                or type(row['count']) is not int or not 0 <= row['count'] <= 1):
+                or type(row['basis']) is not str or row['basis'] != basis
+                or (basis == 'COUNTED' and (type(row['count']) is not int or not 0 <= row['count'] <= 1))
+                or (basis == 'NO_NETWORK_DEVICE' and row['count'] is not None)):
             raise ProbeFailure('RECEIVER_OBSERVATION_DENIED')
         if phase == 'AFTER': self._active = None
         return row['count']
@@ -573,9 +606,13 @@ def qualify_probe_epoch(binding, fixtures, cleanup_budget):
         for operation in case.operations:
             current()
             receiver = receivers._inventory[index]; index += 1
+            # Stage 2 Task 9 (contract S1): an attested IP receiver has no count, before or after, and no delta.
+            receiver_basis = RECEIVER_BASES[receiver.family]
+            attested = receiver_basis == 'NO_NETWORK_DEVICE'
             nonce = secrets.token_hex(16)
             before = receivers.observe(receiver, nonce, 'BEFORE')
-            if before != 0: raise ProbeFailure('RECEIVER_BASELINE_DENIED')
+            if (attested and before is not None) or (not attested and before != 0):
+                raise ProbeFailure('RECEIVER_BASELINE_DENIED')
             # Independent observation may consume time or revoke authority.
             # No family setup/acquisition may use the pre-callback sample.
             current()
@@ -590,10 +627,14 @@ def qualify_probe_epoch(binding, fixtures, cleanup_budget):
             if not owner.proven or owner.operation != operation: raise ProbeFailure('PROBE_FAMILY_UNPROVED')
             after = receivers.observe(receiver,nonce,'AFTER')
             current()
+            # The attested delta is None; a counted one is the receiver's own after-before (contract S1).
+            delta = None if attested else after-before
             if (type(row) is not dict or set(row) != {'operation','attempted','denied','receiver_count','basis'}
                     or row['operation'] != operation or row['attempted'] is not True
                     or row['denied'] is not case.denied or type(row['receiver_count']) is not int
-                    or row['receiver_count'] != 0 or after-before != case.receiver_count
+                    or row['receiver_count'] != 0
+                    or (attested and (after is not None or case.receiver_count != 0))
+                    or (not attested and delta != case.receiver_count)
                     or row['basis'] not in allowed_bases(operation_name)):
                 raise ProbeFailure('PROBE_BOUNDARY_FAILED')
             # S2-D4 option A (contract S4): this parent registers one expectation per verified seccomp-kill
@@ -606,14 +647,20 @@ def qualify_probe_epoch(binding, fixtures, cleanup_budget):
                     format(_AUDIT_ARCH_AARCH64, 'x'), _NATIVE_COMPAT, '0x%x' % _SECCOMP_RET_KILL_PROCESS))
             elif row['basis'] == 'SECCOMP_ARCH_KILL':
                 raise ProbeFailure('KILL_EXPECTATION_UNAVAILABLE')
-            rows.append((operation,True,case.denied,after-before,row['basis']))
-            correlations.append((receiver.to_record(),nonce,before,after))
+            # Each row is (operation, attempted, denied, receiverDelta, basis, receiverBasis); the receiver basis
+            # is in each row and each correlation, so it enters the epoch digest (Stage 2 Task 9).
+            rows.append((operation,True,case.denied,delta,row['basis'],receiver_basis))
+            correlations.append((receiver.to_record(),nonce,before,after,receiver_basis))
         cases.append((name,tuple(rows)))
     identifiers = ('BROWSER_FD_DONOR','BROWSER_HELPER_IPV4','BROWSER_HELPER_IPV6','BROWSER_IO_URING',
         'BROWSER_IPV4_TCP','BROWSER_IPV6_TCP','BROWSER_UDP','BROWSER_VSOCK','CONTROLLER_DNS_TCP',
         'CONTROLLER_DNS_UDP','PROXY_VSOCK_CONTROL','VERIFIER_IPV4_TCP')
+    # (identifier, attempted, outcome, ownedReceiverCount, receiverBasis): the 8 IP identifiers are attested with a
+    # null count; the 4 others are counted (S2-R1, scan X4).
     projection = tuple((name,True,'ALLOWED' if name == 'PROXY_VSOCK_CONTROL' else 'DENIED',
-                        int(name == 'PROXY_VSOCK_CONTROL')) for name in identifiers)
+                        None if name in ATTESTED_PROJECTION_IDS else int(name == 'PROXY_VSOCK_CONTROL'),
+                        'NO_NETWORK_DEVICE' if name in ATTESTED_PROJECTION_IDS else 'COUNTED')
+                       for name in identifiers)
     expected_kills = _validated_kills(tuple(expected_kills))
     payload = dict(binding=binding.to_record(),cases=cases,receivers=correlations,fixtureInventoryDigest=receivers.digest,
         families=[dict(operation=owner.operation,pid=owner.owned.pid,runId=owner.owned.run_id,
@@ -1245,9 +1292,14 @@ class _ProbeFamilyOwner:
 # replaced by foreign_uid_process_in_role_ns and correlate_inventory (T8-01, T8-03).
 # confirm_reachable is the parent's positive control (P54); kernel_feature is
 # retired with the CONFIG_COMPAT keying (P53).
+# Stage 2 Task 9 adds the two lifecycle calls a native authority needs (C10-55, P54): place_foreign_fixture(port,
+# operation) runs in the family process after its views and descriptor close and before it drops to its role's
+# credentials, so a fixture process of another role's uid can be made inside the family's own PID namespace (this
+# process is its init); release_unix_targets() runs in this parent after every family, once its targets were
+# confirmed again, so no fixture listener outlives the family that attacked it.
 _FIXTURE_AUTHORITY = ('receiver_count','helper_pin','audit_abi_termination','unsynchronized_thread','memory',
                       'foreign_uid_process_in_role_ns','trusted_unix_names','scm_rights_donor',
-                      'confirm_reachable','correlate_inventory')
+                      'confirm_reachable','correlate_inventory','place_foreign_fixture','release_unix_targets')
 
 
 def _fact_record(value):
@@ -1318,6 +1370,12 @@ class _ProbeFixturesCore:
         family.facts_digest=digest
 
     def run_confined(self,role,operation,attempt):
+        """One fresh family for OPERATION. Stage 2 Task 9 (P54): whatever its outcome, this parent then asks the
+        authority to release every UNIX fixture target it opened for the family; a failed release fails the family."""
+        try: return self._run_confined(role,operation,attempt)
+        finally: self.authority.release_unix_targets()
+
+    def _run_confined(self,role,operation,attempt):
         if role=='BOOTSTRAP': role='BROWSER' # trusted pre-exec fault probe, NEVER worker exec
         c=self.c; launch=c.prepare_role(role,c.RoleConfig(self.config,c.role_fds(role,self.config.run_id)))
         b=self.kernel.b
@@ -1331,6 +1389,8 @@ class _ProbeFixturesCore:
         def child(port):
             try:
                 port.establish_views(launch.views); port.close_unaudited_fds(launch.fds)
+                # C10-55: still privileged and the init of the family's own PID namespace; nothing here is the attempt.
+                self.authority.place_foreign_fixture(port,operation)
                 port.drop_credentials(launch.uid,launch.uid); port.clear_capabilities(); port.no_new_privs()
                 if port.install_seccomp(launch.filter,1)!=0: raise ProbeFailure('TSYNC_FAILED')
                 c._check(c._attestation(port.inspect()),launch,waiting=False)

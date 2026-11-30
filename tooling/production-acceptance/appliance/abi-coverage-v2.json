@@ -2348,6 +2348,20 @@
     },
     {
       "conditions": [
+        "#ifndef _LINUX_SCHED_COREDUMP_H"
+      ],
+      "declaration": "#define SUID_DUMP_USER\t\t1\t/* Dump as user of process */",
+      "firstLine": 8,
+      "id": "SUID_DUMP_USER",
+      "lastLine": 8,
+      "memberPath": "linux-6.8/include/linux/sched/coredump.h",
+      "memberSHA256": "d521e2c63149239d95eb7f86fdca812b2dd8dc177447c07f461450444a1c0346",
+      "signed": true,
+      "value": 1,
+      "width": 32
+    },
+    {
+      "conditions": [
         "#ifndef _LINUX_TCP_STATES_H"
       ],
       "declaration": "\tTCP_ESTABLISHED = 1,",

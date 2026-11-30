@@ -269,6 +269,16 @@ def result(identifier):
                                 1 if positive else 0)
 
 
+def composition_result(identifier):
+    """Stage 2 Task 9 (S2-R1, scan X4): a composition (v2) projection row under NETWORKLESS_V1: the attested IP
+    identifiers carry NO_NETWORK_DEVICE with a null count, the others COUNTED with their integer count."""
+    positive = identifier == 'PROXY_VSOCK_CONTROL'
+    attested = identifier in topology._PROBES.ATTESTED_PROJECTION_IDS
+    return topology.ProbeResult(identifier, True, 'ALLOWED' if positive else 'DENIED',
+                                None if attested else int(positive),
+                                'NO_NETWORK_DEVICE' if attested else 'COUNTED')
+
+
 def snapshot(**changes):
     _, handoffs = launches_and_handoffs()
     values = dict(
@@ -776,8 +786,10 @@ event_port_fixture = (sys.modules.get('event_port_test')
                       or load('task4_event_port_fixture', 'tests/unit/event_port_test.py'))
 # Scan X27: natively the bootstrap is PID 1, the registered audit receiver.
 RECEIVER_PID = 1
-# The alternate-entry sample's killSyscall in these vectors (Task 10 ships the real
-# value); a test literal, never a topology.py value.
+# The alternate-entry sample's killSyscall in these vectors: a test literal, never a
+# topology.py value. It is deliberately not the shipped one: Task 10's
+# appliance/helper-samples.json ships 1073742022 (the alternate-entry bit with
+# __NR_socket), which the probe parent reads itself (scan X7).
 KILL_SYSCALL = 1073741996
 SAMPLE_EXE = '"/opt/acceptance/tests/fixtures/alternate-entry"'
 
@@ -1210,7 +1222,8 @@ class TopologyTests(unittest.TestCase):
         expected = authority()
         binding = confinement.CompositionBinding(
             1, RUN, MANIFEST, CONFIG, 'd' * 64, 1, 190)
-        base = topology._payload(snapshot(), expected, (100, 10), (100, 10))
+        base = topology._payload(snapshot(probes=tuple(composition_result(identifier) for identifier in PROBES)),
+                                 expected, (100, 10), (100, 10), composition=True)
         _, handoffs = launches_and_handoffs()
         runtime = []
         for index, (role, handoff) in enumerate(zip(confinement.UIDS, handoffs)):
@@ -3882,7 +3895,12 @@ class TopologyTests(unittest.TestCase):
         expected = authority()
         binding = confinement.CompositionBinding(
             1, RUN, MANIFEST, CONFIG, 'd' * 64, 1, 190)
-        payload = topology._payload(snapshot(), expected, (100, 10), (100, 10))
+        # Stage 2 Task 9 (S2-R1, scan X4): the composition (v2) vector's probe rows carry receiverBasis under
+        # NETWORKLESS_V1; the v1 literal-wire handoff above keeps its four keys.
+        payload = topology._payload(snapshot(probes=tuple(composition_result(identifier) for identifier in PROBES)),
+                                    expected, (100, 10), (100, 10), composition=True)
+        self.assertTrue(all(set(row) == {'attempted', 'identifier', 'outcome', 'ownedReceiverCount'}
+                            for row in json.loads(proof.handoff)['payload']['probes']))
         # The roleRuntime rows and the runtime-row divergence vectors are defined
         # once (confinement_test), so Python and Swift consume the same vectors (P12).
         vector_source = load('task7_runtime_row_vectors', 'tests/unit/confinement_test.py')
