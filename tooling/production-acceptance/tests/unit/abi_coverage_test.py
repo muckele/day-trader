@@ -30,7 +30,7 @@ ARCHIVE = Path('/Users/Matt/day-trader-references/m4-linux-aarch64-offline-repai
 ARCHIVE_SHA = 'c969dea4e8bb6be991bbf7c010ba0e0a5643a3a8d8fb0a2aaa053406f1e965f3'
 INVENTORY = ROOT / 'appliance/abi-inventory.json'
 COVERAGE_V2 = ROOT / 'appliance/abi-coverage-v2.json'
-COVERAGE_V2_SHA = 'b82c153689299dec343ccafd17ff8f4ab239bfcc358d3970c090e44a69c2e9f8'
+COVERAGE_V2_SHA = 'd78f041c5d584a4fa7ef9b4a39c17f1053db523d509843b0832ca1221168ce72'
 EVENT_REFERENCE = ROOT / 'appliance/bootstrap-event-reference.json'
 EVENT_REFERENCE_SHA = 'a2e1be5762976e07f270c6646ce5e4d94c48efcc2c78dacaf29ed3e32471be7d'
 # Stage 2 Task 2: the event reference v2 (contract S3), one of its five digest pins.
@@ -276,6 +276,10 @@ STORAGE_FILE = 'storage.py'
 # each of its syscall sites passes named arguments only (PROBE_FIXTURE_SITE_ARGUMENTS).
 PROBE_FIXTURES_FILE = 'probe_fixtures.py'
 PROBE_FIXTURES_PATH = ROOT / 'tests/guest' / PROBE_FIXTURES_FILE
+# Stage 2 Task 11 (scan X1; contract S6): the appliance init, PID 1, joins GUEST_MODULES. Every Linux value of
+# guest/init.py is a named module constant (INIT_ABI_CONSTANTS and the tables after it), and each of its syscall sites
+# (mount, socket, reboot) passes named arguments only (INIT_SITE_ARGUMENTS).
+INIT_FILE = 'init.py'
 _conf_spec = importlib.util.spec_from_file_location('abi_coverage_confinement', GUEST / 'confinement.py')
 confinement = importlib.util.module_from_spec(_conf_spec)
 sys.modules[_conf_spec.name] = confinement
@@ -365,7 +369,7 @@ SYSCALL_SITES = {
     '__NR_io_uring_register': frozenset({PROBE_FILE}),
     '__NR_io_uring_setup': frozenset({PROBE_FILE}),
     '__NR_listen': frozenset({PROBE_FIXTURES_FILE}),
-    '__NR_mount': frozenset({'confinement.py'}),
+    '__NR_mount': frozenset({'confinement.py', INIT_FILE}),
     '__NR_pidfd_getfd': frozenset({PROBE_FILE}),
     '__NR_pidfd_open': frozenset({PROBE_FILE}),
     '__NR_pivot_root': frozenset({'confinement.py'}),
@@ -373,6 +377,7 @@ SYSCALL_SITES = {
     '__NR_process_vm_readv': frozenset({PROBE_FILE}),
     '__NR_process_vm_writev': frozenset({PROBE_FILE}),
     '__NR_ptrace': frozenset({PROBE_FILE}),
+    '__NR_reboot': frozenset({INIT_FILE}),
     '__NR_recvmsg': frozenset({PROBE_FILE, EVENT_PORT_FILE}),
     '__NR_seccomp': frozenset({'confinement.py', PROBE_FILE, PROBE_FIXTURES_FILE}),
     '__NR_sendto': frozenset({PROBE_FILE, EVENT_PORT_FILE}),
@@ -380,7 +385,7 @@ SYSCALL_SITES = {
     '__NR_setsockopt': frozenset({EVENT_PORT_FILE}),
     '__NR_setresgid': frozenset({'confinement.py', PROBE_FIXTURES_FILE}),
     '__NR_setresuid': frozenset({'confinement.py', PROBE_FILE, PROBE_FIXTURES_FILE}),
-    '__NR_socket': frozenset({PROBE_FILE, EVENT_PORT_FILE, PROBE_FIXTURES_FILE}),
+    '__NR_socket': frozenset({PROBE_FILE, EVENT_PORT_FILE, PROBE_FIXTURES_FILE, INIT_FILE}),
     '__NR_socketpair': frozenset({PROBE_FILE}),
     '__NR_umount2': frozenset({'confinement.py'}),
     '__NR_unshare': frozenset({'confinement.py', PROBE_FILE}),
@@ -637,12 +642,18 @@ SITE_ARGS = {
     (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority._listen', 2): ('__NR_listen', {}),
     (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.confirm_reachable', 0): ('__NR_socket', {}),
     (PROBE_FIXTURES_FILE, 'NativeFixtureAuthority.confirm_reachable', 1): ('__NR_connect', {}),
+    # guest/init.py (Stage 2 Task 11, scan X1; contract S6): the production port's three raw syscalls, named arguments
+    # only (INIT_SITE_ARGUMENTS): the init mounts, the one AF_INET datagram socket for SIOCSIFFLAGS, the power-off.
+    (INIT_FILE, 'LinuxInitCalls.mount', 0): ('__NR_mount', {}),
+    (INIT_FILE, 'LinuxInitCalls.socket', 0): ('__NR_socket', {}),
+    (INIT_FILE, 'LinuxInitCalls.reboot', 0): ('__NR_reboot', {}),
 }
 # SYSCALL_SITES is derived from the per-site table (nr symbol -> files); the test also checks it against the AST.
 
 # Ruling R14: the rest of the guest Python modules. Every table below is exact: the code sites it describes must be
 # exactly the ones the test finds, located by file, enclosing qualname and ordinal, never by line number.
-GUEST_MODULES = ('confinement.py', 'event_port.py', 'intake.py', 'protocol.py', 'proxy.py', 'storage.py', 'topology.py')
+GUEST_MODULES = ('confinement.py', 'event_port.py', INIT_FILE, 'intake.py', 'protocol.py', 'proxy.py', 'storage.py',
+                 'topology.py')
 
 # Syscalls the audit rule watches, in the order of topology.py _fixed_audit_rule and of the _audit_record check.
 AUDITED_SYSCALLS = tuple('__NR_' + n for n in (
@@ -1392,6 +1403,108 @@ NODE_RUNTIME_PIPE_MODES = (('O_RDONLY', 'NODE_PIPE_READ'), ('O_WRONLY', 'NODE_PI
 # The classifier spells no other int: the two access modes, then the O_ACCMODE mask, in source order.
 NODE_RUNTIME_KIND_BODY_INTS = ('O_RDONLY', 'O_WRONLY', 'O_ACCMODE')
 
+# Stage 2 Task 11 (contract S6; scan X1, X14, X29; rulings S2-R1, S2-R21): guest/init.py, the appliance init (PID 1).
+# Every module-level name is exactly one entry of these tables. An ABI constant is the OR of its coverage v2 symbols,
+# in source order.
+INIT_ABI_CONSTANTS = {
+    '_O_RDWR': ('O_RDWR',), '_O_NOCTTY': ('O_NOCTTY',), '_O_NOFOLLOW': ('O_NOFOLLOW',), '_O_CLOEXEC': ('O_CLOEXEC',),
+    '_MS_RDONLY': ('MS_RDONLY',), '_MS_NOSUID': ('MS_NOSUID',), '_MS_NODEV': ('MS_NODEV',),
+    '_MS_NOEXEC': ('MS_NOEXEC',),
+    '_TCSAFLUSH': ('TCSAFLUSH',),
+    '_RAW_IFLAG_CLEARED': ('IGNBRK', 'BRKINT', 'PARMRK', 'ISTRIP', 'INLCR', 'IGNCR', 'ICRNL', 'IXON'),
+    '_RAW_OFLAG_CLEARED': ('OPOST',),
+    '_RAW_CFLAG_CLEARED': ('CSIZE', 'PARENB'),
+    '_RAW_CFLAG_SET': ('CS8',),
+    '_RAW_LFLAG_CLEARED': ('ECHO', 'ECHONL', 'ICANON', 'ISIG', 'IEXTEN'),
+    '_VMIN': ('VMIN',), '_VTIME': ('VTIME',),
+    '_AF_INET': ('AF_INET',), '_SOCKET_TYPE': ('SOCK_DGRAM', 'SOCK_CLOEXEC'),
+    '_SIOCSIFFLAGS': ('SIOCSIFFLAGS',), '_IFF_UP': ('IFF_UP',),
+    '_LINUX_REBOOT_MAGIC1': ('LINUX_REBOOT_MAGIC1',), '_LINUX_REBOOT_MAGIC2': ('LINUX_REBOOT_MAGIC2',),
+    '_LINUX_REBOOT_CMD_POWER_OFF': ('LINUX_REBOOT_CMD_POWER_OFF',),
+}
+# termios(3) cfmakeraw, the glibc definition (C10-71: "cfmakeraw-equivalent"): the bits it clears in each flag word,
+# the character size it sets, and the two control characters it sets. INIT_ABI_CONSTANTS names exactly these.
+CFMAKERAW_SYMBOLS = {
+    '_RAW_IFLAG_CLEARED': ('IGNBRK', 'BRKINT', 'PARMRK', 'ISTRIP', 'INLCR', 'IGNCR', 'ICRNL', 'IXON'),
+    '_RAW_OFLAG_CLEARED': ('OPOST',),
+    '_RAW_CFLAG_CLEARED': ('CSIZE', 'PARENB'),
+    '_RAW_CFLAG_SET': ('CS8',),
+    '_RAW_LFLAG_CLEARED': ('ECHO', 'ECHONL', 'ICANON', 'ISIG', 'IEXTEN'),
+    '_VMIN': ('VMIN',), '_VTIME': ('VTIME',),
+}
+# R13 layout literal (LP64 AArch64): module constant -> (literal, bytes, justification).
+INIT_LAYOUT_LITERALS = {
+    '_IFREQ': ('<16sh22x', 40, 'linux-6.8/include/uapi/linux/if.h:234-256 struct ifreq on LP64: char '
+                               'ifrn_name[IFNAMSIZ], then the ifr_ifru union whose short ifru_flags (ifr_flags, :265) '
+                               'is at its start; the union is 24 bytes, its largest member struct ifmap (:196-204: two '
+                               'unsigned longs, an unsigned short, three unsigned chars) padded to 8-byte alignment; '
+                               'inet_ioctl copies the whole struct before devinet_ioctl (net/ipv4/af_inet.c:997-1000, '
+                               'net/socket.c:3345)'),
+}
+# The ifr_ifru union's size (see _IFREQ); the name field is IFNAMSIZ bytes and ifr_flags follows it.
+INIT_IFRU_BYTES = 24
+# Kernel behaviour (R13, cited) and init policy: name -> (value, justification); a value may be a tuple of ints.
+INIT_POLICY_LITERALS = {
+    '_STDIO_DESCRIPTORS': ((0, 1, 2), 'R13: linux-6.8/init/main.c:1507-1520 console_on_rootfs installs /dev/console '
+                                      'as descriptors 0, 1 and 2 of PID 1; init step 1 points each at /dev/null'),
+    '_DIRECTORY_MODE': (0o755, 'contract S6 step 5: /run/acceptance and the crash tmpfs mount point are 0755 '
+                               'root-owned directories, like the view skeleton establish_views makes'),
+    '_PROTOCOL_DEFAULT': (0, 'socket(2) protocol 0: the default datagram protocol of the one AF_INET socket'),
+    '_RAW_VMIN': (1, 'termios(3) cfmakeraw sets c_cc[VMIN] = 1: a read returns as soon as one byte is available'),
+    '_RAW_VTIME': (0, 'termios(3) cfmakeraw sets c_cc[VTIME] = 0: no inter-byte timer'),
+}
+# The remaining module names, each exactly this expression (unparsed); none holds an int constant.
+INIT_STRUCTURAL = {
+    '_DEV_NULL': "'/dev/null'",
+    '_NULL_FLAGS': '_O_RDWR | _O_CLOEXEC | _O_NOFOLLOW',
+    '_HVC0': "'/dev/hvc0'",
+    '_HVC0_FLAGS': '_O_RDWR | _O_NOCTTY | _O_NOFOLLOW',
+    '_PROC_MOUNT': "(b'proc', b'/proc', b'proc', _MS_NOSUID | _MS_NODEV | _MS_NOEXEC, None)",
+    '_SYSFS_MOUNT': "(b'sysfs', b'/sys', b'sysfs', _MS_NOSUID | _MS_NODEV | _MS_NOEXEC | _MS_RDONLY, None)",
+    '_RUN_MOUNT': "(b'tmpfs', b'/run', b'tmpfs', _MS_NOSUID | _MS_NODEV, b'mode=0755,size=268435456,nr_inodes=4096')",
+    '_ACCEPTANCE': "'/run/acceptance'",
+    '_CRASH': "'/run/acceptance/crash'",
+    '_CRASH_MOUNT': ("(b'tmpfs', b'/run/acceptance/crash', b'tmpfs', _MS_NOSUID | _MS_NODEV | _MS_NOEXEC, "
+                     "b'size=1024k,mode=0700,nr_inodes=4096')"),
+    '_LOOPBACK_UP': "struct.pack(_IFREQ, b'lo', _IFF_UP)",
+    '_PYTHON': "'/opt/acceptance/runtime/python/bin/python3'",
+    '_BOOTSTRAP_ARGV': "(_PYTHON, '-I', '-B', '/opt/acceptance/guest/confinement.py', 'bootstrap')",
+}
+# Module imports; the production port imports its stdlib modules when it is built, so import stays inert.
+INIT_IMPORTS = ('struct',)
+INIT_FUNCTION_IMPORTS = {'LinuxInitCalls.__init__': ('ctypes', 'fcntl', 'os', 'select', 'termios'),
+                         '_park_without_port': ('select',)}
+# Each syscall site's argument list after the number, exactly (unparsed), in SITE_ARGS order.
+INIT_SITE_ARGUMENTS = {
+    (INIT_FILE, 'LinuxInitCalls.mount', 0): ('source', 'target', 'fstype', 'flags', 'data'),
+    (INIT_FILE, 'LinuxInitCalls.socket', 0): ('family', 'kind', 'protocol'),
+    (INIT_FILE, 'LinuxInitCalls.reboot', 0): ('_LINUX_REBOOT_MAGIC1', '_LINUX_REBOOT_MAGIC2', 'command', 'None'),
+}
+# Every port call syscalls.<method>(...) of the boot and the power-off, per function, in source order, with its
+# arguments unparsed: which named value reaches which call (contract S6 steps 1-10, X14, X29).
+INIT_PORT_CALLS = {
+    '_boot': [
+        ('open', ('_DEV_NULL', '_NULL_FLAGS')), ('dup2', ('null', 'target')), ('close', ('null',)),
+        ('mount', ('*_PROC_MOUNT',)), ('mount', ('*_SYSFS_MOUNT',)), ('mount', ('*_RUN_MOUNT',)),
+        ('mkdir', ('_ACCEPTANCE', '_DIRECTORY_MODE')), ('mkdir', ('_CRASH', '_DIRECTORY_MODE')),
+        ('mount', ('*_CRASH_MOUNT',)),
+        ('open', ('_HVC0', '_HVC0_FLAGS')), ('tcsetattr', ('tty', '_TCSAFLUSH', '_raw(syscalls.tcgetattr(tty))')),
+        ('tcgetattr', ('tty',)),
+        ('socket', ('_AF_INET', '_SOCKET_TYPE', '_PROTOCOL_DEFAULT')),
+        ('ioctl', ('sock', '_SIOCSIFFLAGS', '_LOOPBACK_UP')), ('close', ('sock',)),
+        ('execv', ('_PYTHON', 'list(_BOOTSTRAP_ARGV)')),
+    ],
+    '_power_off': [('reboot', ('_LINUX_REBOOT_CMD_POWER_OFF',)), ('park', ())],
+}
+# The int constants inside each function body (innermost qualname), in source order, exactly, apart from each syscall
+# site's number (SITE_ARGS); every other value is a bound module name.
+INIT_BODY_INTS = {
+    'LinuxInitCalls.syscall': [0],  # libc syscall(2) returns -1 with errno set on failure, never a negative success
+}
+# No init value names the audit, netlink, seccomp or prctl ABI: no audit socket or request, no seccomp (contract S6).
+INIT_FORBIDDEN_PREFIXES = ('AUDIT_', 'NETLINK_', 'NLM', 'SECCOMP_', 'PR_', 'AF_NETLINK', 'RTM', '__NR_seccomp',
+                           '__NR_prctl', '__NR_sendto', '__NR_bind')
+
 
 def _coverage():
     data = json.loads(COVERAGE_V2.read_bytes())
@@ -1509,7 +1622,9 @@ class CodeBindingTests(unittest.TestCase):
     Stage 2 Task 10 binds the probe fork path's helper exits (PROBE_HELPER_*), every integer literal of the helper
     sample C sources under tests/fixtures/src (HELPER_SOURCE_DEFINES) and every constant of the AArch32 sample
     generator appliance/make_aarch32_sample.py (AARCH32_SAMPLE_LITERALS; EM_ARM and the AArch32 __NR_getpid are
-    R13_LITERALS, scan X37).
+    R13_LITERALS, scan X37). Stage 2 Task 11 binds the appliance init guest/init.py (INIT_*): its open, mount,
+    termios (TCSAFLUSH and the cfmakeraw bits), socket, SIOCSIFFLAGS/IFF_UP and reboot values, the struct ifreq
+    layout, its three syscall sites and every port call of the boot.
 
     Known uncovered ABI surface (ruling R13), deliberately NOT derived here: the capset structs (only divisibility of
     bytearray(24) by _LINUX_CAPABILITY_U32S_3 is checked; the 12-byte element size is not derivable), struct
@@ -1529,7 +1644,7 @@ class CodeBindingTests(unittest.TestCase):
         cls.nr_by_value = {v: k for k, v in V.items() if k.startswith('__NR_')}
         assert len(cls.nr_by_value) == sum(1 for k in V if k.startswith('__NR_'))
         cls.trees = {name: ast.parse((GUEST / name).read_text())
-                     for name in ('confinement.py', 'topology.py', EVENT_PORT_FILE, STORAGE_FILE)}
+                     for name in ('confinement.py', 'topology.py', EVENT_PORT_FILE, STORAGE_FILE, INIT_FILE)}
         cls.trees[PROBE_FILE] = ast.parse(PROBE_PATH.read_text())
         cls.trees[PROBE_FIXTURES_FILE] = ast.parse(PROBE_FIXTURES_PATH.read_text())
         cls.scoped = {name: _scoped_nodes(ast.parse((GUEST / name).read_text())) for name in GUEST_MODULES}
@@ -2025,9 +2140,10 @@ class CodeBindingTests(unittest.TestCase):
                 used.setdefault(self.nr_by_value[first.value], set()).add(fname)
             else:
                 opaque.append((fname, ast.unparse(call.func)))
-        # the non-literal sites are the libc trampoline and the probe context's trampoline, which receive the number
-        # as a parameter
-        self.assertEqual(opaque, [('confinement.py', 'self._libc.syscall'), (PROBE_FILE, 'self.port.b.syscall')])
+        # the non-literal sites are the libc trampolines (confinement's and, Stage 2 Task 11, the init port's) and the
+        # probe context's trampoline, which receive the number as a parameter
+        self.assertEqual(opaque, [('confinement.py', 'self._libc.syscall'), (INIT_FILE, 'self._libc.syscall'),
+                                  (PROBE_FILE, 'self.port.b.syscall')])
         self.assertEqual({k: frozenset(v) for k, v in used.items()}, SYSCALL_SITES)
 
     def site_table(self):
@@ -3246,6 +3362,126 @@ class CodeBindingTests(unittest.TestCase):
             if ints:
                 found[qual] = ints
         self.assertEqual(found, TOPOLOGY_PORT_BODY_INTS)
+
+    # --- Stage 2 Task 11: the appliance init guest/init.py joins GUEST_MODULES (scan X1; contract S6) ---------------
+    def init_module_values(self):
+        """name -> value node of every module-level assignment in init.py; a name bound twice fails."""
+        found = {}
+        for node in self.nodes(INIT_FILE, '<module>', ast.Assign):
+            self.assertEqual(len(node.targets), 1, ast.unparse(node))
+            self.assertIsInstance(node.targets[0], ast.Name, ast.unparse(node))
+            self.assertNotIn(node.targets[0].id, found, node.targets[0].id)
+            found[node.targets[0].id] = node.value
+        return found
+
+    def test_init_syscall_sites_use_covered_numbers_and_named_arguments(self):
+        """Each syscall(...) site of guest/init.py is a SITE_ARGS row with a covered literal number, no int literal
+        argument, no nested int constant, no keyword and exactly its INIT_SITE_ARGUMENTS list; the init's raw
+        syscalls are exactly mount, socket and reboot."""
+        found = {key: call for key, (call, _) in self.site_table().items() if key[0] == INIT_FILE}
+        rows = {key for key in SITE_ARGS if key[0] == INIT_FILE}
+        self.assertEqual(set(found), rows)
+        self.assertEqual(set(INIT_SITE_ARGUMENTS), rows)
+        opaque = [ast.unparse(call.func) for call in _syscall_calls(self.trees[INIT_FILE])
+                  if not (call.args and isinstance(call.args[0], ast.Constant) and type(call.args[0].value) is int)]
+        self.assertEqual(opaque, ['self._libc.syscall'])
+        for key, call in found.items():
+            with self.subTest(site=key):
+                self.assertEqual(SITE_ARGS[key][1:], ({},))
+                self.assertEqual(call.keywords, [])
+                self.assertEqual(tuple(ast.unparse(arg) for arg in call.args[1:]), INIT_SITE_ARGUMENTS[key])
+                self.assertEqual([_int_constants(arg) for arg in call.args[1:]], [[]] * (len(call.args) - 1))
+        self.assertEqual(sorted(sym for (fname, *_), (sym, *_) in SITE_ARGS.items() if fname == INIT_FILE),
+                         ['__NR_mount', '__NR_reboot', '__NR_socket'])
+
+    def test_init_constants_match_named_symbols(self):
+        """Every module-level name of init.py is exactly one table entry: a coverage v2 OR (in source order), an R13
+        layout literal, a cited policy value, or a fixed structural expression holding no int. The cfmakeraw
+        constants are exactly termios(3)'s cfmakeraw; no init value names the audit, netlink, seccomp or prctl ABI."""
+        values = self.init_module_values()
+        tables = (INIT_ABI_CONSTANTS, INIT_LAYOUT_LITERALS, INIT_POLICY_LITERALS, INIT_STRUCTURAL)
+        names = [name for table in tables for name in table]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(set(values), set(names))
+        for name, symbols in INIT_ABI_CONSTANTS.items():
+            with self.subTest(constant=name):
+                self.assertEqual(self.or_elements(values[name]), [self.covered(s) for s in symbols], name)
+        for name, symbols in CFMAKERAW_SYMBOLS.items():
+            self.assertEqual(INIT_ABI_CONSTANTS[name], symbols, name)
+        named = {symbol for symbols in INIT_ABI_CONSTANTS.values() for symbol in symbols}
+        self.assertEqual(sorted(s for s in named if s.startswith(INIT_FORBIDDEN_PREFIXES)), [])
+        for name, (value, reason) in INIT_POLICY_LITERALS.items():
+            with self.subTest(policy=name):
+                self.assertGreater(len(reason), 30, name)
+                self.assertEqual(ast.literal_eval(values[name]), value, name)
+                self.assertNotIn(name, self.V)
+        for name, text in INIT_STRUCTURAL.items():
+            with self.subTest(structural=name):
+                self.assertEqual(ast.unparse(values[name]), text, name)
+                self.assertEqual(_int_constants(values[name]), [], name)
+        imports = [alias.name for node in self.nodes(INIT_FILE, '<module>', (ast.Import, ast.ImportFrom))
+                   for alias in node.names]
+        self.assertEqual(tuple(imports), INIT_IMPORTS)
+        inner = {}
+        for qual, node in self.scoped[INIT_FILE]:
+            if qual != '<module>' and isinstance(node, (ast.Import, ast.ImportFrom)):
+                self.assertIsInstance(node, ast.Import, qual)
+                inner[qual] = inner.get(qual, ()) + tuple(alias.name for alias in node.names)
+        self.assertEqual(inner, INIT_FUNCTION_IMPORTS)
+
+    def test_init_layout_and_function_bodies_hold_only_listed_values(self):
+        """struct ifreq is its cited R13 literal: IFNAMSIZ name bytes, ifr_flags right after them, the 24-byte union;
+        the one struct call names it and passes no int literal; each function body holds exactly its INIT_BODY_INTS
+        (syscall numbers aside)."""
+        values = self.init_module_values()
+        for name, (literal, size, reason) in INIT_LAYOUT_LITERALS.items():
+            with self.subTest(layout=name):
+                self.assertIn(name, values)
+                self.assertIsInstance(values[name], ast.Constant)
+                self.assertEqual(values[name].value, literal)
+                self.assertRegex(reason, r'linux-6\.8/[A-Za-z0-9_/.-]+\.h:\d+')
+                self.assertEqual(struct.calcsize(literal), size, name)
+        ifreq = INIT_LAYOUT_LITERALS['_IFREQ'][0]
+        self.assertEqual(ifreq, '<%dsh%dx' % (self.covered('IFNAMSIZ'), INIT_IFRU_BYTES - 2))
+        self.assertEqual(struct.calcsize(ifreq), self.covered('IFNAMSIZ') + INIT_IFRU_BYTES)
+        struct_calls = [ast.unparse(node) for qual, node in self.scoped[INIT_FILE] if isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == 'struct']
+        self.assertEqual(struct_calls, ["struct.pack(_IFREQ, b'lo', _IFF_UP)"])
+        # self.scoped[INIT_FILE] is its own parse (GUEST_MODULES), so the syscall numbers are taken from that tree.
+        tree = next(node for qual, node in self.scoped[INIT_FILE] if isinstance(node, ast.Module))
+        numbers = {id(call.args[0]) for call in _syscall_calls(tree) if call.args}
+        found = {}
+        for qual, node in self.scoped[INIT_FILE]:
+            if qual != '<module>' and isinstance(node, ast.Constant) and type(node.value) is int and id(node) not in numbers:
+                found.setdefault(qual, []).append(node)
+        self.assertEqual({qual: [n.value for n in _source_order(nodes)] for qual, nodes in found.items()},
+                         INIT_BODY_INTS)
+        module_ints = [n for q, n in self.scoped[INIT_FILE] if q == '<module>' and isinstance(n, ast.Constant)
+                       and type(n.value) is int]
+        assigned = {id(n) for value in values.values() for n in ast.walk(value)}
+        self.assertEqual([n.value for n in module_ints if id(n) not in assigned], [])
+
+    def test_init_port_calls_pass_exactly_the_named_values(self):
+        """Every syscalls.<method>(...) call of init.py is one INIT_PORT_CALLS row, in source order, with exactly its
+        unparsed arguments and no keyword: TCSAFLUSH reaches tcsetattr, SIOCSIFFLAGS and the lo request the one ioctl,
+        POWER_OFF the one reboot, the absolute interpreter both execv's path and argv[0] (X29)."""
+        found = {}
+        for qual, node in self.scoped[INIT_FILE]:
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == 'syscalls'):
+                found.setdefault(qual, []).append(node)
+        got = {}
+        for qual, calls in found.items():
+            rows = []
+            for call in _source_order(calls):
+                self.assertEqual(call.keywords, [], ast.unparse(call))
+                rows.append((call.func.attr, tuple(ast.unparse(arg) for arg in call.args)))
+            got[qual] = rows
+        self.assertEqual(got, INIT_PORT_CALLS)
+        argv = ast.literal_eval(INIT_STRUCTURAL['_BOOTSTRAP_ARGV'].replace('_PYTHON', repr(confinement.PYTHON)))
+        self.assertEqual(argv[0], confinement.PYTHON)
+        self.assertEqual(ast.literal_eval(INIT_STRUCTURAL['_PYTHON']), confinement.PYTHON)
 
 
 if __name__ == '__main__':

@@ -634,6 +634,20 @@
     },
     {
       "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_COMMON_H"
+      ],
+      "declaration": "#define BRKINT\t0x002\t\t\t/* Signal interrupt on break */",
+      "firstLine": 10,
+      "id": "BRKINT",
+      "lastLine": 10,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits-common.h",
+      "memberSHA256": "b022fb7a77f70ad67237b4f2091d17e0189ea7cc6c7d6632c1030326f887949c",
+      "signed": false,
+      "value": 2,
+      "width": 32
+    },
+    {
+      "conditions": [
         "#ifndef _UAPI_LINUX_CAPABILITY_H"
       ],
       "declaration": "#define CAP_LAST_CAP         CAP_CHECKPOINT_RESTORE",
@@ -718,6 +732,34 @@
     },
     {
       "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "declaration": "#define   CS8\t\t0x00000030",
+      "firstLine": 100,
+      "id": "CS8",
+      "lastLine": 100,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "memberSHA256": "6769d652b4178463ed74ac4848a851abe5e457ee0623eb56f331d77c1e1863b9",
+      "signed": false,
+      "value": 48,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "declaration": "#define CSIZE\t\t0x00000030",
+      "firstLine": 96,
+      "id": "CSIZE",
+      "lastLine": 96,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "memberSHA256": "6769d652b4178463ed74ac4848a851abe5e457ee0623eb56f331d77c1e1863b9",
+      "signed": false,
+      "value": 48,
+      "width": 32
+    },
+    {
+      "conditions": [
         "#ifndef _ASM_GENERIC_ERRNO_BASE_H"
       ],
       "declaration": "#define\tEACCES\t\t13\t/* Permission denied */",
@@ -756,6 +798,34 @@
       "memberSHA256": "2c148e92b8318deeb767fabd60822113e575ee664ff09a1873aed8f7a495793c",
       "signed": true,
       "value": 9,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "declaration": "#define ECHO\t0x00008",
+      "firstLine": 130,
+      "id": "ECHO",
+      "lastLine": 130,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "memberSHA256": "6769d652b4178463ed74ac4848a851abe5e457ee0623eb56f331d77c1e1863b9",
+      "signed": false,
+      "value": 8,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "declaration": "#define ECHONL\t0x00040",
+      "firstLine": 133,
+      "id": "ECHONL",
+      "lastLine": 133,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "memberSHA256": "6769d652b4178463ed74ac4848a851abe5e457ee0623eb56f331d77c1e1863b9",
+      "signed": false,
+      "value": 64,
       "width": 32
     },
     {
@@ -914,6 +984,64 @@
     },
     {
       "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "declaration": "#define ICANON\t0x00002",
+      "firstLine": 128,
+      "id": "ICANON",
+      "lastLine": 128,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "memberSHA256": "6769d652b4178463ed74ac4848a851abe5e457ee0623eb56f331d77c1e1863b9",
+      "signed": false,
+      "value": 2,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_COMMON_H"
+      ],
+      "declaration": "#define ICRNL\t0x100\t\t\t/* Map CR to NL on input */",
+      "firstLine": 17,
+      "id": "ICRNL",
+      "lastLine": 17,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits-common.h",
+      "memberSHA256": "b022fb7a77f70ad67237b4f2091d17e0189ea7cc6c7d6632c1030326f887949c",
+      "signed": false,
+      "value": 256,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "declaration": "#define IEXTEN\t0x08000",
+      "firstLine": 141,
+      "id": "IEXTEN",
+      "lastLine": 141,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "memberSHA256": "6769d652b4178463ed74ac4848a851abe5e457ee0623eb56f331d77c1e1863b9",
+      "signed": false,
+      "value": 32768,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _LINUX_IF_H",
+        "#if __UAPI_DEF_IF_NET_DEVICE_FLAGS_LOWER_UP_DORMANT_ECHO != 0 ||      __UAPI_DEF_IF_NET_DEVICE_FLAGS != 0",
+        "#if __UAPI_DEF_IF_NET_DEVICE_FLAGS"
+      ],
+      "declaration": "\tIFF_UP\t\t\t\t= 1<<0,  /* sysfs */",
+      "firstLine": 85,
+      "id": "IFF_UP",
+      "lastLine": 85,
+      "memberPath": "linux-6.8/include/uapi/linux/if.h",
+      "memberSHA256": "7fb6b621b61c3e9794dfe0a3295df700c04ddaf2d2aaab4753a2426646a7b307",
+      "signed": true,
+      "value": 1,
+      "width": 32
+    },
+    {
+      "conditions": [
         "#ifndef _LINUX_IF_H",
         "#if __UAPI_DEF_IF_IFNAMSIZ"
       ],
@@ -925,6 +1053,48 @@
       "memberSHA256": "7fb6b621b61c3e9794dfe0a3295df700c04ddaf2d2aaab4753a2426646a7b307",
       "signed": true,
       "value": 16,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_COMMON_H"
+      ],
+      "declaration": "#define IGNBRK\t0x001\t\t\t/* Ignore break condition */",
+      "firstLine": 9,
+      "id": "IGNBRK",
+      "lastLine": 9,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits-common.h",
+      "memberSHA256": "b022fb7a77f70ad67237b4f2091d17e0189ea7cc6c7d6632c1030326f887949c",
+      "signed": false,
+      "value": 1,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_COMMON_H"
+      ],
+      "declaration": "#define IGNCR\t0x080\t\t\t/* Ignore CR */",
+      "firstLine": 16,
+      "id": "IGNCR",
+      "lastLine": 16,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits-common.h",
+      "memberSHA256": "b022fb7a77f70ad67237b4f2091d17e0189ea7cc6c7d6632c1030326f887949c",
+      "signed": false,
+      "value": 128,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_COMMON_H"
+      ],
+      "declaration": "#define INLCR\t0x040\t\t\t/* Map NL to CR on input */",
+      "firstLine": 15,
+      "id": "INLCR",
+      "lastLine": 15,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits-common.h",
+      "memberSHA256": "b022fb7a77f70ad67237b4f2091d17e0189ea7cc6c7d6632c1030326f887949c",
+      "signed": false,
+      "value": 64,
       "width": 32
     },
     {
@@ -1179,6 +1349,90 @@
       "memberSHA256": "b05f12366262c2df458f8ec8e4300f5254007d0976d75126aa035d0d0491b58f",
       "signed": true,
       "value": 17,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "declaration": "#define ISIG\t0x00001",
+      "firstLine": 127,
+      "id": "ISIG",
+      "lastLine": 127,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "memberSHA256": "6769d652b4178463ed74ac4848a851abe5e457ee0623eb56f331d77c1e1863b9",
+      "signed": false,
+      "value": 1,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_COMMON_H"
+      ],
+      "declaration": "#define ISTRIP\t0x020\t\t\t/* Strip 8th bit off characters */",
+      "firstLine": 14,
+      "id": "ISTRIP",
+      "lastLine": 14,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits-common.h",
+      "memberSHA256": "b022fb7a77f70ad67237b4f2091d17e0189ea7cc6c7d6632c1030326f887949c",
+      "signed": false,
+      "value": 32,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "declaration": "#define IXON\t0x0400",
+      "firstLine": 62,
+      "id": "IXON",
+      "lastLine": 62,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "memberSHA256": "6769d652b4178463ed74ac4848a851abe5e457ee0623eb56f331d77c1e1863b9",
+      "signed": false,
+      "value": 1024,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_REBOOT_H"
+      ],
+      "declaration": "#define\tLINUX_REBOOT_CMD_POWER_OFF\t0x4321FEDC",
+      "firstLine": 33,
+      "id": "LINUX_REBOOT_CMD_POWER_OFF",
+      "lastLine": 33,
+      "memberPath": "linux-6.8/include/uapi/linux/reboot.h",
+      "memberSHA256": "24a1a120fe399f45d5278a4fdbea7c26fb22023daef1fed5ea5c9c1e6c8fb223",
+      "signed": false,
+      "value": 1126301404,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_REBOOT_H"
+      ],
+      "declaration": "#define\tLINUX_REBOOT_MAGIC1\t0xfee1dead",
+      "firstLine": 9,
+      "id": "LINUX_REBOOT_MAGIC1",
+      "lastLine": 9,
+      "memberPath": "linux-6.8/include/uapi/linux/reboot.h",
+      "memberSHA256": "24a1a120fe399f45d5278a4fdbea7c26fb22023daef1fed5ea5c9c1e6c8fb223",
+      "signed": false,
+      "value": 4276215469,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_REBOOT_H"
+      ],
+      "declaration": "#define\tLINUX_REBOOT_MAGIC2\t672274793",
+      "firstLine": 10,
+      "id": "LINUX_REBOOT_MAGIC2",
+      "lastLine": 10,
+      "memberPath": "linux-6.8/include/uapi/linux/reboot.h",
+      "memberSHA256": "24a1a120fe399f45d5278a4fdbea7c26fb22023daef1fed5ea5c9c1e6c8fb223",
+      "signed": true,
+      "value": 672274793,
       "width": 32
     },
     {
@@ -1519,6 +1773,20 @@
     },
     {
       "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_COMMON_H"
+      ],
+      "declaration": "#define OPOST\t0x01\t\t\t/* Perform output processing */",
+      "firstLine": 21,
+      "id": "OPOST",
+      "lastLine": 21,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits-common.h",
+      "memberSHA256": "b022fb7a77f70ad67237b4f2091d17e0189ea7cc6c7d6632c1030326f887949c",
+      "signed": false,
+      "value": 1,
+      "width": 32
+    },
+    {
+      "conditions": [
         "#ifndef _ASM_GENERIC_FCNTL_H"
       ],
       "declaration": "#define O_ACCMODE\t00000003",
@@ -1588,6 +1856,21 @@
       "memberSHA256": "0908276bc4c3da9314d4986bd07c19f9ce8f403f602d40a8be0599249db95515",
       "signed": true,
       "value": 128,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _ASM_GENERIC_FCNTL_H",
+        "#ifndef O_NOCTTY"
+      ],
+      "declaration": "#define O_NOCTTY\t00000400\t/* not fcntl */",
+      "firstLine": 30,
+      "id": "O_NOCTTY",
+      "lastLine": 30,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/fcntl.h",
+      "memberSHA256": "0908276bc4c3da9314d4986bd07c19f9ce8f403f602d40a8be0599249db95515",
+      "signed": true,
+      "value": 256,
       "width": 32
     },
     {
@@ -1674,6 +1957,34 @@
       "memberSHA256": "0908276bc4c3da9314d4986bd07c19f9ce8f403f602d40a8be0599249db95515",
       "signed": true,
       "value": 1,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "declaration": "#define PARENB\t\t0x00000100",
+      "firstLine": 103,
+      "id": "PARENB",
+      "lastLine": 103,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "memberSHA256": "6769d652b4178463ed74ac4848a851abe5e457ee0623eb56f331d77c1e1863b9",
+      "signed": false,
+      "value": 256,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_COMMON_H"
+      ],
+      "declaration": "#define PARMRK\t0x008\t\t\t/* Mark parity and framing errors */",
+      "firstLine": 12,
+      "id": "PARMRK",
+      "lastLine": 12,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits-common.h",
+      "memberSHA256": "b022fb7a77f70ad67237b4f2091d17e0189ea7cc6c7d6632c1030326f887949c",
+      "signed": false,
+      "value": 8,
       "width": 32
     },
     {
@@ -2187,6 +2498,20 @@
     },
     {
       "conditions": [
+        "#ifndef _LINUX_SOCKIOS_H"
+      ],
+      "declaration": "#define SIOCSIFFLAGS\t0x8914\t\t/* set flags\t\t\t*/",
+      "firstLine": 61,
+      "id": "SIOCSIFFLAGS",
+      "lastLine": 61,
+      "memberPath": "linux-6.8/include/uapi/linux/sockios.h",
+      "memberSHA256": "69c8cd1427d631cd4950536c189ef4737fd9b6dd6c3833c628551dea55f6b240",
+      "signed": false,
+      "value": 35092,
+      "width": 32
+    },
+    {
+      "conditions": [
         "#ifndef _LINUX_NET_H",
         "#ifndef ARCH_HAS_SOCKET_TYPES"
       ],
@@ -2376,6 +2701,20 @@
     },
     {
       "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "declaration": "#define\tTCSAFLUSH\t2",
+      "firstLine": 147,
+      "id": "TCSAFLUSH",
+      "lastLine": 147,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "memberSHA256": "6769d652b4178463ed74ac4848a851abe5e457ee0623eb56f331d77c1e1863b9",
+      "signed": true,
+      "value": 2,
+      "width": 32
+    },
+    {
+      "conditions": [
         "#ifndef _UAPI_VM_SOCKETS_H"
       ],
       "declaration": "#define VMADDR_CID_HOST 2",
@@ -2386,6 +2725,34 @@
       "memberSHA256": "e8153fea6dbd275937f670a63e8b7d2ef3070e9a553687f04d19f00a1c569b91",
       "signed": true,
       "value": 2,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "declaration": "#define VMIN\t\t 6",
+      "firstLine": 48,
+      "id": "VMIN",
+      "lastLine": 48,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "memberSHA256": "6769d652b4178463ed74ac4848a851abe5e457ee0623eb56f331d77c1e1863b9",
+      "signed": true,
+      "value": 6,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "declaration": "#define VTIME\t\t 5",
+      "firstLine": 47,
+      "id": "VTIME",
+      "lastLine": 47,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "memberSHA256": "6769d652b4178463ed74ac4848a851abe5e457ee0623eb56f331d77c1e1863b9",
+      "signed": true,
+      "value": 5,
       "width": 32
     },
     {
@@ -2766,6 +3133,18 @@
       "memberSHA256": "2807c5c2e1ad8128b37438f81cf9776b52fb664b48d93e2ea8edb06846eda90d",
       "signed": true,
       "value": 117,
+      "width": 32
+    },
+    {
+      "conditions": [],
+      "declaration": "#define __NR_reboot 142",
+      "firstLine": 392,
+      "id": "__NR_reboot",
+      "lastLine": 392,
+      "memberPath": "linux-6.8/include/uapi/asm-generic/unistd.h",
+      "memberSHA256": "2807c5c2e1ad8128b37438f81cf9776b52fb664b48d93e2ea8edb06846eda90d",
+      "signed": true,
+      "value": 142,
       "width": 32
     },
     {

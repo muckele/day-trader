@@ -650,3 +650,12 @@ extension VMConfigurationTests {
         #expect(throws:Never.self) { try v2.requireNativeComposition() }
     }
 }
+// Stage 2 Task 11 (contract S6, S2-D7 A): the kernel mounts the read-only ext4 root and runs the appliance init as PID 1;
+// boot audit=1 (compA D-2, C10-01) with no audit_backlog_limit=; loglevel=4 keeps only KERN_ERR and more severe.
+extension VMConfigurationTests {
+    @Test func boot_line_exact_with_audit_and_loglevel() throws {
+        #expect(VMConfigurationPlan.bootCommandLine == "console=hvc0 root=/dev/vda ro rootfstype=ext4 init=/opt/acceptance/guest/init.py audit=1 loglevel=4")
+        let c = try ApplianceFixture().verified().inspectionConfiguration()
+        #expect((c.bootLoader as? VZLinuxBootLoader)?.commandLine == "console=hvc0 root=/dev/vda ro rootfstype=ext4 init=/opt/acceptance/guest/init.py audit=1 loglevel=4")
+    }
+}

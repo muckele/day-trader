@@ -2236,6 +2236,277 @@
       "memberPath": "linux-6.8/include/linux/sched/coredump.h",
       "signed": true,
       "width": 32
+    },
+    {
+      "conditions": [],
+      "id": "__NR_reboot",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/unistd.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_REBOOT_H"
+      ],
+      "id": "LINUX_REBOOT_MAGIC1",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/reboot.h",
+      "signed": false,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_REBOOT_H"
+      ],
+      "id": "LINUX_REBOOT_MAGIC2",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/reboot.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_REBOOT_H"
+      ],
+      "id": "LINUX_REBOOT_CMD_POWER_OFF",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/reboot.h",
+      "signed": false,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _LINUX_SOCKIOS_H"
+      ],
+      "id": "SIOCSIFFLAGS",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/sockios.h",
+      "signed": false,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _LINUX_IF_H",
+        "#if __UAPI_DEF_IF_NET_DEVICE_FLAGS_LOWER_UP_DORMANT_ECHO != 0 ||      __UAPI_DEF_IF_NET_DEVICE_FLAGS != 0",
+        "#if __UAPI_DEF_IF_NET_DEVICE_FLAGS"
+      ],
+      "id": "IFF_UP",
+      "kind": "enum",
+      "memberPath": "linux-6.8/include/uapi/linux/if.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _ASM_GENERIC_FCNTL_H",
+        "#ifndef O_NOCTTY"
+      ],
+      "id": "O_NOCTTY",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/fcntl.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "id": "TCSAFLUSH",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_COMMON_H"
+      ],
+      "id": "IGNBRK",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits-common.h",
+      "signed": false,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_COMMON_H"
+      ],
+      "id": "BRKINT",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits-common.h",
+      "signed": false,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_COMMON_H"
+      ],
+      "id": "PARMRK",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits-common.h",
+      "signed": false,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_COMMON_H"
+      ],
+      "id": "ISTRIP",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits-common.h",
+      "signed": false,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_COMMON_H"
+      ],
+      "id": "INLCR",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits-common.h",
+      "signed": false,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_COMMON_H"
+      ],
+      "id": "IGNCR",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits-common.h",
+      "signed": false,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_COMMON_H"
+      ],
+      "id": "ICRNL",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits-common.h",
+      "signed": false,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_COMMON_H"
+      ],
+      "id": "OPOST",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits-common.h",
+      "signed": false,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "id": "IXON",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "signed": false,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "id": "CSIZE",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "signed": false,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "id": "PARENB",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "signed": false,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "id": "CS8",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "signed": false,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "id": "ECHO",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "signed": false,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "id": "ECHONL",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "signed": false,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "id": "ICANON",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "signed": false,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "id": "ISIG",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "signed": false,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "id": "IEXTEN",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "signed": false,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "id": "VMIN",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef __ASM_GENERIC_TERMBITS_H"
+      ],
+      "id": "VTIME",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/asm-generic/termbits.h",
+      "signed": true,
+      "width": 32
     }
   ],
   "version": 1

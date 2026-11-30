@@ -354,8 +354,8 @@
             },
             "tmpfsInodes": {
               "type": "integer",
-              "min": 1024,
-              "max": 65536
+              "min": 4096,
+              "max": 4096
             },
             "aggregateTunnelBytes": {
               "type": "integer",

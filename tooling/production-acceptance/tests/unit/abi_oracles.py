@@ -235,4 +235,31 @@ ORACLES = {
     'AT_EMPTY_PATH': 4096,  # linux-6.8/include/uapi/linux/fcntl.h:106 #define AT_EMPTY_PATH 0x1000 (= 4096); inside #ifndef _UAPI_LINUX_FCNTL_H (:2); no arm64 override
     '__NR_fchmodat2': 452,  # linux-6.8/include/uapi/asm-generic/unistd.h:821 #define __NR_fchmodat2 452; arm64 uapi/asm/unistd.h:25 includes asm-generic/unistd.h; outside conditionals (the #ifdef __ARCH_WANT_MEMFD_SECRET block at :808-811 is closed before it)
     'SUID_DUMP_USER': 1,  # linux-6.8/include/linux/sched/coredump.h:8 #define SUID_DUMP_USER 1 /* Dump as user of process */ (inside #ifndef _LINUX_SCHED_COREDUMP_H (:2); no other definition in uapi/linux/prctl.h)
+    '__NR_reboot': 142,  # linux-6.8/include/uapi/asm-generic/unistd.h:392 #define __NR_reboot 142; arm64 uapi/asm/unistd.h only sets __ARCH_WANT_* and includes asm-generic/unistd.h, no reboot override; outside conditionals
+    'LINUX_REBOOT_MAGIC1': 0xfee1dead,  # linux-6.8/include/uapi/linux/reboot.h:9 #define LINUX_REBOOT_MAGIC1 0xfee1dead (= 4276215469); inside #ifndef _UAPI_LINUX_REBOOT_H (:2); no arm64 override
+    'LINUX_REBOOT_MAGIC2': 672274793,  # linux-6.8/include/uapi/linux/reboot.h:10 #define LINUX_REBOOT_MAGIC2 672274793 (decimal); inside #ifndef _UAPI_LINUX_REBOOT_H (:2)
+    'LINUX_REBOOT_CMD_POWER_OFF': 0x4321fedc,  # linux-6.8/include/uapi/linux/reboot.h:33 #define LINUX_REBOOT_CMD_POWER_OFF 0x4321FEDC (= 1126301404); inside #ifndef _UAPI_LINUX_REBOOT_H (:2)
+    'SIOCSIFFLAGS': 35092,  # linux-6.8/include/uapi/linux/sockios.h:61 #define SIOCSIFFLAGS 0x8914 (= 35092); inside #ifndef _LINUX_SOCKIOS_H (:19); includes asm/sockios.h (:23) which on arm64 is asm-generic/sockios.h, which does not define it
+    'IFF_UP': 1,  # linux-6.8/include/uapi/linux/if.h:85 IFF_UP = 1<<0 in enum net_device_flags (:82) inside #if __UAPI_DEF_IF_NET_DEVICE_FLAGS (:84) within #if ... (:40) within #ifndef _LINUX_IF_H (:20); mirrored by :112 #define IFF_UP IFF_UP under #if __UAPI_DEF_IF_NET_DEVICE_FLAGS (:111); no arm64 override
+    'O_NOCTTY': 256,  # linux-6.8/include/uapi/asm-generic/fcntl.h:30 #define O_NOCTTY 00000400 (octal = 0x100 = 256); inside #ifndef _ASM_GENERIC_FCNTL_H (:2) and #ifndef O_NOCTTY (:29); arm64 uapi/asm/fcntl.h does not define O_NOCTTY and includes asm-generic/fcntl.h, so no override
+    'TCSAFLUSH': 2,  # linux-6.8/include/uapi/asm-generic/termbits.h:147 #define TCSAFLUSH 2; inside #ifndef __ASM_GENERIC_TERMBITS_H (:2); arm64 has no uapi/asm/termbits.h
+    'IGNBRK': 1,  # linux-6.8/include/uapi/asm-generic/termbits-common.h:9 #define IGNBRK 0x001; inside #ifndef __ASM_GENERIC_TERMBITS_COMMON_H (:2)
+    'BRKINT': 2,  # linux-6.8/include/uapi/asm-generic/termbits-common.h:10 #define BRKINT 0x002
+    'PARMRK': 8,  # linux-6.8/include/uapi/asm-generic/termbits-common.h:12 #define PARMRK 0x008
+    'ISTRIP': 32,  # linux-6.8/include/uapi/asm-generic/termbits-common.h:14 #define ISTRIP 0x020 (= 32)
+    'INLCR': 64,  # linux-6.8/include/uapi/asm-generic/termbits-common.h:15 #define INLCR 0x040 (= 64)
+    'IGNCR': 128,  # linux-6.8/include/uapi/asm-generic/termbits-common.h:16 #define IGNCR 0x080 (= 128)
+    'ICRNL': 256,  # linux-6.8/include/uapi/asm-generic/termbits-common.h:17 #define ICRNL 0x100 (= 256)
+    'OPOST': 1,  # linux-6.8/include/uapi/asm-generic/termbits-common.h:21 #define OPOST 0x01
+    'IXON': 1024,  # linux-6.8/include/uapi/asm-generic/termbits.h:62 #define IXON 0x0400 (= 1024); inside #ifndef __ASM_GENERIC_TERMBITS_H (:2)
+    'CSIZE': 48,  # linux-6.8/include/uapi/asm-generic/termbits.h:96 #define CSIZE 0x00000030 (= 48)
+    'PARENB': 256,  # linux-6.8/include/uapi/asm-generic/termbits.h:103 #define PARENB 0x00000100 (= 256)
+    'CS8': 48,  # linux-6.8/include/uapi/asm-generic/termbits.h:100 #define CS8 0x00000030 (= 48)
+    'ECHO': 8,  # linux-6.8/include/uapi/asm-generic/termbits.h:130 #define ECHO 0x00008
+    'ECHONL': 64,  # linux-6.8/include/uapi/asm-generic/termbits.h:133 #define ECHONL 0x00040 (= 64)
+    'ICANON': 2,  # linux-6.8/include/uapi/asm-generic/termbits.h:128 #define ICANON 0x00002
+    'ISIG': 1,  # linux-6.8/include/uapi/asm-generic/termbits.h:127 #define ISIG 0x00001
+    'IEXTEN': 32768,  # linux-6.8/include/uapi/asm-generic/termbits.h:141 #define IEXTEN 0x08000 (= 32768)
+    'VMIN': 6,  # linux-6.8/include/uapi/asm-generic/termbits.h:48 #define VMIN 6 (c_cc index)
+    'VTIME': 5,  # linux-6.8/include/uapi/asm-generic/termbits.h:47 #define VTIME 5 (c_cc index)
 }

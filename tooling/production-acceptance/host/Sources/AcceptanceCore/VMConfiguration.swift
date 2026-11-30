@@ -213,7 +213,9 @@ public struct VMConfigurationPlan: Sendable, Equatable {
     public let manifestDigest:String, cpuCount:Int, memoryBytes:UInt64
     public let readOnlyBase = true, privateSerial = true, socketPort:UInt32 = 4050, hostCID:UInt32 = 2
     public let writableDisks = 0, networkDevices = 0, hostTCPListeners = 0, saveRestore = false
-    static let bootCommandLine = "console=hvc0 root=/dev/vda ro"
+    // Contract S6 (Stage 2 Task 11, S2-D7 A): the kernel mounts the read-only ext4 root and runs the appliance init as
+    // PID 1; boot audit=1 (compA D-2, C10-01) with no audit_backlog_limit=; loglevel=4 keeps KERN_ERR and above only.
+    static let bootCommandLine = "console=hvc0 root=/dev/vda ro rootfstype=ext4 init=/opt/acceptance/guest/init.py audit=1 loglevel=4"
     fileprivate init(manifest:ApplianceManifest) { manifestDigest = manifest.digest; cpuCount = manifest.resources["cpuCount"]!; memoryBytes = UInt64(manifest.resources["memoryBytes"]!) }
     func validateResources() throws {
         guard cpuCount >= VZVirtualMachineConfiguration.minimumAllowedCPUCount, cpuCount <= VZVirtualMachineConfiguration.maximumAllowedCPUCount,
