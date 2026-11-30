@@ -108,6 +108,17 @@ private final class BootstrapActivationFake: BootstrapActivationPort, @unchecked
     }
 }
 
+// Stage 2 Task 13 (S2-R41 M7): BASE's samples, the first SAMPLES of them; every later sample fails.
+private final class FailingAfterClock: BrokerClock, @unchecked Sendable {
+    private let base:any BrokerClock, lock = NSLock(); private var left:Int
+    init(base:any BrokerClock, samples:Int) { self.base = base; left = samples }
+    func sample() throws -> ClockSample {
+        guard lock.withLock({ () -> Bool in defer { left -= 1 }; return left > 0 }) else { throw VMFailure.clock }
+        return try base.sample()
+    }
+    func wait(milliseconds:Int) async throws { try await base.wait(milliseconds:milliseconds) }
+}
+
 // Stage 2 Task 13: the manifest schema's bootstrapComposition record at INDEX of its enums (0: v1, 1: v2), read from
 // the repository's schema file (no digest literal), as bootstrap_entry_test's composition_record does.
 private func schemaCompositionRecord(_ index:Int) throws -> [String:Any] {
@@ -2188,7 +2199,11 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
     // A composition (v2) qualification whose probe and lifecycle port is the serial port over a scripted guest: the
     // full probe epoch, the initial HANDOFF and PROBE_RESULTS, then the supervisor. The current check FAILINGAT (1..15)
     // answers a challenge it was not given.
-    private func supervisedRun(failingAt:Int? = nil) throws -> SupervisedRun {
+    // BEFORESUPERVISION runs on the admitted qualification first; SUPERVISEDPORT replaces the port the supervisor is
+    // given; SUPERVISORCLOCK replaces the supervisor's own clock (the run keeps the test clock).
+    private func supervisedRun(failingAt:Int? = nil, beforeSupervision:((BootstrapQualification) -> Void)? = nil,
+                               supervisedPort:SerialBootstrapPort? = nil,
+                               supervisorClock:((SerialTestClock) -> any BrokerClock)? = nil) throws -> SupervisedRun {
         let run=try BootstrapRunFixture(durationMs:60000).run, originals=runtimeRows()
         let clock=SerialTestClock(monotonic:10,wall:100)
         let guest=ScriptedSerialGuest(clock:clock) { challenge,sequence in
@@ -2206,7 +2221,9 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
         let q=try OfflineVMHost.bootstrapCheck(run:run,composition:composition)
         let anchor=try #require(port.lastGuestRecordAt)
         let stop=GuestStopFake()
-        let supervisor=BootstrapSupervisor(port:port,clock:clock,pause:SerialClockPause(clock:clock),guest:stop)
+        beforeSupervision?(q)
+        let supervisor=BootstrapSupervisor(port:supervisedPort ?? port,clock:supervisorClock?(clock) ?? clock,
+                                           pause:SerialClockPause(clock:clock),guest:stop)
         let result=Result { try supervisor.supervise(qualification:q) }
         return SupervisedRun(supervisor:supervisor,port:port,guest:guest,stop:stop,qualification:q,result:result,anchor:anchor)
     }
@@ -2248,6 +2265,41 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
         #expect(outcome.terminal?.code == "STOPPED" && outcome.terminal?.currentChecks == 7)
         #expect(outcome.guestStop == .poweredOff && r.stop.waits == [PostTerminalStop.boundMs])
         for check in [1,15] { #expect(throws:VMFailure.admissionUnavailable) { try supervise(failingAt:check) } }
+    }
+
+    // S2-R41 M8: a check is counted once its CHALLENGE is written. A qualification already terminal (here stopped
+    // before supervision) refuses the first check before any CHALLENGE: nothing is counted.
+    @Test func a_check_counts_only_once_its_challenge_is_written() throws {
+        let r=try supervisedRun(beforeSupervision:{ _=$0.stopSupervised() })
+        #expect(throws:VMFailure.terminal) { _=try r.result.get() }
+        let outcome=try #require(r.supervisor.outcome)
+        #expect(outcome.currentChecks == 0 && outcome.verified == 0)
+        #expect(r.supervisor.log == [.check(1,atMs:r.anchor + 2000)])
+        #expect(r.guest.hostKinds.filter { $0 == .challenge }.count == 1)   // the initial one only
+    }
+
+    // S2-R41 M9: the supervisor supervises only the qualification's own port.
+    @Test func supervisor_refuses_a_port_that_is_not_the_qualifications() throws {
+        let other=ScriptedSerialGuest(clock:SerialTestClock())
+        let otherPort=try openedSerialPort(other)
+        let r=try supervisedRun(supervisedPort:otherPort)
+        #expect(throws:VMFailure.admissionUnavailable) { _=try r.result.get() }
+        #expect(r.supervisor.log.isEmpty && r.supervisor.outcome?.currentChecks == 0)
+        #expect(!other.hostKinds.contains(.challenge) && !other.hostKinds.contains(.stop))
+        // The refused run still ends in the qualification's terminal decision: its own port was stopped.
+        #expect(r.guest.hostKinds.filter { $0 == .stop }.count == 1 && r.port.terminal?.code == "STOPPED")
+    }
+
+    // S2-R41 M7: a clock failure where the stop is logged is the run's failure, never an instant of 0; the stop still
+    // runs.
+    @Test func a_clock_failure_at_the_supervised_stop_fails_supervision() throws {
+        // The supervisor samples its clock twice per check (30), then once for the stop; the 31st sample fails.
+        let r=try supervisedRun(supervisorClock:{ FailingAfterClock(base:$0,samples:30) })
+        #expect(throws:VMFailure.clock) { _=try r.result.get() }
+        #expect(r.supervisor.log == (1...15).map { SupervisionEvent.check($0,atMs:r.anchor + 2000*$0) })
+        let outcome=try #require(r.supervisor.outcome)
+        #expect(outcome.currentChecks == 15 && outcome.verified == 15)
+        #expect(r.guest.hostKinds.filter { $0 == .stop }.count == 1 && outcome.terminal?.code == "STOPPED")
     }
 
     @Test func every_host_record_arrives_within_the_guest_wait() throws {  // Task 12 C7

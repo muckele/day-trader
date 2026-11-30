@@ -23,6 +23,37 @@ struct SerialClockPause: SupervisionPause {
     func pause(milliseconds:Int) { clock.advance(by:milliseconds) }
 }
 
+// Test-only (S2-R41 M6): the Foundation form of a body value, for JSONSerialization-style assertions. Exact: text with a
+// lone surrogate has no Foundation form and is refused, never truncated.
+struct SerialFoundationUnavailable: Error {}
+extension SerialJSON {
+    func foundation() throws -> Any {
+        switch self {
+        case .null: return NSNull()
+        case .bool(let value): return NSNumber(value:value)
+        case .integer(let value): return NSNumber(value:value)
+        case .text(let value): guard let text = value.string else { throw SerialFoundationUnavailable() }; return text
+        case .array(let items): return try items.map { try $0.foundation() }
+        case .object(let members):
+            var result = [String:Any]()
+            for (key,value) in members {
+                guard let text = key.string else { throw SerialFoundationUnavailable() }
+                result[text] = try value.foundation()
+            }
+            return result
+        }
+    }
+}
+
+// Runs BODY on another thread and returns its value, or nil when it does not finish within SECONDS.
+final class SerialThreadBox<T>: @unchecked Sendable { let lock = NSLock(); var value:T? }
+func onAnotherThread<T>(within seconds:Double, _ body:@escaping @Sendable () -> T) -> T? {
+    let box = SerialThreadBox<T>(), done = DispatchSemaphore(value:0)
+    Thread { let value = body(); box.lock.withLock { box.value = value }; done.signal() }.start()
+    guard done.wait(timeout:.now() + seconds) == .success else { return nil }
+    return box.lock.withLock { box.value }
+}
+
 func serialHex(_ data:Data) -> String { data.map { String(format:"%02x",$0) }.joined() }
 func serialBytes(_ text:String) -> Data {
     var bytes = [UInt8](), index = text.startIndex
@@ -118,6 +149,11 @@ final class ScriptedSerialGuest: SerialIO, @unchecked Sendable {
     var probeResults:((SerialJSON) -> SerialJSON)?, withholdProbeResults = false, afterHandoff:((Int) -> Void)?
     var mutateRequest:((Int,SerialJSON) -> SerialJSON)?
     var handoffOverride:((Int) throws -> (SerialRecordKind,Data))?
+    // TERMINAL's delay after STOP; and a gate: the next readable wait signals ENTERED, then blocks (real time) until
+    // RELEASE is signalled, so the port holds its I/O lock meanwhile.
+    var terminalDelayMs = 0
+    private var readGate:(entered:DispatchSemaphore,release:DispatchSemaphore)?
+    func gateNextRead(entered:DispatchSemaphore, release:DispatchSemaphore) { lock.withLock { readGate = (entered,release) } }
     var handoff:Handoff
     init(clock:SerialTestClock, handoff:Handoff? = nil) {
         self.clock = clock
@@ -191,14 +227,18 @@ final class ScriptedSerialGuest: SerialIO, @unchecked Sendable {
             let checks = max(0,sentHandoffs - 1)
             send(.terminal,terminal?(checks) ?? .record(["cleanupStatus":.string("PROVEN"),"code":.string("STOPPED"),
                 "currentChecks":.integer(checks),"generation":.integer(1),"lostCount":.integer(0),"version":.integer(1)]),
-                afterMs:latencyMs)
-            sendRaw(trailing,afterMs:latencyMs)
+                afterMs:latencyMs + terminalDelayMs)
+            sendRaw(trailing,afterMs:latencyMs + terminalDelayMs)
         default: break
         }
     }
     // SerialIO
     func wait(writable:Bool,timeoutMs:Int) throws -> Bool {
         if writable { return true }
+        if let gate = lock.withLock({ () -> (entered:DispatchSemaphore,release:DispatchSemaphore)? in
+            defer { readGate = nil }; return readGate }) {
+            gate.entered.signal(); gate.release.wait()
+        }
         let next = lock.withLock { inbound.first?.at }, now = clock.now
         if let next, next <= now { return true }
         if let next, next <= now + timeoutMs { clock.advance(to:next); return true }
@@ -532,7 +572,7 @@ final class SerialCountingNonces: BootstrapNonceSource, @unchecked Sendable {
         let initial = try serialVectorInit()
         let reply = try SerialReceiverResponder.answer(ipRequest(row,inventory:initial),row:row,binding:initial.binding.record,
                                                        count:nil,healthy:true,devices:nics == 0 ? noNetworkDevices():oneNetworkDevice())
-        return try #require(reply.foundation as? [String:Any])
+        return try #require(try reply.foundation() as? [String:Any])
     }
 
     @Test func ip_receiver_reply_null_count_only_with_zero_network_devices() throws {
@@ -675,19 +715,62 @@ final class SerialCountingNonces: BootstrapNonceSource, @unchecked Sendable {
         let initial = try issuedChallenge(issuer,at:guest.clock)
         let handoff = try port.capture(ids:BootstrapProbeID.allCases,challenge:initial)
         try issuer.consume(initial,handoffChallenge:initial.value,at:try guest.clock.sample())
-        let drifts = SerialDriftCounter()
-        _ = try port.begin(handoff:handoff,onDrift:{ drifts.hit() })
+        let drifts = SerialDriftCounter(), drifted = DispatchSemaphore(value:0)
+        _ = try port.begin(handoff:handoff,onDrift:{ drifts.hit(); drifted.signal() })
         #expect(receiver.healthy && port.failure == nil && drifts.hits == 0)
-        // The positive control's own payload again, after the epoch.
+        // The positive control's own payload again, after the epoch. The drift is queued, not run in the accept.
         let positive = try #require(try serialVectorInventory().rows.firstIndex { $0.operationId == ReceiverInventory.positiveOperation })
         receiver.handle(stream:PayloadStream(receiverPayload(ScriptedSerialGuest.nonce(positive))))
-        #expect(drifts.hits == 1 && port.failure == .receiverForbidden && receiver.acceptsOutsideWindows == 1)
+        #expect(port.failure == .receiverForbidden && receiver.acceptsOutsideWindows == 1)
+        #expect(drifted.wait(timeout:.now() + 5) == .success)
+        #expect(drifts.hits == 1)
         // The next current check is refused before anything is written.
         let current = try issuer.issue(kind:.current,at:try guest.clock.sample())
         #expect(throws:VMFailure.admissionUnavailable) { _ = try port.capture(ids:BootstrapProbeID.allCases,challenge:current) }
         #expect(guest.hostKinds.filter { $0 == .challenge }.count == 1)
         // The lifecycle begins once.
         #expect(throws:VMFailure.admissionUnavailable) { _ = try port.begin(handoff:handoff,onDrift:{}) }
+    }
+
+    // S2-R41 M1/M2: a forbidden accept arriving on another thread while a capture holds the port's I/O lock returns at
+    // once, its failure is readable at once, and the drift runs (on the port's queue) while the capture still waits.
+    @Test func a_forbidden_accept_on_another_thread_never_waits_for_the_capture() throws {
+        let receiver = Port4050Receiver(), guest = ScriptedSerialGuest(clock:SerialTestClock())
+        let port = try openedSerialPort(guest,receiver:receiver)
+        let issuer = BootstrapChallengeIssuer(nonces:SerialCountingNonces())
+        let initial = try issuedChallenge(issuer,at:guest.clock)
+        let handoff = try port.capture(ids:BootstrapProbeID.allCases,challenge:initial)
+        try issuer.consume(initial,handoffChallenge:initial.value,at:try guest.clock.sample())
+        let drifted = DispatchSemaphore(value:0)
+        _ = try port.begin(handoff:handoff,onDrift:{ drifted.signal() })
+        // The next capture blocks on its read, holding the I/O lock, until released.
+        let entered = DispatchSemaphore(value:0), release = DispatchSemaphore(value:0), captured = DispatchSemaphore(value:0)
+        guest.gateNextRead(entered:entered,release:release)
+        let current = try issuer.issue(kind:.current,at:try guest.clock.sample())
+        Thread { _ = try? port.capture(ids:BootstrapProbeID.allCases,challenge:current); captured.signal() }.start()
+        #expect(entered.wait(timeout:.now() + 5) == .success)
+        let accepted = onAnotherThread(within:2) { () -> Bool in
+            receiver.handle(stream:PayloadStream(receiverPayload(ScriptedSerialGuest.nonce(0)))); return true }
+        #expect(accepted == true)
+        #expect(onAnotherThread(within:2) { port.failure } == .some(.receiverForbidden))
+        #expect(onAnotherThread(within:2) { port.events.count }.map { $0 > 0 } == true)
+        #expect(drifted.wait(timeout:.now() + 2) == .success)
+        #expect(captured.wait(timeout:.now() + 0.1) == .timedOut)   // the capture is still waiting
+        release.signal()
+        #expect(captured.wait(timeout:.now() + 10) == .success)
+    }
+
+    // S2-R41 M10: the guest's stop bound is bound to the guest; the host's allowance is inclusive, and a TERMINAL after
+    // it is UNCERTAIN (the host's end starts at its terminal decision, before the guest's; fail closed).
+    @Test func guest_stop_budget_matches_python_and_a_terminal_after_the_host_end_is_uncertain() throws {
+        let bound = try #require(try serialHostVector()["stopCleanupMs"] as? Int)
+        #expect(bound == SerialBootstrapPort.guestStopCleanupMs && bound == 60000)
+        for (delay,expected) in [(60000,BootstrapStopOutcome.stopped),(60001,.uncertain)] {
+            let guest = ScriptedSerialGuest(clock:SerialTestClock()); guest.terminalDelayMs = delay
+            let (port,_) = try admittedPort(guest)
+            #expect(try port.stopOwned(deadline:60000) == expected,"\(delay)")
+            #expect(port.failure == (expected == .stopped ? nil : .terminalTimeout),"\(delay)")
+        }
     }
 
     @Test func stop_keeps_reading_for_terminal_after_a_missed_current_deadline() throws {  // Task 12 m3

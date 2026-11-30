@@ -1089,6 +1089,12 @@ public final class BootstrapQualification: BootstrapCleanupOwner, @unchecked Sen
         latch()
         return !cleanupUncertain
     }
+    // Stage 2 Task 13 (S2-R41 M9): true only when PORT is this qualification's composition probe and lifecycle port,
+    // so a supervisor can never read another run's port. Read-only.
+    func usesPort(_ port:AnyObject) -> Bool {
+        guard let composition else { return false }
+        return (composition.probe as AnyObject) === port && (composition.lifecycle as AnyObject) === port
+    }
 }
 
 private final class BootstrapPendingAcquisition: BootstrapCleanupOwner, @unchecked Sendable {

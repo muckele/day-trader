@@ -160,20 +160,6 @@ indirect enum SerialJSON: Equatable, Sendable {
         default: throw SerialRecordFailure.recordDenied
         }
     }
-    // The Foundation form, for JSONSerialization consumers.
-    var foundation:Any {
-        switch self {
-        case .null: return NSNull()
-        case .bool(let value): return NSNumber(value:value)
-        case .integer(let value): return NSNumber(value:value)
-        case .text(let value): return value.string ?? String(decoding:value.codePoints.map { UInt8(truncatingIfNeeded:$0) },as:UTF8.self)
-        case .array(let items): return items.map(\.foundation)
-        case .object(let members):
-            var result = [String:Any]()
-            for (key,value) in members { result[key.string ?? ""] = value.foundation }
-            return result
-        }
-    }
 }
 
 // A scanner over a body's bytes following Python's json grammar. It refuses what Python refuses; canonical form is then
@@ -662,26 +648,29 @@ struct ReceiverObservation: Equatable, Sendable {
 final class SerialReceiverResponder: @unchecked Sendable {
     let inventory:ReceiverInventory
     private let binding:SerialJSON, devices:BootstrapDeviceAttestation, receiver:Port4050Receiver
-    private var sequence = 0, openNonce:String?, openWindow:ReceiverWindow?
-    private(set) var log:[ReceiverLogEntry] = []
+    // reply(to:) runs under the port's I/O lock; the log is also read by observers, so it has its own lock.
+    private let lock = NSLock()
+    private var sequence = 0, openNonce:String?, openWindow:ReceiverWindow?, _log:[ReceiverLogEntry] = []
     init(inventory:ReceiverInventory, binding:SerialJSON, devices:BootstrapDeviceAttestation, receiver:Port4050Receiver) {
         self.inventory = inventory; self.binding = binding; self.devices = devices; self.receiver = receiver
     }
+    var log:[ReceiverLogEntry] { lock.withLock { _log } }
     // Every row observed once, BEFORE then AFTER, in catalogue order, and no window left open.
-    var completed:Bool { sequence == 2 * inventory.rows.count && openNonce == nil }
+    var completed:Bool { lock.withLock { sequence == 2 * inventory.rows.count && openNonce == nil } }
 
     // The reply to the guest's next request. Requests come in catalogue order: request n is row (n-1)/2's BEFORE (n
     // odd) or AFTER (n even) with the same nonce, sequence n. A VSOCK row's BEFORE opens its port-4050 window (the
     // positive control's is the positive window) and answers 0; its AFTER closes it and answers the window's count. An
     // IP row is answered from the device attestation.
     func reply(to request:SerialJSON) throws -> SerialJSON {
-        let number = sequence + 1, index = (number - 1) / 2, before = number % 2 == 1
+        let (number,expectedNonce) = lock.withLock { (sequence + 1,openNonce) }
+        let index = (number - 1) / 2, before = number % 2 == 1
         guard index < inventory.rows.count else { throw SerialPortFailure.protocolDenied }
         let row = inventory.rows[index]
         let checked:(nonce:String,sequence:Int,phase:String)
         do { checked = try Self.validate(request,row:row,binding:binding) } catch { throw SerialPortFailure.protocolDenied }
         guard checked.phase == (before ? "BEFORE":"AFTER"), checked.sequence == number,
-              before || checked.nonce == openNonce else { throw SerialPortFailure.protocolDenied }
+              before || checked.nonce == expectedNonce else { throw SerialPortFailure.protocolDenied }
         var count:Int?
         if row.family == "VSOCK" {
             if before {
@@ -690,11 +679,11 @@ final class SerialReceiverResponder: @unchecked Sendable {
                 do { window = try ReceiverWindow(nonce:bytes,positive:row.operationId == ReceiverInventory.positiveOperation) }
                 catch { throw SerialPortFailure.protocolDenied }
                 do { try receiver.open(window:window) } catch { throw SerialPortFailure.receiverForbidden }
-                openWindow = window; count = 0
+                lock.withLock { openWindow = window }; count = 0
             } else {
-                guard let window = openWindow else { throw SerialPortFailure.protocolDenied }
+                guard let window = lock.withLock({ openWindow }) else { throw SerialPortFailure.protocolDenied }
                 do { count = Int(try receiver.close(window)) } catch { throw SerialPortFailure.receiverForbidden }
-                openWindow = nil
+                lock.withLock { openWindow = nil }
             }
         } else {
             guard devices.networkDevices == 0 else { throw SerialPortFailure.networkDevicePresent }
@@ -702,10 +691,12 @@ final class SerialReceiverResponder: @unchecked Sendable {
         let reply:SerialJSON
         do { reply = try Self.answer(request,row:row,binding:binding,count:count,healthy:receiver.healthy,devices:devices) }
         catch { throw SerialPortFailure.protocolDenied }
-        sequence = number; openNonce = before ? checked.nonce : nil
-        log.append(ReceiverLogEntry(index:index,operationId:row.operationId,family:row.family,
-                                    basis:row.family == "VSOCK" ? "COUNTED":"NO_NETWORK_DEVICE",
-                                    phase:checked.phase,sequence:number,count:count))
+        lock.withLock {
+            sequence = number; openNonce = before ? checked.nonce : nil
+            _log.append(ReceiverLogEntry(index:index,operationId:row.operationId,family:row.family,
+                                         basis:row.family == "VSOCK" ? "COUNTED":"NO_NETWORK_DEVICE",
+                                         phase:checked.phase,sequence:number,count:count))
+        }
         return reply
     }
 
@@ -743,12 +734,13 @@ final class SerialReceiverResponder: @unchecked Sendable {
     }
 
     var observations:[ReceiverObservation] {
-        inventory.rows.enumerated().compactMap { index,row in
-            let entries = log.filter { $0.index == index }
-            guard let first = entries.first else { return nil }
+        let entries = log
+        return inventory.rows.enumerated().compactMap { index,row in
+            let rows = entries.filter { $0.index == index }
+            guard let first = rows.first else { return nil }
             return ReceiverObservation(operationId:row.operationId,basis:first.basis,
-                                       before:entries.first { $0.phase == "BEFORE" }?.count,
-                                       after:entries.first { $0.phase == "AFTER" }?.count)
+                                       before:rows.first { $0.phase == "BEFORE" }?.count,
+                                       after:rows.first { $0.phase == "AFTER" }?.count)
         }
     }
 }
@@ -764,27 +756,40 @@ final class SerialReceiverResponder: @unchecked Sendable {
 // - stopOwned sends STOP once and reads TERMINAL within its allowance (the shared 60000 ms cleanup end), discarding a
 //   late HANDOFF or request. After TERMINAL nothing more is read (Task 11 C4), so the kernel's power-off line is never
 //   read, counted or kept.
+// Locks (S2-R41 M1): the I/O lock is held across a whole exchange (a capture, the stop, open). Everything an observer
+// reads, and the failure and drift state, sit under a separate small state lock, so no getter waits behind a capture.
+// Nothing calls out while holding the I/O lock: a forbidden port-4050 delivery is recorded under the state lock, and
+// the drift callback runs on the port's own serial queue.
 final class SerialBootstrapPort: BootstrapProbePort, BootstrapLifecyclePort, BootstrapOwnedLifecycle, @unchecked Sendable {
     static let pollSliceMs = 50
     // The host's wait for READY after the VM starts: a provisional host bound (boot to the bootstrap's READY), to be
-    // measured in Phase 3.
+    // measured in Phase 3 (S2-R43).
     static let readyWaitMs = 60000
     // The guest's wait for each host record (bootstrap_entry _HOST_RECORD_WAIT_MS; Task 12 C7), bound to the guest by
     // the SERIAL_FRAMES vectors. The supervision interval stays below it.
     static let guestHostRecordWaitMs = 10000
+    // The guest's stop bound after STOP (bootstrap_entry _STOP_CLEANUP_MS), bound by the SERIAL_FRAMES vectors. The
+    // host's own 60000 ms cleanup end starts earlier, at its terminal decision, so a guest that uses its whole bound
+    // is judged UNCERTAIN (S7; S2-R41 M10; fail closed).
+    static let guestStopCleanupMs = 60000
     // The bases a PROBE_RESULTS row may carry (confinement_probe BASES; bound by the SERIAL_FRAMES vectors). S2-D17's
     // NO_ROUTE joins only with the owner's Task 23 approval.
     static let probeResultBases:Set<String> = ["AARCH32_EXEC_UNAVAILABLE","HELPER_EXIT","KERNEL_CREDENTIAL_CHECK","KERNEL_ERRNO",
                                                "LIBRARY_RECHECK","OBSERVED","SECCOMP_ARCH_KILL","SECCOMP_KILL"]
 
     private let io:any SerialIO, clock:any BrokerClock, receiver:Port4050Receiver, devices:BootstrapDeviceAttestation
-    private let lock = NSRecursiveLock()
+    private let driftQueue = DispatchQueue(label:"acceptance.serial-port.drift")
+    // Held across an exchange. Guards the I/O state below.
+    private let ioLock = NSLock()
     private var buffer:[UInt8] = []
-    private var readySeen = false, initSent = false, writeBroken = false, stopSent = false, begun = false, terminalSeen = false
-    private var readFailure:SerialPortFailure?, firstFailure:SerialPortFailure?
-    private var responder:SerialReceiverResponder?, handoffs = 0, lastHandoff:Data?, stopResult:BootstrapStopOutcome?
-    private var drift:(@Sendable () -> Void)?
-    private var _events:[SerialEvent] = [], _strayBytes = 0, _lateRecords = 0
+    private var readySeen = false, initSent = false, writeBroken = false, stopSent = false, terminalSeen = false
+    private var readFailure:SerialPortFailure?, stopResult:BootstrapStopOutcome?
+    // Never held across I/O or a call-out. Guards what observers read, and the failure and drift state.
+    private let stateLock = NSLock()
+    private var firstFailure:SerialPortFailure?, begun = false, drift:(@Sendable () -> Void)?
+    private var responder:SerialReceiverResponder?, handoffs = 0, lastHandoff:Data?
+    private var _events:[SerialEvent] = [], _strayBytes = 0, _lateRecords = 0, _challengesWritten = 0
+    private var _bufferedBytes = 0, _noiseLatched = false
     private var _terminal:SerialTerminal?, _probeResults:[ProbeResultRow]?
 
     init(io:any SerialIO, clock:any BrokerClock, receiver:Port4050Receiver, devices:BootstrapDeviceAttestation) {
@@ -792,28 +797,31 @@ final class SerialBootstrapPort: BootstrapProbePort, BootstrapLifecyclePort, Boo
         receiver.onForbidden = { [weak self] in self?.receiverForbidden() }
     }
 
-    // Observations (never a record body).
-    var failure:SerialPortFailure? { lock.withLock { firstFailure } }
-    var events:[SerialEvent] { lock.withLock { _events } }
-    var strayBytes:Int { lock.withLock { _strayBytes } }
+    // Observations (never a record body); none waits for the I/O lock.
+    var failure:SerialPortFailure? { stateLock.withLock { firstFailure } }
+    var events:[SerialEvent] { stateLock.withLock { _events } }
+    var strayBytes:Int { stateLock.withLock { _strayBytes } }
     // Stray bytes still held: zero, since a stray byte is dropped as soon as it is seen.
-    var retainedStrayBytes:Int { lock.withLock { readFailure == .consoleNoise ? buffer.count : 0 } }
-    var bufferedBytes:Int { lock.withLock { buffer.count } }
-    var lateRecords:Int { lock.withLock { _lateRecords } }
-    var terminal:SerialTerminal? { lock.withLock { _terminal } }
-    var probeResults:[ProbeResultRow]? { lock.withLock { _probeResults } }
-    var receiverLog:[ReceiverLogEntry] { lock.withLock { responder?.log ?? [] } }
-    var observations:[ReceiverObservation] { lock.withLock { responder?.observations ?? [] } }
-    var lastGuestRecordAt:Int? { lock.withLock { _events.last { $0.direction == .guest }?.atMs } }
+    var retainedStrayBytes:Int { stateLock.withLock { _noiseLatched ? _bufferedBytes : 0 } }
+    var bufferedBytes:Int { stateLock.withLock { _bufferedBytes } }
+    var lateRecords:Int { stateLock.withLock { _lateRecords } }
+    var terminal:SerialTerminal? { stateLock.withLock { _terminal } }
+    var probeResults:[ProbeResultRow]? { stateLock.withLock { _probeResults } }
+    // CHALLENGE records written, the initial one included (S2-R41 M8: a check counts only once its CHALLENGE is sent).
+    var challengesWritten:Int { stateLock.withLock { _challengesWritten } }
+    var receiverLog:[ReceiverLogEntry] { stateLock.withLock { responder }?.log ?? [] }
+    var observations:[ReceiverObservation] { stateLock.withLock { responder }?.observations ?? [] }
+    var lastGuestRecordAt:Int? { stateLock.withLock { _events.last { $0.direction == .guest }?.atMs } }
 
-    private func record(_ failure:SerialPortFailure) { if firstFailure == nil { firstFailure = failure } }
+    private func record(_ failure:SerialPortFailure) { stateLock.withLock { if firstFailure == nil { firstFailure = failure } } }
+    private func publishBuffer() { let count = buffer.count, noise = readFailure == .consoleNoise; stateLock.withLock { _bufferedBytes = count; _noiseLatched = noise } }
     private func now() throws -> Int {
         guard let sample = try? clock.sample(), sample.monotonic >= 0, sample.monotonic <= SerialJSON.safeInteger
               else { throw SerialPortFailure.clockDenied }
         return sample.monotonic
     }
 
-    // MARK: reading guest records
+    // MARK: reading guest records (under the I/O lock)
 
     private struct Deadline: Error {}
 
@@ -837,11 +845,13 @@ final class SerialBootstrapPort: BootstrapProbePort, BootstrapLifecyclePort, Boo
             // Review Focus 1: a byte that cannot begin a record is console output. It is counted, never kept.
             let prefix = min(buffer.count,SerialRecordCodec.magic.count)
             if !buffer[0..<prefix].elementsEqual(SerialRecordCodec.magic[0..<prefix]) {
-                _strayBytes += buffer.count
+                let stray = buffer.count
+                stateLock.withLock { _strayBytes += stray }
                 for position in buffer.indices { buffer[position] = 0 }
                 buffer.removeAll()
                 throw SerialPortFailure.consoleNoise
             }
+            publishBuffer()
         }
     }
     // The next guest record of a kind in ACCEPT, read by END (host monotonic).
@@ -855,20 +865,21 @@ final class SerialBootstrapPort: BootstrapProbePort, BootstrapLifecyclePort, Boo
             try fill(SerialRecordCodec.headerBytes + length,until:end)
             let body = Data(buffer[SerialRecordCodec.headerBytes...])
             let value = try SerialRecordCodec.body(body)
-            buffer.removeAll()
-            _events.append(SerialEvent(direction:.guest,kind:kind,atMs:try now()))
+            buffer.removeAll(); publishBuffer()
+            let at = try now()
+            stateLock.withLock { _events.append(SerialEvent(direction:.guest,kind:kind,atMs:at)) }
             if kind == .terminal { terminalSeen = true }   // nothing after TERMINAL is ever read (Task 11 C4)
             return (kind,value,body)
         } catch let deadline as Deadline {
             throw deadline
         } catch let failure as SerialPortFailure {
-            readFailure = failure; record(failure); throw failure
+            readFailure = failure; record(failure); publishBuffer(); throw failure
         } catch {
-            readFailure = .recordDenied; record(.recordDenied); throw SerialPortFailure.recordDenied
+            readFailure = .recordDenied; record(.recordDenied); publishBuffer(); throw SerialPortFailure.recordDenied
         }
     }
 
-    // MARK: writing host records
+    // MARK: writing host records (under the I/O lock)
 
     // Contract S7: nothing is written before READY. A whole record is written within 2000 ms, and by LIMIT when it is
     // earlier (a check's deadline, or the stop's allowance), which then fails as LIMITED; a failed write ends every
@@ -901,7 +912,11 @@ final class SerialBootstrapPort: BootstrapProbePort, BootstrapLifecyclePort, Boo
         } catch {
             writeBroken = true; throw SerialPortFailure.transportFailed
         }
-        _events.append(SerialEvent(direction:.host,kind:kind,atMs:try now()))
+        let at = try now()
+        stateLock.withLock {
+            _events.append(SerialEvent(direction:.host,kind:kind,atMs:at))
+            if kind == .challenge { _challengesWritten += 1 }
+        }
     }
 
     // MARK: READY and INIT
@@ -909,16 +924,17 @@ final class SerialBootstrapPort: BootstrapProbePort, BootstrapLifecyclePort, Boo
     // Wait for READY ({version:1}, the guest's first record) within READYWITHINMS, then send INIT. Before READY the
     // port writes nothing; any other first record, console output or silence ends the run.
     func open(initial:BootstrapInit, readyWithinMs:Int = SerialBootstrapPort.readyWaitMs) throws {
-        try lock.withLock {
+        try ioLock.withLock {
             do {
-                guard !readySeen, !initSent, firstFailure == nil, readyWithinMs > 0 else { throw SerialPortFailure.protocolDenied }
+                guard !readySeen, !initSent, failure == nil, readyWithinMs > 0 else { throw SerialPortFailure.protocolDenied }
                 let end = try now() + readyWithinMs
                 let value:SerialJSON
                 do { value = try readGuestRecord(until:end,accept:[.ready]).1 } catch is Deadline { throw SerialPortFailure.readyTimeout }
                 guard value == .record(["version":.integer(1)]) else { throw SerialPortFailure.recordDenied }
                 readySeen = true
-                responder = SerialReceiverResponder(inventory:initial.inventory,binding:initial.binding.record,
-                                                    devices:devices,receiver:receiver)
+                let created = SerialReceiverResponder(inventory:initial.inventory,binding:initial.binding.record,
+                                                      devices:devices,receiver:receiver)
+                stateLock.withLock { responder = created }
                 try writeRecord(.hostInit,body:initial.serialBody)
                 initSent = true
             } catch let failure as SerialPortFailure {
@@ -930,16 +946,17 @@ final class SerialBootstrapPort: BootstrapProbePort, BootstrapLifecyclePort, Boo
     // MARK: BootstrapProbePort
 
     func capture(ids:[BootstrapProbeID], challenge:BootstrapChallenge?) throws -> Data {
-        try lock.withLock {
+        try ioLock.withLock {
             do { return try captureLocked(ids:ids,challenge:challenge) }
             catch let failure as SerialPortFailure { record(failure); throw VMFailure.admissionUnavailable }
             catch { record(.protocolDenied); throw VMFailure.admissionUnavailable }
         }
     }
     private func captureLocked(ids:[BootstrapProbeID], challenge:BootstrapChallenge?) throws -> Data {
-        guard ids == BootstrapProbeID.allCases, let challenge, let responder, initSent, firstFailure == nil,
+        let (responder,captured) = stateLock.withLock { (self.responder,handoffs) }
+        guard ids == BootstrapProbeID.allCases, let challenge, let responder, initSent, failure == nil,
               !terminalSeen, !stopSent else { throw SerialPortFailure.protocolDenied }
-        let initial = handoffs == 0
+        let initial = captured == 0
         guard challenge.kind == (initial ? .initial : .current) else { throw SerialPortFailure.protocolDenied }
         let end = challenge.deadlineMonotonic
         let body = try SerialJSON.record(["challenge":.string(challenge.value),"version":.integer(1)]).canonical()
@@ -955,9 +972,12 @@ final class SerialBootstrapPort: BootstrapProbePort, BootstrapLifecyclePort, Boo
                 guard receiver.healthy else { throw SerialPortFailure.receiverForbidden }
             case .terminal:
                 // An autonomous TERMINAL: kept (diagnostics), and the run ends; nothing after it is read.
-                do { _terminal = try SerialTerminal.parse(next.1) } catch { throw SerialPortFailure.recordDenied }
+                let parsed:SerialTerminal
+                do { parsed = try SerialTerminal.parse(next.1) } catch { throw SerialPortFailure.recordDenied }
+                stateLock.withLock { _terminal = parsed }
                 throw SerialPortFailure.guestTerminal
             case .handoff:
+                var rows:[ProbeResultRow]?
                 if initial {
                     // The probe epoch ran every row, BEFORE and AFTER, and port 4050's epoch now ends (S8).
                     guard responder.completed else { throw SerialPortFailure.protocolDenied }
@@ -967,11 +987,14 @@ final class SerialBootstrapPort: BootstrapProbePort, BootstrapLifecyclePort, Boo
                     let results:SerialJSON
                     do { results = try readGuestRecord(until:end,accept:[.probeResults]).1 }
                     catch is Deadline { throw SerialPortFailure.challengeExpired }
-                    do { _probeResults = try ProbeResultRow.rows(results,inventory:responder.inventory) }
+                    do { rows = try ProbeResultRow.rows(results,inventory:responder.inventory) }
                     catch { throw SerialPortFailure.recordDenied }
                 }
                 guard receiver.healthy else { throw SerialPortFailure.receiverForbidden }
-                handoffs += 1; lastHandoff = next.2
+                stateLock.withLock {
+                    if let rows { _probeResults = rows }
+                    handoffs += 1; lastHandoff = next.2
+                }
                 return next.2
             default:
                 throw SerialPortFailure.recordDenied
@@ -984,45 +1007,53 @@ final class SerialBootstrapPort: BootstrapProbePort, BootstrapLifecyclePort, Boo
     // The host adopts the HANDOFF this port just returned; the lifecycle is this port. A port-4050 delivery after
     // the epoch is then drift.
     func begin(handoff:Data, onDrift:@escaping @Sendable () -> Void) throws -> any BootstrapOwnedLifecycle {
-        try lock.withLock {
-            guard handoffs == 1, !begun, lastHandoff == handoff, _probeResults != nil, firstFailure == nil, !terminalSeen
+        try stateLock.withLock {
+            guard handoffs == 1, !begun, lastHandoff == handoff, _probeResults != nil, firstFailure == nil, _terminal == nil
                   else { throw VMFailure.admissionUnavailable }
             begun = true; drift = onDrift
         }
         return self
     }
+    // Called by the receiver, from whatever thread delivered the accept: recorded under the state lock only, and the
+    // drift callback is queued, never run here (S2-R41 M1).
     private func receiverForbidden() {
-        let callback = lock.withLock { () -> (@Sendable () -> Void)? in record(.receiverForbidden); return begun ? drift : nil }
-        callback?()
+        let callback = stateLock.withLock { () -> (@Sendable () -> Void)? in
+            if firstFailure == nil { firstFailure = .receiverForbidden }
+            return begun ? drift : nil
+        }
+        if let callback { driftQueue.async { callback() } }
     }
 
     // STOP once, then TERMINAL within DEADLINE ms (the cleanup allowance). Contract S7/S13 (Task 12 m3): TERMINAL
     // follows the guest's bounded stop, and after a missed current deadline the late HANDOFF (or an unanswered request)
     // is read and discarded so the TERMINAL's code is still kept, for diagnostics only. .stopped only for a well-formed
-    // TERMINAL with cleanupStatus PROVEN.
+    // TERMINAL with cleanupStatus PROVEN. Without a host clock nothing can be sent or read: the stop is uncertain.
     func stopOwned(deadline:Int) throws -> BootstrapStopOutcome {
-        lock.withLock {
+        ioLock.withLock {
             if let stopResult { return stopResult }
             if initSent, !terminalSeen {
-                let start = (try? now()) ?? 0, end = start + max(0,deadline)
-                if !stopSent {
-                    stopSent = true
-                    do { try writeRecord(.stop,body:try SerialJSON.record(["version":.integer(1)]).canonical(),until:end,
-                                         limited:.terminalTimeout) }
-                    catch let failure as SerialPortFailure { record(failure) } catch { record(.transportFailed) }
-                }
-                while readFailure == nil, !terminalSeen {
-                    do {
-                        let next = try readGuestRecord(until:end,accept:[.receiverRequest,.handoff,.probeResults,.terminal])
-                        if next.0 == .terminal {
-                            do { _terminal = try SerialTerminal.parse(next.1) } catch { record(.recordDenied) }
-                        } else { _lateRecords += 1 }
-                    } catch is Deadline {
-                        record(.terminalTimeout); break
-                    } catch { break }
-                }
+                if let start = try? now() {
+                    let end = start + max(0,deadline)
+                    if !stopSent {
+                        stopSent = true
+                        do { try writeRecord(.stop,body:try SerialJSON.record(["version":.integer(1)]).canonical(),until:end,
+                                             limited:.terminalTimeout) }
+                        catch let failure as SerialPortFailure { record(failure) } catch { record(.transportFailed) }
+                    }
+                    while readFailure == nil, !terminalSeen {
+                        do {
+                            let next = try readGuestRecord(until:end,accept:[.receiverRequest,.handoff,.probeResults,.terminal])
+                            if next.0 == .terminal {
+                                do { let parsed = try SerialTerminal.parse(next.1); stateLock.withLock { _terminal = parsed } }
+                                catch { record(.recordDenied) }
+                            } else { stateLock.withLock { _lateRecords += 1 } }
+                        } catch is Deadline {
+                            record(.terminalTimeout); break
+                        } catch { break }
+                    }
+                } else { record(.clockDenied) }
             }
-            let result:BootstrapStopOutcome = _terminal?.cleanupStatus == "PROVEN" ? .stopped : .uncertain
+            let result:BootstrapStopOutcome = terminal?.cleanupStatus == "PROVEN" ? .stopped : .uncertain
             stopResult = result
             return result
         }
@@ -1099,9 +1130,14 @@ final class BootstrapSupervisor: @unchecked Sendable {
             guard !started else { throw VMFailure.terminal }
             started = true
         }
-        var issued = 0, verified = 0, failure:(any Error)?
+        // A check counts as issued only once its CHALLENGE was written (S2-R41 M8): the receipt's
+        // verified == currentChecks == 15 then means fifteen challenges sent and fifteen answers verified.
+        let challengesBefore = port.challengesWritten
+        var verified = 0, failure:(any Error)?
         do {
             guard schedule.valid else { throw VMFailure.admissionUnavailable }
+            // S2-R41 M9: the port supervised is the qualification's own probe and lifecycle port.
+            guard qualification.usesPort(port) else { throw VMFailure.admissionUnavailable }
             let anchor = try port.lastGuestRecordAt ?? monotonic()
             for check in 1...schedule.checks {
                 let target = anchor + check * schedule.intervalMs
@@ -1109,18 +1145,17 @@ final class BootstrapSupervisor: @unchecked Sendable {
                 if now < target { pause.pause(milliseconds:target - now) }
                 let at = try monotonic()
                 lock.withLock { _log.append(.check(check,atMs:at)) }
-                issued += 1
                 _ = try qualification.requireBrowserAdmission()
                 verified += 1
             }
-        } catch { failure = error }
-        if failure == nil {
-            let at = (try? monotonic()) ?? 0
+            // S2-R41 M7: a clock failure here is the run's failure, never an instant of 0.
+            let at = try monotonic()
             lock.withLock { _log.append(.stop(atMs:at)) }
-        }
+        } catch { failure = error }
         // Every path ends in the qualification's terminal decision. After a failed check it has already latched (the
         // port's STOP and TERMINAL ran then); latching again starts nothing new and reports the same cleanup state.
         let proven = qualification.stopSupervised()
+        let issued = port.challengesWritten - challengesBefore
         let result = SupervisionOutcome(currentChecks:issued,verified:verified,windowMs:schedule.windowMs,
                                         terminal:port.terminal,cleanupProven:proven,guestStop:PostTerminalStop.finish(guest))
         lock.withLock { _outcome = result }

@@ -78,7 +78,8 @@ private func serialConsole(uid:UInt32) throws -> (input:OwnedVMChannel,output:Ow
             #expect(receiver.healthy == healthy && receiver.positiveAccepts == positive && receiver.acceptsTotal == accepts.count)
             #expect(receiver.acceptsOutsideWindows == 0)
         }
-        // A short or long payload is not a match.
+        // A short, wrong or empty payload is not a match. (A longer one whose first 19 bytes match does count: the read
+        // stops at 19 bytes, contract S8; see receiver_reads_at_most_19_bytes_and_closes_every_stream.)
         for payload in [Data("BC1".utf8) + n.prefix(15),Data("BC2".utf8) + n,Data()] {
             let receiver = Port4050Receiver(), window = try ReceiverWindow(nonce:n,positive:true)
             try receiver.open(window:window); receiver.handle(stream:PayloadStream(payload))
@@ -114,13 +115,63 @@ private func serialConsole(uid:UInt32) throws -> (input:OwnedVMChannel,output:Ow
         try receiver.open(window:window)
         let long = PayloadStream(receiverPayload(n) + Data(repeating:0x41,count:40),chunk:7)
         receiver.handle(stream:long)
-        // Each read asks only for what is still missing of the 19 bytes, and nothing after them is read.
+        // Each read asks only for what is still missing of the 19 bytes, and nothing after them is read: this 59-byte
+        // stream whose first 19 bytes match counts as the delivery (the S8 limit of the 19-byte cap).
         #expect(long.requested == [19,12,5])
         #expect(long.closed == 1)
         #expect(try receiver.close(window) == 1)
         let outside = PayloadStream(receiverPayload(n))
         receiver.handle(stream:outside)
         #expect(outside.closed == 1 && outside.requested.isEmpty)
+    }
+
+    // MARK: accept, then read (ruling S2-R40): attribution in the accept delegate, the read off its queue
+
+    @Test func a_read_completing_on_another_thread_after_close_began_waiting_is_counted() throws {
+        let n = nonce(11), receiver = Port4050Receiver(), window = try ReceiverWindow(nonce:n,positive:true)
+        try receiver.open(window:window)
+        let stream = BlockingStream(receiverPayload(n))
+        let attribution = receiver.accept(stream:stream)   // non-blocking: in the delegate
+        #expect(attribution.attributed && receiver.acceptsTotal == 1)
+        let read = DispatchSemaphore(value:0)
+        Thread { receiver.read(attribution); read.signal() }.start()
+        #expect(stream.entered.wait(timeout:.now() + 5) == .success)
+        let result = CloseResult(), closed = DispatchSemaphore(value:0)
+        Thread { result.set(try? receiver.close(window)); closed.signal() }.start()
+        #expect(closed.wait(timeout:.now() + 0.3) == .timedOut)   // close waits for the in-flight read
+        stream.release.signal()
+        #expect(closed.wait(timeout:.now() + 5) == .success && read.wait(timeout:.now() + 5) == .success)
+        #expect(result.get() == 1 && receiver.healthy && receiver.positiveAccepts == 1 && stream.closed == 1)
+    }
+
+    @Test func an_attribution_after_close_is_forbidden() throws {
+        let n = nonce(12), receiver = Port4050Receiver(), window = try ReceiverWindow(nonce:n,positive:true)
+        try receiver.open(window:window)
+        #expect(try receiver.close(window) == 0 && receiver.healthy)
+        let stream = BlockingStream(receiverPayload(n))
+        let attribution = receiver.accept(stream:stream)   // the guest's accept arrives after the AFTER closed the window
+        #expect(!attribution.attributed && stream.closed == 1)
+        #expect(!receiver.healthy && receiver.acceptsOutsideWindows == 1 && receiver.acceptsTotal == 1)
+        receiver.read(attribution)   // nothing to read: it was closed unread
+        #expect(receiver.positiveAccepts == 0)
+    }
+
+    @Test func close_times_out_with_a_read_in_flight_and_forbids() throws {
+        let n = nonce(13), receiver = Port4050Receiver(), window = try ReceiverWindow(nonce:n,positive:true)
+        try receiver.open(window:window)
+        let stream = BlockingStream(receiverPayload(n))
+        let attribution = receiver.accept(stream:stream)
+        let read = DispatchSemaphore(value:0)
+        Thread { receiver.read(attribution); read.signal() }.start()
+        #expect(stream.entered.wait(timeout:.now() + 5) == .success)
+        let start = ContinuousClock.now
+        let count = try receiver.close(window)
+        let elapsed = start.duration(to:.now)
+        #expect(elapsed >= .milliseconds(Port4050Receiver.closeWaitMs) && elapsed < .milliseconds(Port4050Receiver.closeWaitMs + 1500))
+        #expect(count == 0 && !receiver.healthy)
+        stream.release.signal()   // the late read completes: still forbidden, never counted
+        #expect(read.wait(timeout:.now() + 5) == .success)
+        #expect(receiver.positiveAccepts == 0 && !receiver.healthy)
     }
 
     // MARK: inert broker channels (Q12, scan X21, X31)
@@ -201,6 +252,23 @@ private func serialConsole(uid:UInt32) throws -> (input:OwnedVMChannel,output:Ow
     }
 }
 
+// A port-4050 stream whose first read signals ENTERED and then blocks (real time) until RELEASE.
+private final class BlockingStream: ReceiverStream, @unchecked Sendable {
+    let entered = DispatchSemaphore(value:0), release = DispatchSemaphore(value:0)
+    private let lock = NSLock(); private var remaining:[UInt8], blocked = false, _closed = 0
+    var closed:Int { lock.withLock { _closed } }
+    init(_ payload:Data) { remaining = Array(payload) }
+    func read(max:Int, deadline:ContinuousClock.Instant) throws -> Data {
+        if !lock.withLock({ defer { blocked = true }; return blocked }) { entered.signal(); release.wait() }
+        return lock.withLock { let count = min(max,remaining.count); defer { remaining.removeFirst(count) }; return Data(remaining[0..<count]) }
+    }
+    func close() { lock.withLock { _closed += 1 } }
+}
+private final class CloseResult: @unchecked Sendable {
+    private let lock = NSLock(); private var value:UInt8?
+    func set(_ next:UInt8?) { lock.withLock { value = next } }
+    func get() -> UInt8? { lock.withLock { value } }
+}
 private final class ForbiddenCounter: @unchecked Sendable {
     private let lock = NSLock(); private var count = 0
     func hit() { lock.withLock { count += 1 } }
