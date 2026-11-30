@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
+import sys
 import tarfile
 import tempfile
 from typing import Mapping, Protocol
@@ -593,6 +594,103 @@ def verify_installed_members(members,population_owner,base_identity) -> Installe
     members.recheck(); population_owner.base.recheck_safe()
     for _,source in population_owner.installed: source.recheck_safe()
     return InstalledExecutableInventory(members,population_owner,canonical,_token=_INVENTORY_TOKEN)
+
+
+# Stage 2 Task 14a (contract S7, S14; scan X18; rulings S2-R46, S2-R50, S2-R51): the three sidecars `finalize` writes
+# beside the manifest (the manifest's directory, which is also the verifier's --artifacts), and the read-back record of
+# construction step 9. The Swift host reads them (host/Sources/AcceptanceCore/NativeSidecars.swift); one shared vector
+# binds both sides (tests/unit/appliance_test.py test_native_sidecars_export, NATIVE_SIDECARS_EXCHANGE). Each is the
+# canonical JSON of the manifest rule (sorted keys, compact, ASCII). Task 18's finalize and build step 9 call these.
+SIDECAR_NAMES=('executable-members.json','receiver-catalogue.json','runtime-identity.json')
+READBACK_RECORD='readback.json'
+# A read-back file lies in the read-back directory under its installed path's last component (seven distinct names).
+READBACK_NAMES={path:PurePosixPath(path).name for _,_,path in EXECUTABLE_MAPPING}
+if len(set(READBACK_NAMES.values())) != len(EXECUTABLE_MAPPING): raise ValueError('READBACK_NAMES')
+_PROBE_CATALOGUE=Path(__file__).resolve().parents[1]/'tests/guest/confinement_probe.py'
+_HEX64=re.compile('[0-9a-f]{64}')
+_NO_SAMPLE_DIGEST='0'*64   # probe_fixtures NO_SAMPLE_DIGEST: never a sample's digest
+
+
+def _sidecar(value):
+    return json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')
+
+
+def _native_manifest(manifest):
+    """MANIFEST decoded and re-checked: a COMPLETE v2 appliance manifest of a native assembly whose composition record is
+    version 2. A v1 composition never runs natively (scan X26)."""
+    manifest=decode_appliance(canonical_manifest(manifest))
+    if manifest['manifestVersion']!=2 or manifest['payloadState']!='COMPLETE': _fail('INVALID_MANIFEST')
+    if manifest['provenance']['assemblyMode']!='NATIVE_ARM64_LINUX': _fail('SYNTHETIC_ONLY')
+    if manifest['policy']['bootstrapComposition']['version']!=2: _fail('POLICY')
+    return manifest
+
+
+def executable_members_sidecar(members, manifest) -> bytes:
+    """executable-members.json (scan X18): {version:1, manifestDigest, inputsDigest, baseIdentity, members}, the seven
+    rows {componentId, artifactSHA256, memberPath, memberSHA256, sizeBytes, installedPath} in EXECUTABLE_MAPPING order,
+    derived on the Mac from the verified input archives (derive_executable_members)."""
+    if type(members) is not ValidatedExecutableMembers: _fail('UNAUTHORIZED_INPUT')
+    manifest=_native_manifest(manifest); members.recheck()
+    if manifest['inputsDigest']!=_sha(members.inputs.canonical): _fail('IDENTITY_MISMATCH')
+    components={item['id']:item for item in manifest['components']}
+    rows=members.rows
+    if [(row['componentId'],row['memberPath'],row['installedPath']) for row in rows]!=list(EXECUTABLE_MAPPING): _fail('ARTIFACT_MISMATCH')
+    if any(row['artifactSHA256']!=components[row['componentId']]['sha256'] for row in rows): _fail('ARTIFACT_MISMATCH')
+    return _sidecar({'version':1,'manifestDigest':manifest_digest(manifest),'inputsDigest':manifest['inputsDigest'],
+                     'baseIdentity':manifest['outputs'][0],'members':rows})
+
+
+def _probe_catalogue():
+    """tests/guest/confinement_probe.py, loaded by path under its own module name (as the gate verifier loads it). Only
+    PROBES and HELPER_SAMPLES are read; the module body only binds constants, classes and functions."""
+    name='_appliance_receiver_catalogue'
+    if name not in sys.modules:
+        spec=importlib.util.spec_from_file_location(name,_PROBE_CATALOGUE)
+        module=importlib.util.module_from_spec(spec); sys.modules[name]=module
+        try: spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name,None); raise
+    return sys.modules[name]
+
+
+def receiver_catalogue_sidecar(manifest, sample_digests) -> bytes:
+    """receiver-catalogue.json (ruling S2-R46, field names those of the host's ReceiverCatalogueEntry): {version:1,
+    manifestDigest, catalogue, sampleDigests}. The catalogue is the probe catalogue's 94 rows {probeId, operationId,
+    helperSample} in its order (PROBES, then each case's operations), helperSample the operation's HELPER_SAMPLES id or
+    null; sampleDigests maps exactly the 16 helper samples to their artifacts' SHA-256. The host derives each row's shape
+    and endpoint itself; the guest's ReceiverInventoryPolicy re-checks INIT's inventory, so a wrong sidecar fails closed."""
+    manifest=_native_manifest(manifest); probe=_probe_catalogue()
+    samples=set(probe.HELPER_SAMPLES.values())
+    if (type(sample_digests) is not dict or set(sample_digests)!=samples
+            or any(type(value) is not str or not _HEX64.fullmatch(value) or value==_NO_SAMPLE_DIGEST
+                   for value in sample_digests.values())): _fail('ARTIFACT_MISMATCH')
+    rows=[{'probeId':name,'operationId':operation,'helperSample':probe.HELPER_SAMPLES.get(operation.partition('.')[2])}
+          for name,case in probe.PROBES.items() for operation in case.operations]
+    return _sidecar({'version':1,'manifestDigest':manifest_digest(manifest),'catalogue':rows,
+                     'sampleDigests':dict(sample_digests)})
+
+
+def runtime_identity_sidecar(manifest, libc_path, libc_sha256, build_epoch_ms) -> bytes:
+    """runtime-identity.json (ruling S2-R51 Q1; contract S7's "finalize's build record" for these fields): {version:1,
+    manifestDigest, libcPath, libcSHA256, buildEpochMs}. INIT's imageSHA256 is the manifest's base output, not here. A
+    wrong value fails closed in the guest: LinuxBindings hashes libc, and a clock below the build epoch is CLOCK_DENIED."""
+    manifest=_native_manifest(manifest)
+    if (type(libc_path) is not str or not libc_path.startswith('/') or len(libc_path)>4096
+            or not all(0x21<=ord(c)<=0x7e for c in libc_path)
+            or type(libc_sha256) is not str or not _HEX64.fullmatch(libc_sha256)
+            or type(build_epoch_ms) is not int or not 1<=build_epoch_ms<=9007199254740991): _fail('INVALID_MANIFEST')
+    return _sidecar({'version':1,'manifestDigest':manifest_digest(manifest),'libcPath':libc_path,
+                     'libcSHA256':libc_sha256,'buildEpochMs':build_epoch_ms})
+
+
+def readback_record(base_sha256, files) -> bytes:
+    """readback.json (contract S14): {baseSHA256, files:{installedPath:{sha256,size}}} for exactly the seven installed
+    programs read back out of the built image (FILES maps each installed path to its non-empty bytes)."""
+    if (type(base_sha256) is not str or not _HEX64.fullmatch(base_sha256) or type(files) is not dict
+            or set(files)!=set(READBACK_NAMES) or any(type(data) is not bytes or not data for data in files.values())):
+        _fail('ARTIFACT_MISMATCH')
+    return _sidecar({'baseSHA256':base_sha256,
+                     'files':{path:{'sha256':_sha(data),'size':len(data)} for path,data in files.items()}})
 
 
 def _cleanup_owned(path, inode):

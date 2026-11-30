@@ -18,6 +18,10 @@ import Foundation
 // - A forbidden delivery is terminal for the run: healthy turns false, requireHealthy throws, and onForbidden is called
 //   once, outside the receiver's lock (the serial port reports it as drift once the run is admitted).
 // - acceptsTotal, positiveAccepts and acceptsOutsideWindows are the receipt's vsock fields (scan X31).
+// - Stage 2 Task 14a (ruling S2-R44, Task 13 re-review N2): an attribution records the receiver that made it. Another
+//   receiver's read(_:) refuses it: it reads, counts and closes nothing of it and is itself forbidden (a run has one
+//   receiver; a foreign attribution is a wiring fault). At close's timeout, an attribution never handed to a reader is
+//   taken back: its stream is closed by the receiver and it is no longer in flight, so a later read of it does nothing.
 
 // One accepted port-4050 connection.
 protocol ReceiverStream {
@@ -34,11 +38,14 @@ struct ReceiverWindow: Equatable, Hashable, Sendable {
 }
 
 // One accept as attributed at the instant it was accepted: the positive window it belongs to, or none (then it was
-// already counted as forbidden and its stream closed). read(_:) consumes it once.
+// already counted as forbidden and its stream closed). Only its own receiver's read(_:) consumes it, once (N2).
 final class ReceiverAttribution: @unchecked Sendable {
     fileprivate let stream:any ReceiverStream, window:ReceiverWindow?
+    fileprivate weak var owner:Port4050Receiver?
     fileprivate var consumed = false
-    fileprivate init(stream:any ReceiverStream, window:ReceiverWindow?) { self.stream = stream; self.window = window }
+    fileprivate init(stream:any ReceiverStream, window:ReceiverWindow?, owner:Port4050Receiver) {
+        self.stream = stream; self.window = window; self.owner = owner
+    }
     var attributed:Bool { window != nil }
 }
 
@@ -54,6 +61,8 @@ final class Port4050Receiver: @unchecked Sendable {
     private let condition = NSCondition()
     private var window:ReceiverWindow?, windowMatches = 0, inFlight = 0, sealed = false, forbidden = false, reported = false
     private var _acceptsTotal = 0, _positiveAccepts = 0, _acceptsOutsideWindows = 0
+    // The open window's attributions not yet taken by a reader (N2).
+    private var unread:[ObjectIdentifier:ReceiverAttribution] = [:]
     private var _onForbidden:(@Sendable () -> Void)?
 
     var acceptsTotal:Int { condition.withLock { _acceptsTotal } }
@@ -74,7 +83,7 @@ final class Port4050Receiver: @unchecked Sendable {
     }
     // The count of accepts in WINDOW whose payload was exactly "BC1" plus its nonce.
     func close(_ closing:ReceiverWindow) throws -> UInt8 {
-        let (count,newlyForbidden) = try condition.withLock { () throws -> (UInt8,Bool) in
+        let (count,newlyForbidden,abandoned) = try condition.withLock { () throws -> (UInt8,Bool,[ReceiverAttribution]) in
             guard window == closing else { throw VMFailure.terminal }
             let end = ContinuousClock.now + .milliseconds(Self.closeWaitMs)
             while inFlight > 0 {
@@ -84,12 +93,18 @@ final class Port4050Receiver: @unchecked Sendable {
                 let slice = min(remaining,.milliseconds(Self.waitSliceMs))
                 _ = condition.wait(until:Date(timeIntervalSinceNow:Double(slice.components.attoseconds) / 1e18 + Double(slice.components.seconds)))
             }
-            var newly = false
-            if inFlight > 0 { newly = markForbidden() }
+            var newly = false, abandoned:[ReceiverAttribution] = []
+            if inFlight > 0 {
+                newly = markForbidden()
+                // N2: an attribution never handed to a reader is taken back; its stream is closed below.
+                abandoned = Array(unread.values); unread.removeAll()
+                for attribution in abandoned { attribution.consumed = true; inFlight -= 1 }
+            }
             let count = UInt8(min(windowMatches,Int(UInt8.max)))
             window = nil; windowMatches = 0
-            return (count,newly)
+            return (count,newly,abandoned)
         }
+        abandoned.forEach { $0.stream.close() }
         if newlyForbidden { notify() }
         return count
     }
@@ -99,18 +114,20 @@ final class Port4050Receiver: @unchecked Sendable {
     // Never blocks: counts the accept and attributes it to the positive window open now. Outside it, the accept is
     // forbidden and its stream closed unread.
     func accept(stream:any ReceiverStream) -> ReceiverAttribution {
-        let current = condition.withLock { () -> ReceiverWindow? in
+        let attribution = condition.withLock { () -> ReceiverAttribution in
             _acceptsTotal += 1
             guard let current = window, current.positive, !sealed else {
                 _acceptsOutsideWindows += 1
-                return nil
+                let refused = ReceiverAttribution(stream:stream,window:nil,owner:self)
+                refused.consumed = true
+                return refused
             }
             inFlight += 1
-            return current
+            let accepted = ReceiverAttribution(stream:stream,window:current,owner:self)
+            unread[ObjectIdentifier(accepted)] = accepted
+            return accepted
         }
-        let attribution = ReceiverAttribution(stream:stream,window:current)
-        if current == nil {
-            attribution.consumed = true
+        if !attribution.attributed {
             stream.close()
             if condition.withLock({ markForbidden() }) { notify() }
         }
@@ -118,10 +135,17 @@ final class Port4050Receiver: @unchecked Sendable {
     }
     // Blocks up to 2000 ms: reads at most 19 bytes of an attributed accept, closes its stream and records the outcome.
     func read(_ attribution:ReceiverAttribution) {
-        let first = condition.withLock { () -> Bool in
+        // nil: another receiver's attribution (N2), refused without touching it.
+        let first = condition.withLock { () -> Bool? in
+            guard attribution.owner === self else { return nil }
             guard !attribution.consumed else { return false }
             attribution.consumed = true
+            unread.removeValue(forKey:ObjectIdentifier(attribution))
             return true
+        }
+        guard let first else {
+            if condition.withLock({ markForbidden() }) { notify() }
+            return
         }
         guard first, let current = attribution.window else { return }
         let stream = attribution.stream

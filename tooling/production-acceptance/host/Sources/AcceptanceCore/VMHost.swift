@@ -660,6 +660,39 @@ enum BootstrapHandoff {
             }
         }
     }
+    // Stage 2 Task 14a (contract S14; ruling S2-R2, scan X2): the native composition's expectation, adopted from its
+    // initial HANDOFF, only after the envelope is canonical, version 2, and its MAC verifies under the run's
+    // topology-admission key. Taken from the HANDOFF: probeEpochDigest, fixtureInventoryDigest, proxyRuntimeId,
+    // eventCheckpoint.sourceIdentity and lostCount, and roleRuntime (the original role rows: a retained canonical copy that
+    // passes validateRoleRuntimeV1 against itself). Fixed by the host: rolePolicyDigest, epoch, generation 1, profile
+    // NETWORKLESS_V1. Nothing else is adopted, and the caller then verifies the same HANDOFF in full against it.
+    static func adoptNativeExpectation(data:Data,capability:Data,rolePolicyDigest:String,epoch:Int) throws -> NativeBootstrapAdoption {
+        do {
+            guard data.count <= maxBytes, capability.count == 32, hex(rolePolicyDigest,count:64),
+                  epoch >= 1, epoch <= 9007199254740991 else { throw VMFailure.admissionUnavailable }
+            let envelope = try object(try JSONSerialization.jsonObject(with:data,options:[]))
+            guard Set(envelope.keys) == ["mac","payload","version"], integer(envelope["version"]) == 2,
+                  try canonical(envelope) == data else { throw VMFailure.admissionUnavailable }
+            let payload = try object(envelope["payload"]), supplied = try string(envelope["mac"])
+            guard hex(supplied,count:64), let suppliedData = Data(hexString:supplied) else { throw VMFailure.admissionUnavailable }
+            let key = try ChannelKeys.derive(capability:capability,label:ChannelKeys.topologyAdmission)  // C3
+            let signed = Data("acceptance:bootstrap-composition:v1\0".utf8) + (try canonical(payload))
+            guard equalMAC(suppliedData,Data(HMAC<SHA256>.authenticationCode(for:signed,using:SymmetricKey(data:key))))
+                  else { throw VMFailure.admissionUnavailable }
+            let composition = try object(payload["composition"]), checkpoint = try object(composition["eventCheckpoint"])
+            let probeEpoch = try string(composition["probeEpochDigest"]), fixture = try string(composition["fixtureInventoryDigest"])
+            let proxy = try string(composition["proxyRuntimeId"]), source = try string(checkpoint["sourceIdentity"])
+            guard hex(probeEpoch,count:64), hex(fixture,count:64), hex(proxy,count:32), hex(source,count:32),
+                  let lostCount = integer(checkpoint["lostCount"]) else { throw VMFailure.admissionUnavailable }
+            let runtime = try canonical(try array(composition["roleRuntime"]))
+            guard runtime.count <= 65536, let retained = try JSONSerialization.jsonObject(with:runtime) as? [[String:Any]]
+                  else { throw VMFailure.admissionUnavailable }
+            try validateRoleRuntimeV1(retained,originals:retained,generation:1)
+            return NativeBootstrapAdoption(expectation:BootstrapCompositionExpectation(rolePolicyDigest:rolePolicyDigest,
+                epoch:epoch,generation:1,probeEpochDigest:probeEpoch,fixtureInventoryDigest:fixture,eventSourceID:source,
+                proxyRuntimeID:proxy,originalRoleRuntime:retained,profile:.networklessV1),lostCount:lostCount)
+        } catch { throw VMFailure.admissionUnavailable }
+    }
     static func verify(data:Data,expectedRunID:String,manifestIdentity:String,configIdentity:String,expiresAt:Int,capability:Data,executables:BootstrapExecutableAuthority,composition:BootstrapCompositionExpectation? = nil,challenge:BootstrapChallenge?) throws -> AdmissionProof {
         do {
             guard executables.manifestIdentity == nil || executables.manifestIdentity == manifestIdentity else { throw VMFailure.admissionUnavailable }
@@ -795,11 +828,31 @@ private final class RunAuthority: @unchecked Sendable {
     }
 }
 
+// Stage 2 Task 14a (contract S14; ruling S2-R2): what admission and an admitted qualification use of their composition, the
+// offline BootstrapCompositionV1 or the NativeBootstrapComposition. Only this file's two compositions conform.
+fileprivate protocol BootstrapAdmissionComposition: BootstrapProbePort, AnyObject, Sendable {
+    var clock:any BrokerClock { get }
+    var executables:BootstrapExecutableAuthority { get }
+    var challenges:BootstrapChallengeIssuer { get }
+    var probePort:any BootstrapProbePort { get }
+    var lifecycle:any BootstrapLifecyclePort & BootstrapOwnedLifecycle { get }
+    // The owners a failed admission stops, in registration order: the event owner, then the lifecycle.
+    var admissionOwners:[any BootstrapOwnedLifecycle] { get }
+    // One admission per composition.
+    func claimAdmission() -> Bool
+    // The expectation the initial HANDOFF is verified against (native: adopted from it, S2-R2).
+    func initialExpectation(handoff:Data) throws -> BootstrapCompositionExpectation
+    // The expectation every later current check requires equality with.
+    func currentExpectation() throws -> BootstrapCompositionExpectation
+    func recheck(_ candidate:RunConfiguration) throws
+    func acceptEvent(_ proof:AdmissionProof) throws
+}
+
 public final class BootstrapQualification: BootstrapCleanupOwner, @unchecked Sendable {
     private let run:RunConfiguration, authority:RunAuthority, clock:any BrokerClock
     private let probe:any BootstrapProbePort
     private let executables:BootstrapExecutableAuthority
-    private let composition:BootstrapCompositionV1?
+    private let composition:(any BootstrapAdmissionComposition)?
     private let lock = NSLock()
     private var proof:AdmissionProof, lastClock:ClockSample, failed = false, activated = false
     private var generation = 0, busy:UUID?, lifecycles:[any BootstrapOwnedLifecycle] = []
@@ -823,7 +876,7 @@ public final class BootstrapQualification: BootstrapCleanupOwner, @unchecked Sen
     private var unresolvedQualifications:[any BootstrapCleanupOwner] = []
     fileprivate init(run:RunConfiguration,authority:RunAuthority,clock:any BrokerClock,probe:any BootstrapProbePort,
          executables:BootstrapExecutableAuthority,proof:AdmissionProof,lastClock:ClockSample,
-         composition:BootstrapCompositionV1? = nil,cleanupBudget:BootstrapCleanupBudget? = nil) {
+         composition:(any BootstrapAdmissionComposition)? = nil,cleanupBudget:BootstrapCleanupBudget? = nil) {
         self.run=run; self.authority=authority; self.clock=clock; self.probe=probe
         self.proof=proof; self.lastClock=lastClock
         self.executables=executables
@@ -951,7 +1004,7 @@ public final class BootstrapQualification: BootstrapCleanupOwner, @unchecked Sen
         let current = try BootstrapHandoff.verify(data:data,expectedRunID:run.binding.runID,
             manifestIdentity:run.appliance.manifest.digest,configIdentity:run.binding.configIdentity,
             expiresAt:run.binding.expiresAt,capability:run.capability,
-            executables:executables,composition:composition?.expectation,challenge:challenge)
+            executables:executables,composition:try composition?.currentExpectation(),challenge:challenge)
         // Arrival is the host's own `after` sample (E2): no guest timestamp is
         // compared with a host clock.
         if let composition, let challenge {
@@ -1004,6 +1057,9 @@ public final class BootstrapQualification: BootstrapCleanupOwner, @unchecked Sen
     func activateBrowser(_ activation:any BootstrapActivationPort) throws {
         let reservation = try reserve(activation:true)
         do {
+            // C10-60 (contract S14, Stage 2 Task 14a): only a composition qualification, offline or native, activates. A
+            // literal-wire qualification is refused before any capture or preparation, and is terminal afterwards.
+            guard composition != nil else { throw VMFailure.admissionUnavailable }
             let current = try resample(token:reservation.0,generation:reservation.1)
             try run.appliance.recheck(); try composition?.recheck(run); _ = try checkedSample()
             let original=activation.cleanup
@@ -1093,7 +1149,7 @@ public final class BootstrapQualification: BootstrapCleanupOwner, @unchecked Sen
     // so a supervisor can never read another run's port. Read-only.
     func usesPort(_ port:AnyObject) -> Bool {
         guard let composition else { return false }
-        return (composition.probe as AnyObject) === port && (composition.lifecycle as AnyObject) === port
+        return (composition.probePort as AnyObject) === port && (composition.lifecycle as AnyObject) === port
     }
 }
 
@@ -1185,14 +1241,175 @@ final class BootstrapCompositionV1: BootstrapProbePort, @unchecked Sendable {
                                   epoch:expectation.epoch,generation:expectation.generation)
     }
 }
+extension BootstrapCompositionV1: BootstrapAdmissionComposition {
+    fileprivate var probePort:any BootstrapProbePort { probe }
+    fileprivate var admissionOwners:[any BootstrapOwnedLifecycle] { [eventOwner,lifecycle] }
+    fileprivate func claimAdmission() -> Bool { claimOffline() }
+    fileprivate func initialExpectation(handoff:Data) throws -> BootstrapCompositionExpectation { expectation }
+    fileprivate func currentExpectation() throws -> BootstrapCompositionExpectation { expectation }
+}
 
-struct NativeBootstrapComposition: Sendable {
-    let manifestPath:String, releasePath:String
-    static func select(manifestPath:String,releasePath:String,platform:String,machine:String) throws -> Self {
+// MARK: - Stage 2 Task 14a: the native host qualification (contract S14; scan X2, X26; rulings S2-R2, S2-R50, S2-R51)
+//
+// The native composition admits a run over the serial bootstrap port (Task 13), as BootstrapCompositionV1 does offline,
+// through the same admitComposition, BootstrapQualification and BootstrapHandoff.verify. What differs:
+// - its population is the native inventory (InstalledExecutableInventory.native, from construction's read-back);
+// - its expectation is adopted, not composed (S2-R2): the guest mints probeEpochDigest, fixtureInventoryDigest,
+//   proxyRuntimeId, the event source id and the original role rows, and the host has no prior source for them. They are
+//   taken from the first HANDOFF only after its MAC verifies under the run's topology-admission key (trust on first use;
+//   the guest bootstrap is trusted, AMEND:23-29, and the MAC is keyed by the host capability), then that HANDOFF is
+//   verified in full against them, and only an admitted HANDOFF commits them. Every later current check requires
+//   equality (BootstrapHandoff.verify against currentExpectation()).
+// - rolePolicyDigest and epoch are the host's (S2-R51 Q3): the manifest's rolePolicy component SHA-256 and 1. The guest
+//   only carries rolePolicyDigest as an asserted identity it shares with the proxy (proxy.py), never recomputing it;
+//   generation is 1 and the profile NETWORKLESS_V1.
+// - a v1 composition never admits natively (scan X26): requireNativeComposition() is composeBootstrap's first check and
+//   the native inventory's second (after the members' origin); the shared requireComposition() is unchanged.
+
+// The adopted expectation and the admitted HANDOFF's checkpoint lostCount (S2-R48: the receipt takes both from here).
+struct NativeBootstrapAdoption: @unchecked Sendable { let expectation:BootstrapCompositionExpectation, lostCount:Int }
+
+// The host's record of the guest event owner's checkpoints: one capture at a time, each admitted HANDOFF's checkpoint
+// above the last; stopped at the run's terminal decision (latch). The event owner itself runs in the guest.
+final class NativeBootstrapEventCheckpoints: BootstrapOwnedLifecycle, @unchecked Sendable {
+    private let lock = NSLock()
+    private var captureActive = false, stopped = false, last = 0
+    fileprivate init() {}
+    fileprivate var active:Bool { lock.withLock { !stopped } }
+    fileprivate func beginCapture() throws {
+        try lock.withLock {
+            guard !stopped, !captureActive else { throw VMFailure.admissionUnavailable }
+            captureActive = true
+        }
+    }
+    fileprivate func finishCapture(checkpoint:Int) throws {
+        try lock.withLock {
+            guard !stopped, captureActive, checkpoint > last else { throw VMFailure.admissionUnavailable }
+            last = checkpoint; captureActive = false
+        }
+    }
+    func stopOwned(deadline:Int) throws -> BootstrapStopOutcome {
+        lock.withLock { stopped = true; captureActive = false }
+        return .stopped
+    }
+}
+
+// The native population authority (S2-R2): it wraps InstalledExecutableInventory.native for one run, and its pins are
+// the qualified BootstrapExecutableAuthority's (bound to the manifest). Each recheck re-runs the inventory's pins.
+final class NativeBootstrapPopulationAuthority: @unchecked Sendable {
+    // The seven program pins INIT carries (contract S7, S14); read-only.
+    var programPins:[String:String] { executables.pins }
+    fileprivate let executables:BootstrapExecutableAuthority
+    private let run:RunConfiguration, inventory:InstalledExecutableInventory, channelOwners:[ObjectIdentifier]
+    private init(run:RunConfiguration,inventory:InstalledExecutableInventory,executables:BootstrapExecutableAuthority) {
+        self.run = run; self.inventory = inventory; self.executables = executables
+        channelOwners = (run.channels.broker + run.channels.console).map(ObjectIdentifier.init)
+    }
+    fileprivate static func qualify(run:RunConfiguration,members:ValidatedExecutableMembers,readBack:URL) throws -> NativeBootstrapPopulationAuthority {
+        try run.appliance.manifest.requireNativeComposition()
+        let inventory = try InstalledExecutableInventory.native(members:members,appliance:run.appliance,readBack:readBack)
+        let executables = try BootstrapExecutableAuthority.qualify(manifest:run.appliance.manifest,inventory:inventory)
+        return NativeBootstrapPopulationAuthority(run:run,inventory:inventory,executables:executables)
+    }
+    fileprivate func recheck(_ candidate:RunConfiguration) throws {
+        guard candidate.appliance === run.appliance, sameRunBinding(candidate.binding,run.binding), candidate.capability == run.capability,
+              (candidate.channels.broker + candidate.channels.console).map(ObjectIdentifier.init) == channelOwners
+              else { throw VMFailure.admissionUnavailable }
+        guard try inventory.pins(manifest:run.appliance.manifest) == executables.pins else { throw VMFailure.admissionUnavailable }
+    }
+}
+
+final class NativeBootstrapComposition: BootstrapProbePort, @unchecked Sendable {
+    // The CLI's two signed-input locations (moved here unchanged; Task 14b's CLI replaces this selector).
+    struct Selection: Sendable { let manifestPath:String, releasePath:String }
+    static func select(manifestPath:String,releasePath:String,platform:String,machine:String) throws -> Selection {
         guard platform == "darwin", machine == "arm64", !manifestPath.isEmpty, !releasePath.isEmpty,
               manifestPath.utf8.count <= 4096, releasePath.utf8.count <= 4096,
               manifestPath.first == "/", releasePath.first == "/" else { throw VMFailure.admissionUnavailable }
-        return Self(manifestPath:manifestPath,releasePath:releasePath)
+        return Selection(manifestPath:manifestPath,releasePath:releasePath)
+    }
+    // The host-fixed epoch (S2-R51 Q3): each run has a fresh runId and capability.
+    static let epoch = 1
+    // The host-fixed rolePolicyDigest (S2-R51 Q3): the manifest's rolePolicy component SHA-256. INIT and the expectation
+    // both take it from here.
+    static func rolePolicyDigest(for manifest:ApplianceManifest) throws -> String {
+        guard let digest = manifest.componentSHA256("rolePolicy"), digest.utf8.count == 64,
+              digest.utf8.allSatisfy({ (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }) else { throw VMFailure.admissionUnavailable }
+        return digest
+    }
+    let rolePolicyDigest:String
+    fileprivate let port:SerialBootstrapPort, clock:any BrokerClock, executables:BootstrapExecutableAuthority
+    fileprivate let challenges:BootstrapChallengeIssuer, events:NativeBootstrapEventCheckpoints
+    private let run:RunConfiguration, population:NativeBootstrapPopulationAuthority, channelOwners:[ObjectIdentifier]
+    private let lock = NSLock()
+    private var claimed = false, candidate:NativeBootstrapAdoption?, admitted:NativeBootstrapAdoption?
+    // The adoption, once the initial HANDOFF was admitted; nil before (read-only).
+    var adoption:NativeBootstrapAdoption? { lock.withLock { admitted } }
+    fileprivate init(run:RunConfiguration,port:SerialBootstrapPort,population:NativeBootstrapPopulationAuthority,
+                     clock:any BrokerClock,nonces:any BootstrapNonceSource) throws {
+        rolePolicyDigest = try Self.rolePolicyDigest(for:run.appliance.manifest)
+        self.run = run; self.port = port; self.population = population; self.clock = clock
+        executables = population.executables
+        challenges = BootstrapChallengeIssuer(nonces:nonces)
+        events = NativeBootstrapEventCheckpoints()
+        channelOwners = (run.channels.broker + run.channels.console).map(ObjectIdentifier.init)
+    }
+    // One capture at a time, each recorded by the event checkpoints.
+    func capture(ids:[BootstrapProbeID],challenge:BootstrapChallenge?) throws -> Data {
+        try events.beginCapture()
+        return try port.capture(ids:ids,challenge:challenge)
+    }
+}
+extension NativeBootstrapComposition: BootstrapAdmissionComposition {
+    fileprivate var probePort:any BootstrapProbePort { port }
+    fileprivate var lifecycle:any BootstrapLifecyclePort & BootstrapOwnedLifecycle { port }
+    fileprivate var admissionOwners:[any BootstrapOwnedLifecycle] { [events,port] }
+    fileprivate func claimAdmission() -> Bool { lock.withLock { if claimed { return false }; claimed = true; return true } }
+    fileprivate func initialExpectation(handoff:Data) throws -> BootstrapCompositionExpectation {
+        let adoption = try BootstrapHandoff.adoptNativeExpectation(data:handoff,capability:run.capability,
+                                                                   rolePolicyDigest:rolePolicyDigest,epoch:Self.epoch)
+        try lock.withLock {
+            guard candidate == nil, admitted == nil else { throw VMFailure.admissionUnavailable }
+            candidate = adoption
+        }
+        return adoption.expectation
+    }
+    fileprivate func currentExpectation() throws -> BootstrapCompositionExpectation {
+        guard let admitted = lock.withLock({ admitted }) else { throw VMFailure.admissionUnavailable }
+        return admitted.expectation
+    }
+    fileprivate func recheck(_ candidate:RunConfiguration) throws {
+        guard candidate.appliance === run.appliance, sameRunBinding(candidate.binding,run.binding), candidate.capability == run.capability,
+              (candidate.channels.broker + candidate.channels.console).map(ObjectIdentifier.init) == channelOwners,
+              events.active else { throw VMFailure.admissionUnavailable }
+        try run.appliance.manifest.requireNativeComposition(); try run.appliance.recheck()
+        try population.recheck(candidate)
+    }
+    // Each admitted HANDOFF's checkpoint; the initial one (sequence 1) also commits the adoption it was verified against.
+    fileprivate func acceptEvent(_ proof:AdmissionProof) throws {
+        try events.finishCapture(checkpoint:proof.eventCheckpointSequence)
+        try lock.withLock {
+            guard admitted == nil else { return }
+            guard let candidate, proof.sequence == 1 else { throw VMFailure.admissionUnavailable }
+            admitted = candidate; self.candidate = nil
+        }
+    }
+}
+
+// Internal native entries; Task 14b's VMHost.bootstrapCheck(invocation:) calls them after starting the VM and opening
+// the port with BootstrapInit.build(run:…).
+enum NativeVMHost {
+    static func qualifyBootstrapPopulation(run:RunConfiguration,members:ValidatedExecutableMembers,readBack:URL) throws -> NativeBootstrapPopulationAuthority {
+        try NativeBootstrapPopulationAuthority.qualify(run:run,members:members,readBack:readBack)
+    }
+    static func composeBootstrap(run:RunConfiguration,port:SerialBootstrapPort,population:NativeBootstrapPopulationAuthority,
+        clock:any BrokerClock,nonces:any BootstrapNonceSource = SystemBootstrapNonceSource()) throws -> NativeBootstrapComposition {
+        try run.appliance.manifest.requireNativeComposition()   // scan X26, Task 2 m1: first, on the native path
+        try run.appliance.recheck(); try population.recheck(run)
+        return try NativeBootstrapComposition(run:run,port:port,population:population,clock:clock,nonces:nonces)
+    }
+    static func bootstrapCheck(run:RunConfiguration,composition:NativeBootstrapComposition) throws -> BootstrapQualification {
+        try admitComposition(run:run,composition:composition)
     }
 }
 // dispose invalidates owned channel resources independently of stop acknowledgement;
@@ -1274,66 +1491,75 @@ enum OfflineVMHost {
     }
 
     static func bootstrapCheck(run:RunConfiguration,composition:BootstrapCompositionV1) throws -> BootstrapQualification {
-        try composition.recheck(run)
-        guard composition.claimOffline() else { throw VMFailure.admissionUnavailable }
-        var qualification:BootstrapQualification?
-        var acquisition:BootstrapPendingAcquisition?
-        do {
-            let clock=composition.clock, before=try clock.sample()
-            let authority=try RunAuthority(run:run,sample:before)
-            _=try authority.check(before); try composition.recheck(run); try run.appliance.plan.validateResources()
-            // The shared end is not started here: admission is routine (E7, R9).
-            let budget=BootstrapCleanupBudget(clock:clock)
-            let pending=BootstrapPendingAcquisition(budget:budget)
-            pending.register(composition.eventOwner); pending.register(composition.lifecycle); acquisition=pending
-            // C2: the one initial challenge, issued at the host's `before` sample.
-            let challenge=try composition.challenges.issue(kind:.initial,at:before)
-            let handoff=try composition.capture(ids:BootstrapProbeID.allCases,challenge:challenge)
-            let after=try clock.sample(); _=try authority.check(after); try composition.recheck(run)
-            guard after.wall >= before.wall, after.monotonic >= before.monotonic else { throw VMFailure.clock }
-            let proof=try BootstrapHandoff.verify(data:handoff,expectedRunID:run.binding.runID,
-                manifestIdentity:run.appliance.manifest.digest,configIdentity:run.binding.configIdentity,
-                expiresAt:run.binding.expiresAt,capability:run.capability,
-                executables:composition.executables,composition:composition.expectation,challenge:challenge)
-            // Arrival is the host's own `after` sample; guest times stay guest-local (E2).
-            try composition.challenges.consume(challenge,handoffChallenge:proof.hostChallenge ?? "",at:after)
-            try composition.acceptEvent(proof)
-            guard proof.sequence == 1, proof.eventCheckpointSequence > 0 else { throw VMFailure.admissionUnavailable }
-            let owner=BootstrapQualification(run:run,authority:authority,clock:clock,
-                probe:composition,executables:composition.executables,proof:proof,
-                lastClock:after,composition:composition,cleanupBudget:budget)
-            qualification=owner
-            try pending.transfer(to:owner)
-            try owner.beginLifecycleAcquisition(composition.lifecycle)
-            let lifecycleHandle:any BootstrapOwnedLifecycle
-            do {
-                lifecycleHandle=try composition.lifecycle.begin(handoff:handoff,onDrift:{ owner.topologyDrifted() })
-            } catch {
-                owner.lifecycleAcquisitionFailed(composition.lifecycle)
-                throw error
-            }
-            try owner.lifecycleAcquired(composition.lifecycle,returned:lifecycleHandle)
-            let final=try clock.sample(); _=try authority.check(final); try composition.recheck(run)
-            let postRecheck=try clock.sample(); _=try authority.check(postRecheck)
-            guard final.wall >= after.wall, final.monotonic >= after.monotonic,
-                  postRecheck.wall >= final.wall, postRecheck.monotonic >= final.monotonic else { throw VMFailure.clock }
-            _=try owner.currentProofWithoutActivation(); return owner
-        } catch let error as VMFailure {
-            if let qualification { qualification.latch() } else { acquisition?.latch() }
-            if let qualification, qualification.cleanupUncertain { throw BootstrapCleanupFailure(cleanup:qualification) }
-            if let acquisition, qualification == nil, acquisition.cleanupUncertain { throw BootstrapCleanupFailure(cleanup:acquisition) }
-            if error == .terminal { throw error }
-            throw VMFailure.admissionUnavailable
-        } catch {
-            if let qualification { qualification.rememberCleanupFailure(error); qualification.latch() }
-            else { acquisition?.remember(error); acquisition?.latch() }
-            if let qualification, qualification.cleanupUncertain { throw BootstrapCleanupFailure(cleanup:qualification) }
-            if let acquisition, qualification == nil, acquisition.cleanupUncertain { throw BootstrapCleanupFailure(cleanup:acquisition) }
-            if let typed=error as? BootstrapCleanupFailure { throw typed }
-            throw VMFailure.admissionUnavailable
-        }
+        try admitComposition(run:run,composition:composition)
     }
+}
 
+// Stage 2 Task 14a: the one admission of a composition, offline (OfflineVMHost) or native (NativeVMHost), unchanged from
+// the offline path apart from where the initial expectation comes from (initialExpectation(handoff:)).
+fileprivate func admitComposition(run:RunConfiguration,composition:any BootstrapAdmissionComposition) throws -> BootstrapQualification {
+    try composition.recheck(run)
+    guard composition.claimAdmission() else { throw VMFailure.admissionUnavailable }
+    var qualification:BootstrapQualification?
+    var acquisition:BootstrapPendingAcquisition?
+    do {
+        let clock=composition.clock, before=try clock.sample()
+        let authority=try RunAuthority(run:run,sample:before)
+        _=try authority.check(before); try composition.recheck(run); try run.appliance.plan.validateResources()
+        // The shared end is not started here: admission is routine (E7, R9).
+        let budget=BootstrapCleanupBudget(clock:clock)
+        let pending=BootstrapPendingAcquisition(budget:budget)
+        composition.admissionOwners.forEach(pending.register); acquisition=pending
+        // C2: the one initial challenge, issued at the host's `before` sample.
+        let challenge=try composition.challenges.issue(kind:.initial,at:before)
+        let handoff=try composition.capture(ids:BootstrapProbeID.allCases,challenge:challenge)
+        let after=try clock.sample(); _=try authority.check(after); try composition.recheck(run)
+        guard after.wall >= before.wall, after.monotonic >= before.monotonic else { throw VMFailure.clock }
+        let expectation=try composition.initialExpectation(handoff:handoff)
+        let proof=try BootstrapHandoff.verify(data:handoff,expectedRunID:run.binding.runID,
+            manifestIdentity:run.appliance.manifest.digest,configIdentity:run.binding.configIdentity,
+            expiresAt:run.binding.expiresAt,capability:run.capability,
+            executables:composition.executables,composition:expectation,challenge:challenge)
+        // Arrival is the host's own `after` sample; guest times stay guest-local (E2).
+        try composition.challenges.consume(challenge,handoffChallenge:proof.hostChallenge ?? "",at:after)
+        try composition.acceptEvent(proof)
+        guard proof.sequence == 1, proof.eventCheckpointSequence > 0 else { throw VMFailure.admissionUnavailable }
+        let owner=BootstrapQualification(run:run,authority:authority,clock:clock,
+            probe:composition,executables:composition.executables,proof:proof,
+            lastClock:after,composition:composition,cleanupBudget:budget)
+        qualification=owner
+        try pending.transfer(to:owner)
+        try owner.beginLifecycleAcquisition(composition.lifecycle)
+        let lifecycleHandle:any BootstrapOwnedLifecycle
+        do {
+            lifecycleHandle=try composition.lifecycle.begin(handoff:handoff,onDrift:{ owner.topologyDrifted() })
+        } catch {
+            owner.lifecycleAcquisitionFailed(composition.lifecycle)
+            throw error
+        }
+        try owner.lifecycleAcquired(composition.lifecycle,returned:lifecycleHandle)
+        let final=try clock.sample(); _=try authority.check(final); try composition.recheck(run)
+        let postRecheck=try clock.sample(); _=try authority.check(postRecheck)
+        guard final.wall >= after.wall, final.monotonic >= after.monotonic,
+              postRecheck.wall >= final.wall, postRecheck.monotonic >= final.monotonic else { throw VMFailure.clock }
+        _=try owner.currentProofWithoutActivation(); return owner
+    } catch let error as VMFailure {
+        if let qualification { qualification.latch() } else { acquisition?.latch() }
+        if let qualification, qualification.cleanupUncertain { throw BootstrapCleanupFailure(cleanup:qualification) }
+        if let acquisition, qualification == nil, acquisition.cleanupUncertain { throw BootstrapCleanupFailure(cleanup:acquisition) }
+        if error == .terminal { throw error }
+        throw VMFailure.admissionUnavailable
+    } catch {
+        if let qualification { qualification.rememberCleanupFailure(error); qualification.latch() }
+        else { acquisition?.remember(error); acquisition?.latch() }
+        if let qualification, qualification.cleanupUncertain { throw BootstrapCleanupFailure(cleanup:qualification) }
+        if let acquisition, qualification == nil, acquisition.cleanupUncertain { throw BootstrapCleanupFailure(cleanup:acquisition) }
+        if let typed=error as? BootstrapCleanupFailure { throw typed }
+        throw VMFailure.admissionUnavailable
+    }
+}
+
+extension OfflineVMHost {
     static func start(run:RunConfiguration,admission:OfflineAdmission,effects:any OfflineVMEffects,clock:any BrokerClock) async throws -> VMHandle {
         // Duplicate callers acquire no ownership and must not close an active run.
         try run.channels.claim()

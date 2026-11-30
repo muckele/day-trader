@@ -509,8 +509,33 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
 
       `SupervisionSchedule.valid` keeps the interval plus one current deadline within the guest's wait.
     - **The capability** appears only in INIT's body.
+  - **INIT's native inputs, as implemented by Task 14a** (rulings S2-R46, S2-R50, S2-R51; `appliance/assemble.py`, `host/Sources/AcceptanceCore/NativeSidecars.swift`). Offline evidence only.
+    - **Where they are** (S2-R51 Q2). `finalize --out` is the manifest's directory, and also the verifier's `--artifacts`. It holds `base`, `kernel`, `initramfs` and three sidecars: `executable-members.json` (S14), `receiver-catalogue.json` and `runtime-identity.json`. `build.json` is read from the read-back directory (S12, scan X33).
+    - **Format.** Each sidecar is canonical JSON: the serial body rule, which Python's `json.dumps(sort_keys=True, separators=(',', ':'))` writes.
+      - The Python writers are in `assemble.py`, and Task 18's `finalize` calls them: `executable_members_sidecar`, `receiver_catalogue_sidecar` and `runtime_identity_sidecar`, plus `readback_record` for build step 9.
+      - The Swift readers are `NativeSidecar.executableMembers`, `receiverInventory`, `runtimeIdentity` and `readBackRecord`.
+      - The reader's file rule: a regular file, opened `O_NOFOLLOW` (never a link), at most 65536 bytes.
+      - A malformed document is `INVALID_MANIFEST`. One bound to another manifest is `IDENTITY_MISMATCH`.
+      - One shared vector binds the writers and the readers: `appliance_test.py` `test_native_sidecars_export` writes `NATIVE_SIDECARS_EXCHANGE`, a NATIVE_ARM64_LINUX twin of the synthetic fixture with the v2 composition record, laid out as `finalize` lays it out. Swift reads it as `NATIVE_SIDECARS_INPUT`.
+    - **`receiver-catalogue.json`** (S2-R46) is `{version:1, manifestDigest, catalogue, sampleDigests}`.
+      - The catalogue rows carry `ReceiverCatalogueEntry`'s fields: `{probeId, operationId, helperSample}`, where `helperSample` is the operation's `HELPER_SAMPLES` id or `null`. There are 94 rows, in the probe catalogue's order (`PROBES`, then each case's operations).
+      - Per the carry, the field names follow `ReceiverCatalogueEntry`. The shape and endpoint fields are therefore not in the sidecar. `ReceiverInventory.build` derives them on the host (the `receiver_shape` rule and the NETWORKLESS_V1 endpoints), and the SERIAL_FRAMES INIT vector binds that rule to the guest. The writer spells no endpoint.
+      - `sampleDigests` maps exactly the 16 helper samples to their artifacts' SHA-256; never 64 zeros.
+      - The host binds `manifestDigest`, then builds INIT's `receiverInventory` with `ReceiverInventory.build(catalogue:sampleDigests:)`.
+      - **The S2-R46 note.** The manifest carries no helper-sample identity: none of its base or payload component ids (the schema's identity ids) names a sample. So the sample digests are bound to no manifest identity. They rest on the guest's re-check of INIT (`ReceiverInventoryPolicy`, and `pin_sample`'s hash at use, scan X7). A wrong sidecar fails closed and cannot give a false pass.
+    - **`runtime-identity.json`** (S2-R51 Q1) is `{version:1, manifestDigest, libcPath, libcSHA256, buildEpochMs}`. It is "finalize's build record" for these fields (above).
+      - The host binds `manifestDigest`.
+      - INIT's `imageSHA256` is the verified manifest's base output SHA-256, never the sidecar's.
+      - A wrong value fails closed in the guest: `LinuxBindings` hashes libc, and a clock below the build epoch is `CLOCK_DENIED`.
+    - **The INIT call site.** Task 14b's `bootstrap-check` calls `BootstrapInit.build(run:mode:rolePolicyDigest:epoch:runtimeIdentity:inventory:programPins:hostWallMs:buildEpochMs:)` with these inputs:
+      - the host-fixed `rolePolicyDigest` and `epoch` (S14, S2-R51 Q3);
+      - the runtime identity and build epoch from `runtime-identity.json`;
+      - the inventory from `receiver-catalogue.json`;
+      - the native population's seven pins.
+
+      Task 14a's native composition tests make exactly this call (`BootstrapGateTests` `nativeRun`).
   - **Cost if wrong:** a later framing clash with the Stage 4 credential frame costs one revision (one or two days).
-- **Owning task:** Task 12 (guest side), Task 12b (the PROXY child's admission and the final `proxyPolicy`), Task 13 (host side).
+- **Owning task:** Task 12 (guest side), Task 12b (the PROXY child's admission and the final `proxyPolicy`), Task 13 (host side), Task 14a (the INIT input sidecars; rulings S2-R46, S2-R50, S2-R51).
 
 ## S8. Port 4050 and the inert broker channels
 
@@ -550,6 +575,10 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
       - Every end is held and close-on-exec, and the facts are 36 rows, with fds 0–2 on `/dev/null`.
       - It returns an object with the brief's three members, `broker`, `facts` and `terminal`, plus the observation scan X21 needs. Each owner's close first reads `FIONREAD` on its held read end. A pipe with an unread byte, or a failed observation, is counted in `unreadAtClose`. A byte written into an inert pipe, or never read from the terminal pipe, is therefore observed rather than self-counted. Task 14 enforces `unreadAtClose == 0` at the run's stop, and a non-zero value fails the run (S2-R42); Task 13 provides the observation only.
       - Task 14 passes `VMChannelSet(brokerFacts: facts, broker: broker, console: [VZ serial input, VZ serial output, terminal], uid:)`, which the unchanged `validate()` accepts.
+  - **As implemented by Task 14a** (ruling S2-R44, Task 13 re-review N2; `VsockReceiver.swift`). Offline evidence only.
+    - **Ownership.** An attribution records the receiver that made it. Another receiver's `read(_:)` refuses it: it reads, counts and closes nothing of it, and turns forbidden itself. A run has one receiver, so a foreign attribution is a wiring fault, and failing closed is right.
+    - **Never-read attributions.** At `close`'s 2000 ms timeout, an attribution never handed to a reader is taken back. The receiver closes its stream, and it is no longer in flight. A later read of it does nothing. Reads already under way finish as before and are never counted.
+    - **Still Task 14b's:** the VZ wiring (attribute in the delegate, read off the VZ queue) and the `unreadAtClose == 0` enforcement at stop (S2-R42). N1 (S2-R44) is also 14b's, in `BootstrapSupervisor.swift`.
     - **`FIONREAD` is Darwin's, not a Linux value:** `_IOR('f', 127, int)` (`sys/filio.h`) = `0x4004667f`. Swift does not import the macro, so the value is derived from the SDK's `sys/ioccom.h` definitions, and a test reads both headers from the selected Command Line Tools SDK and recomputes it. It does not go through ABI-PIPELINE.
   - **Moved to Stage 4:** the vsock relay and the P40 launcher lane obligations. Stage 4 will need option C's receiver-then-broker switch (carried list).
   - **Measurement:** M27 records the accepts per window.
@@ -857,8 +886,56 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
     - **Status:** a controller ruling, surfaced to the owner and kept on 2026-11-28 ("Keep it (Recommended)").
   - **`activateBrowser` guard.** The legacy `activateBrowser` (`VMHost.swift:933`) gets its `composition != nil` guard with the native constructor, and it is rejected without a composition or a native constructor (C10-60).
   - **Residual:** `R-POPULATION-BY-BUILD-READBACK`. Static ownership rests on the construction environment, reduced by S5's two-run reproduction.
+  - **As implemented by Task 14a** (rulings S2-R50, S2-R51; `VMConfiguration.swift`, `NativeSidecars.swift`, `VMHost.swift`). Offline evidence only: no VM, no VZ machine object, no `validate()`.
+    - **Run configuration (scan X17).**
+      - `inspectionConfiguration()` and `inspect(_:)` are unchanged, as is their test.
+      - `runConfiguration()` returns a `VMRunConfiguration` with the same fixed objects plus two run devices:
+        - exactly one virtio block device over the retained base, a read-only `VZDiskImageStorageDeviceAttachment(url:readOnly:true)`;
+        - the one serial port, attached with `VZFileHandleSerialPortAttachment` to two private pipes the call itself creates (`PrivateSerialPipes`, every end close-on-exec, each end's FIFO identity recorded).
+      - `inspectRun(_:)` requires exactly these:
+        - one read-only disk image of the base;
+        - the port's attachment, those pipes' own handles, still open and unchanged;
+        - every inspection-shell rule.
+
+        The shell's drift mutations are tested on the run variant too, with the run variant's own.
+      - VZ refuses a disk image that is not whole 512-byte sectors ("format is not recognized"), so the native test vector's base is the synthetic base zero-padded. A real ext4 image is whole sectors.
+    - **The members (scan X18).**
+      - `executable-members.json` is `{version:1, manifestDigest, inputsDigest, baseIdentity, members}`: seven rows `{componentId, artifactSHA256, memberPath, memberSHA256, sizeBytes, installedPath}` in the fixed mapping order (`EXECUTABLE_MAPPING`, `OfflineInstalledExecutableInventory.mapping`).
+      - Its reader binds `manifestDigest`, `inputsDigest` and `baseIdentity` to the verified manifest. Its writer is `assemble.executable_members_sidecar`, from `derive_executable_members` (S7 above for the shared vector).
+      - `ValidatedExecutableMembers.native(manifest:records:bytes:)` requires these, else `ARTIFACT_MISMATCH`:
+        - each row is the fixed mapping's row at its position;
+        - each row names its manifest component's artifact;
+        - a direct member (no member path) is that artifact, same SHA-256 and size;
+        - every read-back byte set hashes and sizes to its row.
+
+        The origin is `.native(manifestDigest:)`; `MembersOrigin` replaces the offline-only origin, and `offline(...)` keeps `.offline`.
+    - **The inventory.** `InstalledExecutableInventory.native(members:appliance:readBack:)` requires, in order:
+      - native-origin members (else `QUALIFICATION_UNAVAILABLE`);
+      - `requireNativeComposition()` (scan X26: here and on the native composition, never in the shared `requireComposition()`);
+      - members of this manifest and `assemblyMode` `NATIVE_ARM64_LINUX` (else `IDENTITY_MISMATCH`);
+      - `readback.json`'s `baseSHA256` equal to the verified base artifact (else `IDENTITY_MISMATCH`);
+      - an exact `readback.json` (else `INVALID_MANIFEST`) listing each program with its member's SHA-256 and size;
+      - each read-back file retained as a `RetainedArtifact`: hashed against its member record, single-linked, never a link, no write or set-id bit (else `ARTIFACT_MISMATCH`).
+
+      A read-back file lies in the read-back directory under its installed path's last component; the seven names are distinct (`assemble.READBACK_NAMES`, `NativeSidecar.readBackName`). The tests execute `pins(manifest:)`, and a file changed after construction is `INPUT_CHANGED` there.
+    - **The native composition (S2-R2).** `NativeVMHost.qualifyBootstrapPopulation`, `composeBootstrap` and `bootstrapCheck` admit through the offline composition's own admission (`admitComposition`, the same `BootstrapQualification` and `BootstrapHandoff.verify`), over the serial port as probe and lifecycle.
+      - **Population.** The native population authority wraps `InstalledExecutableInventory.native`. Its pins are the qualified `BootstrapExecutableAuthority`'s, and every recheck re-runs the inventory's pins.
+      - **Adoption.**
+        - The expectation is adopted from the initial HANDOFF only after its envelope is canonical, version 2, and MAC-verified under the run's topology-admission key.
+        - What is adopted: `probeEpochDigest`, `fixtureInventoryDigest`, `proxyRuntimeId`, `eventCheckpoint.sourceIdentity` (and `lostCount`), and the original `roleRuntime`. The role rows are kept as a canonical copy that passes `validateRoleRuntimeV1` against itself.
+        - The same HANDOFF is then verified in full against that expectation.
+        - The adoption is committed only when that HANDOFF is admitted (sequence 1). A refused HANDOFF adopts nothing, and `NativeBootstrapComposition.adoption` stays nil.
+        - Every later current check requires equality with the adopted values.
+      - **Host-fixed values** (S2-R51 Q3):
+        - `rolePolicyDigest` is the manifest's `rolePolicy` component SHA-256 (`NativeBootstrapComposition.rolePolicyDigest(for:)`), the value INIT carries. The guest only carries it as an identity the bootstrap and the proxy both assert (`proxy.py` compares it with the binding), and never recomputes it.
+        - `epoch` is 1: each run already has a fresh `runId` and capability.
+        - `generation` is 1, and the profile is NETWORKLESS_V1.
+      - The host keeps its own record of the guest event owner's checkpoints: one capture at a time, each checkpoint above the last, stopped at the terminal decision.
+    - **`activateBrowser` (C10-60).** It now has the `composition != nil` guard, so a literal-wire qualification is refused before any capture or preparation and is terminal afterwards.
+      - Offline and native composition qualifications still activate.
+      - The 19 existing activation tests that admitted through the literal-wire path now admit through an offline composition with the same run, lifecycle and clock (`activationQualification`). Their activation path is unchanged.
   - **Cost if wrong:** about 4–5 days for S2-D20 option A (a repository ext4 reader), if the owner wants Mac-side independence.
-- **Owning task:** Task 14 (constructors, native composition, guard), Task 18 (read-back and sidecar), Tasks 19 and 24 (constructions).
+- **Owning task:** Task 14a (constructors, sidecar readers, native composition, guard; ruling S2-R50), Task 14b (the native VM path and the CLI), Task 18 (read-back and sidecar writers' callers), Tasks 19 and 24 (constructions).
 
 ---
 
@@ -922,9 +999,13 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
 | S2-R41 | Task 13 review minors, done in its fix round.<br>• **M1:** the serial port's failure and drift state sit under their own small lock; nothing calls out under the I/O lock; no getter waits behind a capture.<br>• **M2:** tested from another thread.<br>• **M3:** S8 records the 19-byte read cap.<br>• **M6:** `SerialJSON.foundation` is test-only and throwing.<br>• **M7:** a supervisor clock failure is a recorded failure, never an instant of 0.<br>• **M8:** a check counts only once its CHALLENGE is written.<br>• **M9:** the supervisor supervises only the qualification's own port.<br>• **M10:** `stopCleanupMs` is bound, and S7 records the stop-budget margin (fail closed).<br>• **M11:** the receiver's close waits on the monotonic clock.<br>• **M5:** a separate move-only commit splits `BootstrapSerial.swift`. | S7, S8, S13 |
 | S2-R42 | Task 13 review routes.<br>• **Task 14:** enforces `unreadAtClose == 0` at the run's stop; runs `PostTerminalStop.finish` on every terminal path, admission failure included; confirms S2-R40's VZ ordering.<br>• **Task 15:** the verdict also requires `vsock.acceptsTotal == 1` (a tightening). | S8, S12, S13 |
 | S2-R43 | The provisional host bounds are the READY wait, 60000 ms, and the post-TERMINAL guest-stop wait, 10000 ms. Phase 3 measures both, and raising either is an S2-R6 amendment. The host-side tightenings are `POSITIVE_DELIVERY_MISSING` (the initial HANDOFF requires exactly one positive delivery) and a JSON nesting depth of 512 (deeper bodies are refused). | S6, S7, S13 |
+| S2-R44 | Task 13 re-review N1 and N2, routed to Task 14. N1: on the drift path, call `port.stopOwned(deadline:)` with the remaining cleanup allowance before `PostTerminalStop.finish`, then read `port.terminal` (diagnostics only; Task 14b). N2: an attribution records its receiver and another receiver refuses it; an attribution still unread at close's timeout has its stream closed (Task 14a). | S8, S13 |
 | S2-R45 | Task 15 concern 3. The verifier's own `json.dumps` call, with the handoff rule's arguments, stands, bound by a test against the guest helper: S12 requires the verifier to be independent, and that outranks the carry's "reuse the helper". | S12 |
+| S2-R46 | Task 13 concern 1. INIT's 94 catalogue rows and helper-sample digests reach the host in a `finalize` sidecar, `receiver-catalogue.json`, written by Task 18 and read by Task 14a; one shared vector binds both. Its rows carry `ReceiverCatalogueEntry`'s fields `{probeId, operationId, helperSample}`, the host deriving shape and endpoint. The host binds `manifestDigest`. The manifest carries no helper-sample identity, so the sample digests rest on the guest's re-check of INIT, which fails closed. | S7 |
 | S2-R47 | Task 15 review minors, done in its fix round.<br>• **M1:** the verifier reports the first refusal found.<br>• **M2:** an unrepresentable count is written as zero, and the receipt is FAILED.<br>• **M3:** `hostEndedAtMs` is optional and `null` when unknown.<br>• **M4:** never `/private/tmp`, and no partial receipt is left.<br>• **M5:** an admission proof binds to the run's `runId` and manifest digest (`ADMISSION_MISMATCH`).<br>• **M7:** the exact vector names.<br>• **M8:** a comment.<br>• **M9:** a lazily loaded catalogue (`CATALOGUE_UNAVAILABLE`).<br>• **Task 18 binding:** `repository.commit` equals the manifest's `provenance.sourceRevision`.<br>• **Deferred:** M6, and M10 (to Task 16). | S12 |
 | S2-R48 | Task 15 review routes.<br>• **Task 14:** passes `runFailure: runFailureCode(port:error:)` on every path; takes the admission's `lostCount`, `probeEpochDigest` and `fixtureInventoryDigest` from the admitted HANDOFF and the S2-R2 adoption; keeps the `GATE_RECEIPT_EXCHANGE`/`GATE_RECEIPT_INPUT` unset line in every later script copy.<br>• **Task 18:** writes `build.json` and the `--artifacts` names as S12 defines them, and keeps the v2 manifest within the verifier's 64 KiB bound. | S12 |
+| S2-R50 | Task 14 is split: 14a (the native members and inventory, the three sidecar readers and their vectors, the native composition, the run configuration, the `activateBrowser` guard and N2) and then 14b (the entitlement, the native VM start and stop, port 4050's VZ wiring, the CLI, receipts and signals), each with its own review. The plan's 6-day estimate plus the carries was too large for one reviewable diff, and the halves share no new code path. | S7, S8, S14 |
+| S2-R51 | The CLI inputs. Q1: `runtime-identity.json` `{version:1, manifestDigest, libcPath, libcSHA256, buildEpochMs}` is `finalize`'s build record for these fields, and INIT's `imageSHA256` is the manifest's base output. Q2: the artifacts and the three sidecars sit in the manifest's directory (`finalize --out`, the verifier's `--artifacts`), and `build.json` is read from `--readback`. Q3: `rolePolicyDigest` is the manifest's `rolePolicy` component SHA-256, and `epoch` is 1. Q4: `release.json` is canonical `{version:1, expectedRelease, candidateRelease, publicKey, maxAgeMs, notBefore, releaseDeadline}`, and the capability is minted in memory per run (Task 14b). Q5: `coverageDigest` is the SHA-256 of `appliance/abi-coverage-v2.json`, and `eventReferenceDigest` is the manifest's `bootstrapComposition.referenceDigest` (Task 14b). | S7, S12, S14 |
 
 ## Scope and no-weakening
 

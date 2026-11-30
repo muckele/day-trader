@@ -109,6 +109,16 @@ public struct ApplianceManifest: @unchecked Sendable {
         guard let record = (value["policy"] as? [String:Any])?["bootstrapComposition"] as? [String:Any],
               (record["version"] as? NSNumber)?.intValue == 2 else { throw ApplianceFailure.qualificationUnavailable }
     }
+    // Stage 2 Task 14a (contract S14): read-only facts of the decoded manifest the native constructors and sidecars bind.
+    var assemblyMode:String? { (value["provenance"] as? [String:Any])?["assemblyMode"] as? String }
+    var inputsDigest:String? { value["inputsDigest"] as? String }
+    // outputs[0], the base image's identity record (decode fixes the outputs order: base, initramfs, kernel).
+    var baseIdentity:[String:Any]? { (value["outputs"] as? [[String:Any]])?.first }
+    func componentSHA256(_ id:String) -> String? { component(id)?["sha256"] as? String }
+    func componentSize(_ id:String) -> Int? { component(id)?["sizeBytes"] as? Int }
+    private func component(_ id:String) -> [String:Any]? {
+        (value["components"] as? [[String:Any]])?.first(where:{ $0["id"] as? String == id })
+    }
     public var runtimeBlockers: [ApplianceFailure] {
         var reasons:[ApplianceFailure] = []
         if value["payloadState"] as? String != "COMPLETE" { reasons.append(.payloadIncomplete) }
@@ -208,6 +218,98 @@ public final class ArtifactVerifiedAppliance: @unchecked Sendable {
         if #available(macOS 15,*) { guard c.usbControllers.isEmpty else { throw ApplianceFailure.policy } }
         if #available(macOS 27,*) { guard c.customVirtioDevices.isEmpty, c.label == nil else { throw ApplianceFailure.policy } }
     }
+    // The retained base artifact's verified digest (read-only).
+    var baseSHA256:String { artifacts["base"]!.hash }
+    // Stage 2 Task 14a (contract S6, S7; scan X17): the configuration a run starts from. The inspection shell's fixed
+    // objects and policy, plus exactly one virtio block device over the retained base, read-only, and the one serial port
+    // attached to two private pipes this call creates. inspect(_:) and the shell are unchanged; inspectRun(_:) is the
+    // run variant's check. No VM object is made: VZ needs the entitlement for that (VZVirtualMachine.h:71), and
+    // validate() is never called (a configuration is invalid without it, VZVirtualMachineConfiguration.h:46-47).
+    public func runConfiguration() throws -> VMRunConfiguration {
+        let c = try inspectionConfiguration(), serial = try PrivateSerialPipes()
+        do {
+            let disk = try VZDiskImageStorageDeviceAttachment(url:artifacts["base"]!.url,readOnly:true)
+            c.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment:disk)]
+            c.serialPorts[0].attachment = VZFileHandleSerialPortAttachment(fileHandleForReading:serial.vmRead,fileHandleForWriting:serial.vmWrite)
+            let run = VMRunConfiguration(configuration:c,serial:serial)
+            try inspectRun(run); return run
+        } catch { serial.close(); throw (error as? ApplianceFailure) ?? ApplianceFailure.policy }
+    }
+    // The run variant of inspect(_:): every inspection-shell rule except the two the run supplies, which are exact here.
+    // Exactly one virtio block device whose attachment is a read-only disk image of the retained base, and exactly one
+    // virtio console serial port attached to this run's own private pipes, still open and unchanged.
+    public func inspectRun(_ run:VMRunConfiguration) throws {
+        try recheck(); try plan.validateResources()
+        let c = run.configuration
+        guard type(of:c) == VZVirtualMachineConfiguration.self, type(of:c.platform) == VZGenericPlatformConfiguration.self,
+              let boot = c.bootLoader as? VZLinuxBootLoader, type(of:boot) == VZLinuxBootLoader.self,
+              boot.kernelURL == artifacts["kernel"]!.url, boot.initialRamdiskURL == artifacts["initramfs"]!.url, boot.commandLine == VMConfigurationPlan.bootCommandLine,
+              c.cpuCount == plan.cpuCount, c.memorySize == plan.memoryBytes,
+              c.networkDevices.isEmpty, c.directorySharingDevices.isEmpty, c.consoleDevices.isEmpty, c.audioDevices.isEmpty, c.graphicsDevices.isEmpty, c.keyboards.isEmpty, c.pointingDevices.isEmpty, c.memoryBalloonDevices.isEmpty,
+              c.storageDevices.count == 1, type(of:c.storageDevices[0]) == VZVirtioBlockDeviceConfiguration.self,
+              let disk = c.storageDevices[0].attachment as? VZDiskImageStorageDeviceAttachment, type(of:disk) == VZDiskImageStorageDeviceAttachment.self,
+              disk.isReadOnly, disk.url == artifacts["base"]!.url,
+              c.entropyDevices.count == 1, type(of:c.entropyDevices[0]) == VZVirtioEntropyDeviceConfiguration.self,
+              c.serialPorts.count == 1, type(of:c.serialPorts[0]) == VZVirtioConsoleDeviceSerialPortConfiguration.self,
+              let serial = c.serialPorts[0].attachment as? VZFileHandleSerialPortAttachment, type(of:serial) == VZFileHandleSerialPortAttachment.self,
+              serial.fileHandleForReading === run.serial.vmRead, serial.fileHandleForWriting === run.serial.vmWrite, run.serial.intact,
+              c.socketDevices.count == 1, type(of:c.socketDevices[0]) == VZVirtioSocketDeviceConfiguration.self else { throw ApplianceFailure.policy }
+        if #available(macOS 15,*) { guard c.usbControllers.isEmpty else { throw ApplianceFailure.policy } }
+        if #available(macOS 27,*) { guard c.customVirtioDevices.isEmpty, c.label == nil else { throw ApplianceFailure.policy } }
+    }
+}
+
+// Stage 2 Task 14a (contract S7; scan X17): the run's two private serial pipes, created by the run configuration and
+// never supplied by a caller. The VM reads the guest's input from GUEST INPUT's read end and writes the guest's output to
+// GUEST OUTPUT's write end; the host keeps the other two ends (PipeSerialIO's guestOutputRead and guestInputWrite). Every
+// end is close-on-exec, so no child of the launcher inherits one. Each end's FIFO identity is recorded at creation.
+public final class PrivateSerialPipes: @unchecked Sendable {
+    let vmRead:FileHandle, vmWrite:FileHandle
+    let hostGuestOutputRead:Int32, hostGuestInputWrite:Int32
+    private let identities:[(fd:Int32,device:Int32,inode:UInt64,mode:Int32)]
+    private let lock = NSLock(); private var closed = false
+    init() throws {
+        var input:[Int32] = [-1,-1], output:[Int32] = [-1,-1]
+        guard pipe(&input) == 0 else { throw VMFailure.descriptor }
+        guard pipe(&output) == 0 else { _ = Darwin.close(input[0]); _ = Darwin.close(input[1]); throw VMFailure.descriptor }
+        let ends = [(input[0],O_RDONLY),(output[1],O_WRONLY),(output[0],O_RDONLY),(input[1],O_WRONLY)]
+        var observed:[(fd:Int32,device:Int32,inode:UInt64,mode:Int32)] = []
+        for (fd,mode) in ends {
+            var facts = stat()
+            guard fcntl(fd,F_SETFD,FD_CLOEXEC) == 0, fstat(fd,&facts) == 0, facts.st_mode & S_IFMT == S_IFIFO, isatty(fd) == 0,
+                  fcntl(fd,F_GETFL) & O_ACCMODE == mode else {
+                ends.forEach { _ = Darwin.close($0.0) }; throw VMFailure.descriptor
+            }
+            observed.append((fd,facts.st_dev,facts.st_ino,mode))
+        }
+        vmRead = FileHandle(fileDescriptor:input[0],closeOnDealloc:false)
+        vmWrite = FileHandle(fileDescriptor:output[1],closeOnDealloc:false)
+        hostGuestOutputRead = output[0]; hostGuestInputWrite = input[1]; identities = observed
+    }
+    deinit { close() }
+    // True while all four ends are open and are still the FIFO ends created here, in their directions.
+    var intact:Bool {
+        lock.withLock {
+            !closed && identities.allSatisfy { end in
+                var facts = stat()
+                return fstat(end.fd,&facts) == 0 && facts.st_mode & S_IFMT == S_IFIFO && facts.st_dev == end.device
+                    && facts.st_ino == end.inode && isatty(end.fd) == 0 && fcntl(end.fd,F_GETFL) & O_ACCMODE == end.mode
+            }
+        }
+    }
+    func close() {
+        let ends = lock.withLock { () -> [Int32] in if closed { return [] }; closed = true; return identities.map(\.fd) }
+        ends.forEach { _ = Darwin.close($0) }
+    }
+}
+
+// The configuration a run starts from: the VZ configuration and the private serial pipes it is attached to.
+public final class VMRunConfiguration: @unchecked Sendable {
+    public let configuration:VZVirtualMachineConfiguration
+    let serial:PrivateSerialPipes
+    fileprivate init(configuration:VZVirtualMachineConfiguration, serial:PrivateSerialPipes) {
+        self.configuration = configuration; self.serial = serial
+    }
 }
 public struct VMConfigurationPlan: Sendable, Equatable {
     public let manifestDigest:String, cpuCount:Int, memoryBytes:UInt64
@@ -228,12 +330,39 @@ public struct VMConfigurationPlan: Sendable, Equatable {
 struct ExecutableMemberRecord: Sendable, Equatable {
     let componentID:String, artifactSHA256:String, memberPath:String, memberSHA256:String, sizeBytes:Int, installedPath:String
 }
+// Stage 2 Task 14a (contract S14, ruling Q11 as widened by S2-R2): where a member set came from. Only the offline
+// inventory makes .offline; only ValidatedExecutableMembers.native makes .native.
+enum MembersOrigin { case offline(OfflineInstalledExecutableInventory), native(manifestDigest:String) }
 final class ValidatedExecutableMembers: @unchecked Sendable {
     let manifestDigest:String, records:[ExecutableMemberRecord]
-    fileprivate let origin:OfflineInstalledExecutableInventory
+    fileprivate let origin:MembersOrigin
     private let snapshots:[String:Data]
-    private init(manifest:ApplianceManifest,records:[ExecutableMemberRecord],snapshots:[String:Data],origin:OfflineInstalledExecutableInventory) {
+    private init(manifest:ApplianceManifest,records:[ExecutableMemberRecord],snapshots:[String:Data],origin:MembersOrigin) {
         manifestDigest=manifest.digest; self.records=records; self.snapshots=snapshots; self.origin=origin
+    }
+    // Stage 2 Task 14a (contract S14, review N3; scan X18): the native members. RECORDS are the executable-members.json
+    // sidecar's rows, which finalize derives on the Mac from the verified input archives and the payload. Each row must be
+    // the fixed mapping's row at its position (component, member path, installed path) and name its manifest
+    // component's artifact; a direct member (no member path) is that artifact itself. BYTES are the read-back files,
+    // hashed and size-checked against each row. The origin is .native(manifestDigest:); nothing here makes an inventory.
+    static func native(manifest:ApplianceManifest,records:[ExecutableMemberRecord],bytes:[String:Data]) throws -> ValidatedExecutableMembers {
+        let mapping = OfflineInstalledExecutableInventory.mapping
+        guard records.count == mapping.count else { throw ApplianceFailure.artifactMismatch }
+        for (row,expected) in zip(records,mapping) {
+            guard row.componentID == expected.0, row.memberPath == expected.1, row.installedPath == expected.2,
+                  let artifact = manifest.componentSHA256(expected.0), row.artifactSHA256 == artifact,
+                  row.sizeBytes > 0 else { throw ApplianceFailure.artifactMismatch }
+            if expected.1.isEmpty {
+                guard row.memberSHA256 == artifact,
+                      row.sizeBytes == manifest.componentSize(expected.0) else { throw ApplianceFailure.artifactMismatch }
+            }
+        }
+        guard Set(bytes.keys) == Set(records.map(\.installedPath)) else { throw ApplianceFailure.artifactMismatch }
+        for row in records {
+            guard let data = bytes[row.installedPath], data.count == row.sizeBytes,
+                  applianceHash(data) == row.memberSHA256 else { throw ApplianceFailure.artifactMismatch }
+        }
+        return ValidatedExecutableMembers(manifest:manifest,records:records,snapshots:bytes,origin:.native(manifestDigest:manifest.digest))
     }
     // Explicit inert byte validation only. Archive membership was established by
     // the Python producer; transported rows cannot confer its nominal authority.
@@ -244,7 +373,7 @@ final class ValidatedExecutableMembers: @unchecked Sendable {
             guard let data=bytes[row.installedPath], data.count == row.sizeBytes,
                   applianceHash(data) == row.memberSHA256 else { throw ApplianceFailure.artifactMismatch }
         }
-        return ValidatedExecutableMembers(manifest:manifest,records:records,snapshots:bytes,origin:origin)
+        return ValidatedExecutableMembers(manifest:manifest,records:records,snapshots:bytes,origin:.offline(origin))
     }
     fileprivate func recheck() throws {
         for row in records {
@@ -255,9 +384,8 @@ final class ValidatedExecutableMembers: @unchecked Sendable {
 }
 
 final class InstalledExecutableInventory: @unchecked Sendable {
-    // No native population adapter/factory exists. A future reviewed adapter must
-    // establish original input/member/base/population ownership before it can
-    // call this private initializer; a hash getter cannot implement this type.
+    // Only native(members:appliance:readBack:) (Stage 2 Task 14a) calls this private initializer: it establishes the
+    // native members, the verified base and the read-back ownership first; a hash getter cannot implement this type.
     private let members:ValidatedExecutableMembers, appliance:ArtifactVerifiedAppliance
     private let installed:[String:RetainedArtifact]
     private init(members:ValidatedExecutableMembers,appliance:ArtifactVerifiedAppliance,installed:[String:RetainedArtifact]) {
@@ -267,9 +395,40 @@ final class InstalledExecutableInventory: @unchecked Sendable {
         guard let inventory=value as? InstalledExecutableInventory else { throw ApplianceFailure.qualificationUnavailable }
         return inventory
     }
-    // compA M-5: unexercised. No test executes pins(manifest:), because no
-    // reviewed native population adapter can construct this type yet; that
-    // adapter's review must add tests that execute it.
+    // Stage 2 Task 14a (contract S14; S2-D20 B, ruling Q11 as widened by S2-R2): the native inventory, from construction's
+    // read-back of the seven installed programs out of the built base image (READBACK: readback.json and the seven files,
+    // each under its installed path's last component). It requires, in this order:
+    // - members of the native origin (offline-origin members are refused: qualificationUnavailable);
+    // - a manifest whose composition may run natively: v2 (scan X26; never the shared requireComposition() alone);
+    // - members of this manifest, and assemblyMode NATIVE_ARM64_LINUX (identityMismatch);
+    // - readback.json's baseSHA256 equal to the verified base artifact (identityMismatch);
+    // - readback.json exact: exactly the seven installed programs (else invalidManifest), the members' paths, each listed
+    //   with its member's SHA-256 and size;
+    // - each file retained as a RetainedArtifact whose bytes hash to its member record, safe (no write or set-id bit) and
+    //   single-linked (artifactMismatch).
+    // The members and the base are rechecked before and after, as pins(manifest:) does on every call.
+    static func native(members:ValidatedExecutableMembers,appliance:ArtifactVerifiedAppliance,readBack:URL) throws -> InstalledExecutableInventory {
+        guard case .native(let origin) = members.origin else { throw ApplianceFailure.qualificationUnavailable }
+        let manifest = appliance.manifest
+        try manifest.requireNativeComposition()
+        guard origin == manifest.digest, members.manifestDigest == manifest.digest,
+              manifest.assemblyMode == "NATIVE_ARM64_LINUX" else { throw ApplianceFailure.identityMismatch }
+        try members.recheck(); try appliance.recheckPopulationBase()
+        let record = try NativeSidecar.readBackRecord(try NativeSidecar.read(NativeSidecar.readBackRecordName,in:readBack))
+        guard record.baseSHA256 == appliance.baseSHA256 else { throw ApplianceFailure.identityMismatch }
+        var installed:[String:RetainedArtifact] = [:]
+        for row in members.records {
+            guard let file = record.files[row.installedPath], file.sha256 == row.memberSHA256, file.size == row.sizeBytes
+                  else { throw ApplianceFailure.artifactMismatch }
+            let owner = try RetainedArtifact(url:readBack.appendingPathComponent(NativeSidecar.readBackName(row.installedPath)),
+                                             hash:row.memberSHA256,size:row.sizeBytes)
+            try owner.checkSafe(); installed[row.installedPath] = owner
+        }
+        try members.recheck(); try appliance.recheckPopulationBase()
+        for owner in installed.values { try owner.checkSafe() }
+        return InstalledExecutableInventory(members:members,appliance:appliance,installed:installed)
+    }
+    // compA M-5: executed by the Task 14a tests (contract S14) through native(members:appliance:readBack:).
     func pins(manifest:ApplianceManifest) throws -> [String:String] {
         try manifest.requireComposition()
         try manifest.requireNativeComposition()
@@ -347,7 +506,8 @@ final class OfflineInstalledExecutableInventory: @unchecked Sendable {
     // Exercises the shared retained-byte/population contract with inert files;
     // even complete byte equality returns this separately typed offline result.
     func observeOfflinePopulation(members:ValidatedExecutableMembers,originalBase:ArtifactVerifiedAppliance,installedLocations:[String:URL]) throws -> OfflineInstalledExecutableInventory {
-        guard originalBase === appliance, members.origin === self, members.manifestDigest == manifestDigest, members.records == records else { throw ApplianceFailure.identityMismatch }
+        guard originalBase === appliance, case .offline(let origin) = members.origin, origin === self,
+              members.manifestDigest == manifestDigest, members.records == records else { throw ApplianceFailure.identityMismatch }
         guard Set(installedLocations.keys) == Set(records.map(\.installedPath)) else { throw ApplianceFailure.artifactMismatch }
         try members.recheck(); try appliance.recheckPopulationBase()
         var retained:[String:RetainedArtifact]=[:]

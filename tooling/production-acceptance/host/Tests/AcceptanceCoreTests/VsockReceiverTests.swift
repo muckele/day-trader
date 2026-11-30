@@ -286,3 +286,40 @@ private final class ForbiddenCounter: @unchecked Sendable {
     func hit() { lock.withLock { count += 1 } }
     var hits:Int { lock.withLock { count } }
 }
+
+// MARK: - Stage 2 Task 14a (contract S8; ruling S2-R44, Task 13 re-review N2)
+extension VsockReceiverTests {
+    // N2: an attribution carries the receiver that made it. Another receiver refuses it: it reads nothing, changes none of
+    // the owner's counts, closes nothing, and is itself forbidden (a run has one receiver; a foreign attribution is a
+    // wiring fault, so it fails closed). The owner still reads it normally.
+    @Test func read_refuses_an_attribution_from_another_receiver() throws {
+        let n = nonce(21), owner = Port4050Receiver(), foreign = Port4050Receiver()
+        let window = try ReceiverWindow(nonce:n,positive:true)
+        try owner.open(window:window); try foreign.open(window:window)
+        let stream = payloadStream(nonce:n)
+        let attribution = owner.accept(stream:stream)
+        #expect(attribution.attributed)
+        foreign.read(attribution)
+        #expect(stream.requested.isEmpty && stream.closed == 0)
+        #expect(!foreign.healthy && foreign.positiveAccepts == 0 && foreign.acceptsTotal == 0)
+        #expect(owner.healthy && owner.positiveAccepts == 0)
+        owner.read(attribution)
+        #expect(owner.positiveAccepts == 1 && owner.healthy && stream.closed == 1)
+        #expect(try owner.close(window) == 1)
+        #expect(try foreign.close(window) == 0 && !foreign.healthy)   // nothing was attributed to it
+    }
+    // N2: an attribution never read by the close timeout is forbidden, and its stream is closed by the receiver then; a
+    // later read of it reads and counts nothing.
+    @Test func close_timeout_closes_the_stream_of_an_unread_attribution() throws {
+        let n = nonce(22), receiver = Port4050Receiver(), window = try ReceiverWindow(nonce:n,positive:true)
+        try receiver.open(window:window)
+        let stream = payloadStream(nonce:n)
+        let attribution = receiver.accept(stream:stream)   // accepted in the delegate, never handed to a reader
+        #expect(attribution.attributed && stream.closed == 0)
+        let count = try receiver.close(window)
+        #expect(count == 0 && !receiver.healthy)
+        #expect(stream.closed == 1 && stream.requested.isEmpty)
+        receiver.read(attribution)
+        #expect(stream.requested.isEmpty && stream.closed == 1 && receiver.positiveAccepts == 0)
+    }
+}

@@ -158,6 +158,10 @@ private struct BootstrapRunFixture {
         let manifest = try ApplianceManifest.decode(try applianceFixture.wire(applianceObject))
         let appliance = try manifest.verifyArtifacts(locations:applianceFixture.locations,
                                                       expectedManifestDigest:manifest.digest)
+        try self.init(appliance:appliance,durationMs:durationMs)
+    }
+    // Stage 2 Task 14a: a run over APPLIANCE (the native export's, for the native composition tests).
+    init(appliance:ArtifactVerifiedAppliance,durationMs:Int = 30) throws {
         let fixture = try BrokerTests.fixture()
         let options = fixture["options"] as! [String:Any]
         let expected = options["expected"] as! [String:[String:Any]]
@@ -368,6 +372,8 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
                                     epoch:Int = 1, generation:Int = 1,
                                     wall:Int = 100, monotonic:Int = 10,
                                     challenge:String? = issuedChallengeAnswer, rawKey:Bool = false,
+                                    rolePolicyDigest:String = String(repeating:"d",count:64),
+                                    programPins:[String:String]? = nil,
                                     mutate:(([String:Any]) -> [String:Any])? = nil) throws -> Data {
         let path = try #require(ProcessInfo.processInfo.environment["BOOTSTRAP_V1_HANDOFF_INPUT"])
         let data = try Data(contentsOf:URL(fileURLWithPath:path))
@@ -388,9 +394,12 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
         proxy["configIdentity"] = run.binding.configIdentity
         proxy["expiresAt"] = run.binding.expiresAt
         payload["proxy"] = proxy
-        let fixture=try ApplianceFixture()
-        let inventory=try OfflineInstalledExecutableInventory.decode(fixture.inventoryBytes(),appliance:run.appliance)
-        let retainedPins=Dictionary(uniqueKeysWithValues:inventory.records.map { ($0.installedPath,$0.memberSHA256) })
+        let retainedPins:[String:String]
+        if let programPins { retainedPins=programPins } else {
+            let fixture=try ApplianceFixture()
+            let inventory=try OfflineInstalledExecutableInventory.decode(fixture.inventoryBytes(),appliance:run.appliance)
+            retainedPins=Dictionary(uniqueKeysWithValues:inventory.records.map { ($0.installedPath,$0.memberSHA256) })
+        }
         var roles = payload["roles"] as! [[String:Any]]
         for index in roles.indices {
             roles[index]["runId"] = run.binding.runID
@@ -409,7 +418,7 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
         binding["runId"] = run.binding.runID
         binding["manifestDigest"] = run.appliance.manifest.digest
         binding["configIdentity"] = run.binding.configIdentity
-        binding["rolePolicyDigest"] = String(repeating:"d",count:64)
+        binding["rolePolicyDigest"] = rolePolicyDigest
         binding["expiresAtMs"] = run.binding.expiresAt
         binding["epoch"] = epoch
         composition["binding"] = binding
@@ -443,6 +452,19 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
             rolePolicyDigest:String(repeating:"d",count:64),epoch:1,generation:1,
             probeEpochDigest:String(repeating:"e",count:64),fixtureInventoryDigest:String(repeating:"f",count:64),
             proxyRuntimeID:String(repeating:"b",count:32),nonces:nonces)
+    }
+
+    // C10-60 (Stage 2 Task 14a): activateBrowser needs a composition qualification. The activation tests therefore admit
+    // through an offline composition, with the same run, lifecycle and clock, whose probe answers composition HANDOFFs
+    // (sequences 1...HANDOFFS, the last repeated); the activation path under test is unchanged.
+    private func activationQualification(_ run:RunConfiguration, handoffs:Int = 2,
+                                         lifecycle:any BootstrapLifecyclePort & BootstrapOwnedLifecycle,
+                                         clock:BootstrapTestClock) throws -> (q:BootstrapQualification,probe:BootstrapProbeFake) {
+        let originals=runtimeRows()
+        let probe=BootstrapProbeFake(try (1...handoffs).map { try compositionHandoff(run,originals:originals,sequence:$0) })
+        let q=try OfflineVMHost.bootstrapCheck(run:run,composition:offlineComposition(run,probe:probe,lifecycle:lifecycle,
+                                                                                    clock:clock,originals:originals))
+        return (q,probe)
     }
 
     @Test func v1_review_initial_capture_preserves_typed_failure_and_stops_original_owner() throws {
@@ -1318,15 +1340,13 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
     }
     @Test func local_n5_typed_capture_failure_remains_sticky_at_every_gate_entry() throws {
         // T10-13: one sequence-1 legacy handoff per run, so each qualification
-        // here has its own run; the literal-wire path captures again only
-        // through activateBrowser (requireBrowserAdmission is composition-only).
+        // here has its own run. Since C10-60 (Stage 2 Task 14a) only a composition
+        // qualification captures again (activateBrowser and requireBrowserAdmission).
         let originalRun = try BootstrapRunFixture().run, run = try BootstrapRunFixture().run
         let original = try OfflineVMHost.bootstrapCheck(run:originalRun,
             probe:BootstrapProbeFake([try handoff(originalRun)]),lifecycle:BootstrapLifecycleFake(),
             executables:try executableAuthority(originalRun),clock:BootstrapTestClock())
-        let probe = BootstrapProbeFake([try handoff(run),try handoff(run,sequence:2)])
-        let q = try OfflineVMHost.bootstrapCheck(run:run,probe:probe,lifecycle:BootstrapLifecycleFake(),
-            executables:try executableAuthority(run),clock:BootstrapTestClock())
+        let (q,probe) = try activationQualification(run,lifecycle:BootstrapLifecycleFake(),clock:BootstrapTestClock())
         probe.onCapture = { throw BootstrapCleanupFailure(cleanup:original) }
         for operation in [{ try q.activateBrowser(BootstrapActivationFake()) },
                           { _ = try q.requireBrowserAdmission() },
@@ -1344,9 +1364,7 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
 
     @Test func local_n3_pending_early_stop_is_compensated_after_preparation_settles() throws {
         let run = try BootstrapRunFixture().run, lifecycle = BootstrapLifecycleFake()
-        let q = try OfflineVMHost.bootstrapCheck(run:run,
-            probe:BootstrapProbeFake([try handoff(run),try handoff(run,sequence:2)]),
-            lifecycle:lifecycle,executables:try executableAuthority(run),clock:BootstrapTestClock())
+        let q = try activationQualification(run,lifecycle:lifecycle,clock:BootstrapTestClock()).q
         let activation = BootstrapActivationFake()
         let prepared=DispatchSemaphore(value:0), settle=DispatchSemaphore(value:0)
         let entered=DispatchSemaphore(value:0), release=DispatchSemaphore(value:0)
@@ -1373,9 +1391,7 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
 
     @Test func local_n3_terminal_drift_before_registration_prevents_prepare() throws {
         let run = try BootstrapRunFixture().run, lifecycle = BootstrapLifecycleFake()
-        let q = try OfflineVMHost.bootstrapCheck(run:run,
-            probe:BootstrapProbeFake([try handoff(run),try handoff(run,sequence:2)]),
-            lifecycle:lifecycle,executables:try executableAuthority(run),clock:BootstrapTestClock())
+        let q = try activationQualification(run,lifecycle:lifecycle,clock:BootstrapTestClock()).q
         let activation = BootstrapActivationFake()
         activation.onCleanup = { lifecycle.triggerDrift() }
         #expect(throws:VMFailure.self) { try q.activateBrowser(activation) }
@@ -1385,9 +1401,7 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
 
     @Test func local_n3_late_preparation_is_compensated_after_early_stop() throws {
         let run = try BootstrapRunFixture().run, lifecycle = BootstrapLifecycleFake()
-        let q = try OfflineVMHost.bootstrapCheck(run:run,
-            probe:BootstrapProbeFake([try handoff(run),try handoff(run,sequence:2)]),
-            lifecycle:lifecycle,executables:try executableAuthority(run),clock:BootstrapTestClock())
+        let q = try activationQualification(run,lifecycle:lifecycle,clock:BootstrapTestClock()).q
         let activation = BootstrapActivationFake()
         activation.onPrepare = { lifecycle.triggerDrift() }
         #expect(throws:VMFailure.self) { try q.activateBrowser(activation) }
@@ -1397,9 +1411,7 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
     @Test func local_n5_pending_role_and_lifecycle_cleanup_stays_visible() throws {
         for stopRole in [true,false] {
             let run = try BootstrapRunFixture().run, lifecycle = BootstrapLifecycleFake()
-            let q = try OfflineVMHost.bootstrapCheck(run:run,
-                probe:BootstrapProbeFake([try handoff(run),try handoff(run,sequence:2)]),
-                lifecycle:lifecycle,executables:try executableAuthority(run),clock:BootstrapTestClock())
+            let q = try activationQualification(run,lifecycle:lifecycle,clock:BootstrapTestClock()).q
             let activation = BootstrapActivationFake(); try q.activateBrowser(activation)
             let entered=DispatchSemaphore(value:0), release=DispatchSemaphore(value:0), done=DispatchSemaphore(value:0)
             let stop:@Sendable () -> Void = { entered.signal(); _ = release.wait(timeout:.now() + .seconds(2)) }
@@ -1424,9 +1436,7 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
 
     @Test func round4_expiry_after_authorize_cannot_publish_success() throws {
         let run = try BootstrapRunFixture().run, clock = BootstrapTestClock()
-        let q = try OfflineVMHost.bootstrapCheck(run:run,
-            probe:BootstrapProbeFake([try handoff(run),try handoff(run,sequence:2)]),
-            lifecycle:BootstrapLifecycleFake(),executables:try executableAuthority(run),clock:clock)
+        let q = try activationQualification(run,lifecycle:BootstrapLifecycleFake(),clock:clock).q
         let activation = BootstrapActivationFake()
         activation.handle.afterEffect = { clock.replace([.init(wall:190,monotonic:10010)]) }
         #expect(throws:VMFailure.self) { try q.activateBrowser(activation) }
@@ -1435,9 +1445,7 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
 
     @Test func round4_drift_during_prepare_retains_uncertain_owner() throws {
         let run = try BootstrapRunFixture().run, lifecycle = BootstrapLifecycleFake()
-        let q = try OfflineVMHost.bootstrapCheck(run:run,
-            probe:BootstrapProbeFake([try handoff(run),try handoff(run,sequence:2)]),
-            lifecycle:lifecycle,executables:try executableAuthority(run),clock:BootstrapTestClock())
+        let q = try activationQualification(run,lifecycle:lifecycle,clock:BootstrapTestClock()).q
         let activation = BootstrapActivationFake(); activation.handle.uncertain = true
         activation.onPrepare = { lifecycle.triggerDrift() }
         #expect(throws:BootstrapCleanupFailure.self) { try q.activateBrowser(activation) }
@@ -1446,9 +1454,7 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
 
     @Test func round4_prepare_throw_retains_original_cleanup_authority() throws {
         let run = try BootstrapRunFixture().run
-        let q = try OfflineVMHost.bootstrapCheck(run:run,
-            probe:BootstrapProbeFake([try handoff(run),try handoff(run,sequence:2)]),
-            lifecycle:BootstrapLifecycleFake(),executables:try executableAuthority(run),clock:BootstrapTestClock())
+        let q = try activationQualification(run,lifecycle:BootstrapLifecycleFake(),clock:BootstrapTestClock()).q
         let activation = BootstrapActivationFake(); activation.handle.uncertain = true
         activation.onPrepare = { throw VMFailure.admissionUnavailable }
         #expect(throws:BootstrapCleanupFailure.self) { try q.activateBrowser(activation) }
@@ -1457,9 +1463,7 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
 
     @Test func round4_cleanup_duration_is_at_most_sixty_seconds() throws {
         let run = try BootstrapRunFixture().run, clock = BootstrapTestClock(), lifecycle = BootstrapLifecycleFake()
-        let q = try OfflineVMHost.bootstrapCheck(run:run,
-            probe:BootstrapProbeFake([try handoff(run),try handoff(run,sequence:2)]),
-            lifecycle:lifecycle,executables:try executableAuthority(run),clock:clock)
+        let q = try activationQualification(run,lifecycle:lifecycle,clock:clock).q
         let activation = BootstrapActivationFake(); try q.activateBrowser(activation)
         activation.handle.onStop = { clock.replace([.init(wall:100,monotonic:60010)]) }
         lifecycle.triggerDrift()
@@ -1469,9 +1473,7 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
 
     @Test func round4_late_activation_compensates_after_uncertain_early_stop() throws {
         let run = try BootstrapRunFixture().run, lifecycle = BootstrapLifecycleFake()
-        let q = try OfflineVMHost.bootstrapCheck(run:run,
-            probe:BootstrapProbeFake([try handoff(run),try handoff(run,sequence:2)]),
-            lifecycle:lifecycle,executables:try executableAuthority(run),clock:BootstrapTestClock())
+        let q = try activationQualification(run,lifecycle:lifecycle,clock:BootstrapTestClock()).q
         let activation = BootstrapActivationFake(); activation.handle.uncertain = true
         activation.handle.afterEffect = {
             lifecycle.triggerDrift()
@@ -1485,9 +1487,7 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
 
     @Test func round4_all_owners_share_remaining_cleanup_budget() throws {
         let run = try BootstrapRunFixture().run, clock = BootstrapTestClock(), lifecycle = BootstrapLifecycleFake()
-        let q = try OfflineVMHost.bootstrapCheck(run:run,
-            probe:BootstrapProbeFake([try handoff(run),try handoff(run,sequence:2)]),
-            lifecycle:lifecycle,executables:try executableAuthority(run),clock:clock)
+        let q = try activationQualification(run,lifecycle:lifecycle,clock:clock).q
         let activation = BootstrapActivationFake(); try q.activateBrowser(activation)
         activation.handle.onStop = { clock.replace([.init(wall:100,monotonic:20010)]) }
         lifecycle.onStop = { clock.replace([.init(wall:100,monotonic:60010)]) }
@@ -1501,9 +1501,7 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
 
     @Test func round4_never_completing_stop_has_bounded_wait_and_retained_owner() throws {
         let run = try BootstrapRunFixture().run, clock = BootstrapTestClock(), lifecycle = BootstrapLifecycleFake()
-        let q = try OfflineVMHost.bootstrapCheck(run:run,
-            probe:BootstrapProbeFake([try handoff(run),try handoff(run,sequence:2)]),
-            lifecycle:lifecycle,executables:try executableAuthority(run),clock:clock)
+        let q = try activationQualification(run,lifecycle:lifecycle,clock:clock).q
         let activation = BootstrapActivationFake(); try q.activateBrowser(activation)
         let release=DispatchSemaphore(value:0), completed=DispatchSemaphore(value:0), stopped=DispatchSemaphore(value:0)
         activation.handle.onStop = {
@@ -1726,10 +1724,9 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
 
     @Test func current_use_resamples_clock_observation_and_one_use_activation() throws {
         let run = try BootstrapRunFixture().run
-        let probe = BootstrapProbeFake([try handoff(run),try handoff(run,sequence:2,wall:101,monotonic:11)])
         let clock = BootstrapTestClock([.init(wall:100,monotonic:10),.init(wall:100,monotonic:10),
                                         .init(wall:100,monotonic:10),.init(wall:101,monotonic:11),.init(wall:101,monotonic:11)])
-        let qualification = try OfflineVMHost.bootstrapCheck(run:run,probe:probe,lifecycle:BootstrapLifecycleFake(),executables:try executableAuthority(run),clock:clock)
+        let (qualification,probe) = try activationQualification(run,lifecycle:BootstrapLifecycleFake(),clock:clock)
         let activation = BootstrapActivationFake(); try qualification.activateBrowser(activation)
         #expect(activation.handle.calls == 1); #expect(probe.requested.count == 2)
         #expect(throws:VMFailure.terminal) { try qualification.activateBrowser(activation) }
@@ -1737,9 +1734,8 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
 
     @Test func reentrant_activation_runs_once_and_compensates_owned_handle() throws {
         let run = try BootstrapRunFixture().run
-        let probe = BootstrapProbeFake([try handoff(run),try handoff(run,sequence:2),try handoff(run,sequence:3)])
         let clock = BootstrapTestClock(Array(repeating:.init(wall:100,monotonic:10),count:20))
-        let qualification = try OfflineVMHost.bootstrapCheck(run:run,probe:probe,lifecycle:BootstrapLifecycleFake(),executables:try executableAuthority(run),clock:clock)
+        let qualification = try activationQualification(run,handoffs:3,lifecycle:BootstrapLifecycleFake(),clock:clock).q
         let activation = BootstrapActivationFake()
         activation.handle.callback = { #expect(throws:BootstrapCleanupFailure.self) { try qualification.activateBrowser(activation) } }
         #expect(throws:VMFailure.self) { try qualification.activateBrowser(activation) }
@@ -1750,10 +1746,8 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
     @Test func delayed_authorize_and_ordinary_failure_cleanup_all_owned_handles() throws {
         let run = try BootstrapRunFixture().run
         let lifecycle = BootstrapLifecycleFake()
-        let probe = BootstrapProbeFake([try handoff(run),try handoff(run,sequence:2)])
         let clock = BootstrapTestClock(Array(repeating:.init(wall:100,monotonic:10),count:30))
-        let qualification = try OfflineVMHost.bootstrapCheck(run:run,probe:probe,lifecycle:lifecycle,
-            executables:try executableAuthority(run),clock:clock)
+        let qualification = try activationQualification(run,lifecycle:lifecycle,clock:clock).q
         let activation = BootstrapActivationFake()
         activation.handle.callback = { clock.replace([.init(wall:190,monotonic:10010)]) }
         #expect(throws:VMFailure.self) { try qualification.activateBrowser(activation) }
@@ -1762,10 +1756,11 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
         #expect(lifecycle.stops == 1)
 
         let lifecycle2 = BootstrapLifecycleFake(), run2 = try BootstrapRunFixture().run
-        var malformed = try handoff(run2,sequence:2); malformed.append(0)
-        let q2 = try OfflineVMHost.bootstrapCheck(run:run2,
-            probe:BootstrapProbeFake([try handoff(run2),malformed]),lifecycle:lifecycle2,
-            executables:try executableAuthority(run2),clock:BootstrapTestClock())
+        let originals2 = runtimeRows()
+        var malformed = try compositionHandoff(run2,originals:originals2,sequence:2); malformed.append(0)
+        let q2 = try OfflineVMHost.bootstrapCheck(run:run2,composition:offlineComposition(run2,
+            probe:BootstrapProbeFake([try compositionHandoff(run2,originals:originals2),malformed]),lifecycle:lifecycle2,
+            clock:BootstrapTestClock(),originals:originals2))
         #expect(throws:VMFailure.self) { try q2.activateBrowser(BootstrapActivationFake()) }
         #expect(lifecycle2.stops == 1)
     }
@@ -1791,7 +1786,7 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
         let expiryClock = BootstrapTestClock(Array(repeating:.init(wall:100,monotonic:10),count:4)
                                               + [.init(wall:100,monotonic:10),.init(wall:190,monotonic:11)])
         let expiryRun = try BootstrapRunFixture().run
-        let expiring = try OfflineVMHost.bootstrapCheck(run:expiryRun,probe:BootstrapProbeFake([try handoff(expiryRun)]),lifecycle:BootstrapLifecycleFake(),executables:try executableAuthority(expiryRun),clock:expiryClock)
+        let expiring = try activationQualification(expiryRun,handoffs:1,lifecycle:BootstrapLifecycleFake(),clock:expiryClock).q
         #expect(throws:VMFailure.expired) { try expiring.activateBrowser(BootstrapActivationFake()) }
         #expect(throws:VMFailure.terminal) { try expiring.activateBrowser(BootstrapActivationFake()) }
 
@@ -1815,9 +1810,7 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
         #expect(lifecycle.stops == 1)
 
         let live = BootstrapLifecycleFake(), liveRun = try BootstrapRunFixture().run
-        let q = try OfflineVMHost.bootstrapCheck(run:liveRun,
-            probe:BootstrapProbeFake([try handoff(liveRun),try handoff(liveRun,sequence:2)]),
-            lifecycle:live,executables:try executableAuthority(liveRun),clock:BootstrapTestClock())
+        let q = try activationQualification(liveRun,lifecycle:live,clock:BootstrapTestClock()).q
         let activation = BootstrapActivationFake(); try q.activateBrowser(activation)
         live.triggerDrift(); live.triggerDrift()
         #expect(activation.handle.calls == 1); #expect(activation.handle.stops == 1)
@@ -1827,9 +1820,7 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
 
     @Test func partial_activation_error_and_uncertain_cleanup_remain_terminal() throws {
         let run = try BootstrapRunFixture().run, lifecycle = BootstrapLifecycleFake()
-        let q = try OfflineVMHost.bootstrapCheck(run:run,
-            probe:BootstrapProbeFake([try handoff(run),try handoff(run,sequence:2)]),
-            lifecycle:lifecycle,executables:try executableAuthority(run),clock:BootstrapTestClock())
+        let q = try activationQualification(run,lifecycle:lifecycle,clock:BootstrapTestClock()).q
         let activation = BootstrapActivationFake()
         activation.handle.uncertain = true
         activation.handle.afterEffect = { throw VMFailure.admissionUnavailable }
@@ -1947,7 +1938,8 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
             #expect(probe.challenges == [testHostChallenge,countingChallenge(sequence:2)])
         }
         // Guest observedWall/observedMonotonic are guest-local: 0 and 2^53-1 both
-        // admit on the composition (initial and current) and the literal-wire paths.
+        // admit on the composition (initial and current) and the literal-wire (initial) paths;
+        // a literal-wire qualification has no current check since C10-60 (Stage 2 Task 14a).
         for observed in [0,9007199254740991] {
             let run=try BootstrapRunFixture().run
             let probe=BootstrapProbeFake([
@@ -1962,11 +1954,11 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
             let legacy=try BootstrapRunFixture().run
             #expect(throws:Never.self) {
                 let q=try OfflineVMHost.bootstrapCheck(run:legacy,probe:BootstrapProbeFake([
-                    try handoff(legacy,wall:observed,monotonic:observed),
-                    try handoff(legacy,sequence:2,wall:observed,monotonic:observed)]),
+                    try handoff(legacy,wall:observed,monotonic:observed)]),
                     lifecycle:BootstrapLifecycleFake(),executables:try executableAuthority(legacy),
                     clock:BootstrapTestClock())
-                try q.activateBrowser(BootstrapActivationFake())
+                let proof=try q.currentProofWithoutActivation()
+                #expect(proof.observedWall == observed); #expect(proof.observedMonotonic == observed)
             }
         }
     }
@@ -2354,5 +2346,186 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
         #expect(value["hostWallMs"] == .integer(1764086400000))
         // A v1 composition never builds a native INIT.
         #expect(throws:VMFailure.admissionUnavailable) { _=try build(try BootstrapRunFixture(durationMs:60000).run) }
+    }
+}
+
+// MARK: - Stage 2 Task 14a (contract S14; scan X2, X26; rulings S2-R2, S2-R50, S2-R51; C10-60)
+extension BootstrapGateTests {
+    fileprivate struct NativeRun {
+        let run:RunConfiguration, population:NativeBootstrapPopulationAuthority, readBack:URL
+        let guest:ScriptedSerialGuest, port:SerialBootstrapPort, clock:SerialTestClock, rolePolicyDigest:String
+        let originals:[[String:Any]]
+    }
+    // A native run over the native export (NATIVE_SIDECARS_INPUT): the population from the members sidecar and the
+    // read-back; INIT built by BootstrapInit.build(run:…) from the run, the host-fixed rolePolicyDigest and epoch, the
+    // receiver-catalogue and runtime-identity sidecars and the population's pins (the call Task 14b's bootstrap-check
+    // makes); and the port over a scripted guest whose HANDOFF answers each CHALLENGE (CHANGE edits a HANDOFF's
+    // payload at a sequence). The port's device attestation is the run configuration's.
+    fileprivate func nativeRun(initial:Int = 1, rawKey:Bool = false,
+                               change:((Int,[String:Any]) -> [String:Any])? = nil,
+                               handoffRolePolicy:String? = nil, handoffEpoch:Int = 1, handoffGeneration:Int = 1) throws -> NativeRun {
+        let n = try NativeApplianceFixture(), appliance = try n.verified(), m = appliance.manifest
+        let run = try BootstrapRunFixture(appliance:appliance,durationMs:60000).run
+        let members = try ValidatedExecutableMembers.native(manifest:m,records:try n.records(),bytes:try n.readBackBytes())
+        let readBack = try n.readBack()
+        let population = try NativeVMHost.qualifyBootstrapPopulation(run:run,members:members,readBack:readBack)
+        let rolePolicyDigest = try NativeBootstrapComposition.rolePolicyDigest(for:m)
+        let inventory = try NativeSidecar.receiverInventory(try n.sidecar("receiver-catalogue.json"),manifest:m)
+        let identity = try NativeSidecar.runtimeIdentity(try n.sidecar("runtime-identity.json"),manifest:m)
+        let clock = SerialTestClock(monotonic:10,wall:100), originals = runtimeRows()
+        // The guest pins what INIT carries; the test double takes them from the members sidecar itself.
+        let rows = try #require(try n.document("executable-members.json")["members"] as? [[String:Any]])
+        let pins = Dictionary(uniqueKeysWithValues:rows.map { ($0["installedPath"] as! String,$0["memberSHA256"] as! String) })
+        let guest = ScriptedSerialGuest(clock:clock) { challenge,sequence in
+            try self.compositionHandoff(run,originals:originals,sequence:sequence,epoch:sequence == initial ? handoffEpoch:1,
+                generation:sequence == initial ? handoffGeneration:1,challenge:challenge,rawKey:rawKey && sequence == initial,
+                rolePolicyDigest:sequence == initial ? (handoffRolePolicy ?? rolePolicyDigest):rolePolicyDigest,programPins:pins,
+                mutate:change.map { edit in { edit(sequence,$0) } })
+        }
+        let receiver = Port4050Receiver(); guest.receiver = receiver; guest.start()
+        let configuration = try appliance.runConfiguration()
+        let port = SerialBootstrapPort(io:guest,clock:clock,receiver:receiver,devices:BootstrapDeviceAttestation(configuration:configuration.configuration))
+        try port.open(initial:try BootstrapInit.build(run:run,mode:.gate,rolePolicyDigest:rolePolicyDigest,epoch:NativeBootstrapComposition.epoch,
+            runtimeIdentity:identity.runtime,inventory:inventory,programPins:population.programPins,
+            hostWallMs:identity.buildEpochMs,buildEpochMs:identity.buildEpochMs))
+        return NativeRun(run:run,population:population,readBack:readBack,guest:guest,port:port,clock:clock,
+                         rolePolicyDigest:rolePolicyDigest,originals:originals)
+    }
+    fileprivate func compose(_ r:NativeRun) throws -> NativeBootstrapComposition {
+        try NativeVMHost.composeBootstrap(run:r.run,port:r.port,population:r.population,clock:r.clock,nonces:BootstrapCountingNonceFake())
+    }
+
+    // C10-60 (brief): activation needs a composition. A literal-wire qualification's activateBrowser is refused before any
+    // capture or preparation, and the qualification is then terminal; the same handoffs would otherwise activate.
+    @Test func activate_browser_rejected_without_composition_or_native_constructor() throws {
+        let run = try BootstrapRunFixture().run
+        let probe = BootstrapProbeFake([try handoff(run),try handoff(run,sequence:2)])
+        let qualificationWithoutComposition = try OfflineVMHost.bootstrapCheck(run:run,probe:probe,lifecycle:BootstrapLifecycleFake(),
+            executables:try executableAuthority(run),clock:BootstrapTestClock())
+        let port = BootstrapActivationFake()
+        #expect(throws:VMFailure.admissionUnavailable) { try qualificationWithoutComposition.activateBrowser(port) }
+        #expect(port.preparations == 0 && port.handle.calls == 0 && probe.requested.count == 1)
+        #expect(throws:VMFailure.terminal) { _ = try qualificationWithoutComposition.currentProofWithoutActivation() }
+        // A qualification from the native constructor activates (its composition answers the current challenge).
+        let r = try #require(try? nativeRun())
+        let q = try #require(try? NativeVMHost.bootstrapCheck(run:r.run,composition:try compose(r)))
+        let native = BootstrapActivationFake()
+        #expect(throws:Never.self) { try q.activateBrowser(native) }
+        #expect(native.preparations == 1 && native.handle.calls == 1)
+    }
+
+    // X2 / S2-R2: the native composition adopts the guest-minted expectations from the first MAC-verified HANDOFF, with
+    // the host-fixed rolePolicyDigest (the manifest's rolePolicy component) and epoch 1, and then supervises 15 checks.
+    @Test func native_composition_adopts_the_first_handoff_and_supervises_15_checks() throws {
+        let r = try #require(try? nativeRun())
+        let n = try NativeApplianceFixture()
+        let component = try #require((n.object["components"] as? [[String:Any]])?.first { $0["id"] as? String == "rolePolicy" }?["sha256"] as? String)
+        #expect(r.rolePolicyDigest == component && NativeBootstrapComposition.epoch == 1)
+        let composition = try #require(try? compose(r))
+        #expect(composition.adoption == nil)   // nothing is adopted before the first HANDOFF is verified
+        let q = try #require(try? NativeVMHost.bootstrapCheck(run:r.run,composition:composition))
+        let adopted = composition.adoption?.expectation
+        #expect(adopted?.probeEpochDigest == String(repeating:"e",count:64) && adopted?.fixtureInventoryDigest == String(repeating:"f",count:64))
+        #expect(adopted?.proxyRuntimeID == String(repeating:"b",count:32) && adopted?.eventSourceID == String(repeating:"a",count:32))
+        #expect(adopted?.rolePolicyDigest == component && adopted?.epoch == 1 && adopted?.generation == 1 && adopted?.profile == .networklessV1)
+        #expect((try? canonical(adopted?.originalRoleRuntime ?? [])) == (try canonical(r.originals)))
+        #expect(composition.adoption?.lostCount == 0)
+        #expect(q.usesPort(r.port))
+        let stop = GuestStopFake()
+        let supervisor = BootstrapSupervisor(port:r.port,clock:r.clock,pause:SerialClockPause(clock:r.clock),guest:stop)
+        let outcome = try? supervisor.supervise(qualification:q)
+        #expect(outcome == SupervisionOutcome(currentChecks:15,verified:15,windowMs:30000,
+            terminal:SerialTerminal(code:"STOPPED",generation:1,lostCount:0,cleanupStatus:"PROVEN",currentChecks:15),
+            cleanupProven:true,guestStop:.poweredOff))
+        #expect(r.port.events.filter { $0.direction == .guest && $0.kind == .handoff }.count == 16)
+        #expect(r.port.probeResults?.count == 94 && r.port.observations.count == 94)
+    }
+
+    // X2 / S2-R2: every later current check requires equality with the adopted values and the host-fixed ones; the
+    // population (the native inventory) is re-checked at each check too.
+    @Test func native_current_checks_require_equality_with_the_adopted_values() throws {
+        func setting(_ path:[Any], _ value:Any) -> (Int,[String:Any]) -> [String:Any] {
+            { sequence,payload in sequence == 2 ? (try! jsonSetting(payload,at:path,to:value)) as! [String:Any] : payload }
+        }
+        let control = try #require(try? nativeRun())
+        let admitted = try #require(try? NativeVMHost.bootstrapCheck(run:control.run,composition:try compose(control)))
+        #expect(throws:Never.self) { _ = try admitted.requireBrowserAdmission() }
+        let changes:[(String,(Int,[String:Any]) -> [String:Any])] = [
+            ("probeEpochDigest",setting(["composition","probeEpochDigest"],String(repeating:"1",count:64))),
+            ("fixtureInventoryDigest",setting(["composition","fixtureInventoryDigest"],String(repeating:"2",count:64))),
+            ("proxyRuntimeId",setting(["composition","proxyRuntimeId"],String(repeating:"3",count:32))),
+            ("eventSourceId",setting(["composition","eventCheckpoint","sourceIdentity"],String(repeating:"4",count:32))),
+            ("originalRoleRuntime",setting(["composition","roleRuntime",NSNumber(value:1),"pipeId"],String(repeating:"5",count:32))),
+            ("rolePolicyDigest",{ sequence,payload in
+                guard sequence == 2 else { return payload }
+                let other = String(repeating:"6",count:64)
+                return (try! jsonSetting(try! jsonSetting(payload,at:["composition","binding","rolePolicyDigest"],to:other),
+                                         at:["composition","eventCheckpoint","binding","rolePolicyDigest"],to:other)) as! [String:Any] }),
+            ("epoch",{ sequence,payload in
+                guard sequence == 2 else { return payload }
+                return (try! jsonSetting(try! jsonSetting(payload,at:["composition","binding","epoch"],to:2),
+                                         at:["composition","eventCheckpoint","binding","epoch"],to:2)) as! [String:Any] }),
+        ]
+        for (name,change) in changes {
+            let r = try #require(try? nativeRun(change:change),"\(name)")
+            let q = try #require(try? NativeVMHost.bootstrapCheck(run:r.run,composition:try compose(r)),"\(name)")
+            #expect(throws:VMFailure.admissionUnavailable,"\(name)") { _ = try q.requireBrowserAdmission() }
+            #expect(r.guest.hostKinds.filter { $0 == .stop }.count == 1,"\(name)")   // the refused check is terminal
+        }
+        // A read-back program that changes after admission fails the next check.
+        let drift = try #require(try? nativeRun())
+        let q = try #require(try? NativeVMHost.bootstrapCheck(run:drift.run,composition:try compose(drift)))
+        var bytes = try Data(contentsOf:drift.readBack.appendingPathComponent("python3")); bytes[0] ^= 1
+        try bytes.write(to:drift.readBack.appendingPathComponent("python3"))
+        #expect(throws:VMFailure.admissionUnavailable) { _ = try q.requireBrowserAdmission() }
+    }
+
+    // X2 / S2-R2: adoption needs a MAC-verified HANDOFF, and the host-fixed values (rolePolicyDigest, epoch 1,
+    // generation 1) are never adopted.
+    @Test func native_admission_adopts_nothing_unauthenticated_and_fixes_host_values() throws {
+        let control = try #require(try? nativeRun())
+        let admitted = try #require(try? compose(control))
+        #expect(throws:Never.self) { _ = try NativeVMHost.bootstrapCheck(run:control.run,composition:admitted) }
+        #expect(admitted.adoption != nil)
+        let refused:[(String,() throws -> NativeRun)] = [
+            ("raw-capability MAC",{ try self.nativeRun(rawKey:true) }),
+            ("guest-chosen rolePolicyDigest",{ try self.nativeRun(handoffRolePolicy:String(repeating:"d",count:64)) }),
+            ("epoch 2",{ try self.nativeRun(handoffEpoch:2) }),
+            ("generation 2",{ try self.nativeRun(handoffGeneration:2) }),
+        ]
+        for (name,make) in refused {
+            let r = try #require(try? make(),"\(name)")
+            let composition = try #require(try? compose(r),"\(name)")
+            #expect(throws:VMFailure.admissionUnavailable,"\(name)") { _ = try NativeVMHost.bootstrapCheck(run:r.run,composition:composition) }
+            #expect(composition.adoption == nil,"\(name)")
+            #expect(throws:VMFailure.admissionUnavailable,"\(name) once") { _ = try NativeVMHost.bootstrapCheck(run:r.run,composition:composition) }
+        }
+        // Adoption itself needs the MAC: a HANDOFF MAC'd with the raw capability adopts nothing; a verified one adopts the
+        // guest-minted values and keeps the host's rolePolicyDigest and epoch, whatever the HANDOFF says.
+        let originals = runtimeRows(), run = control.run, pins = control.population.programPins, any = String(repeating:"0",count:32)
+        let forged = try compositionHandoff(run,originals:originals,challenge:any,rawKey:true,rolePolicyDigest:control.rolePolicyDigest,programPins:pins)
+        #expect(throws:VMFailure.admissionUnavailable) {
+            _ = try BootstrapHandoff.adoptNativeExpectation(data:forged,capability:run.capability,rolePolicyDigest:control.rolePolicyDigest,epoch:1) }
+        let good = try compositionHandoff(run,originals:originals,challenge:any,rolePolicyDigest:control.rolePolicyDigest,programPins:pins)
+        let adopted = try? BootstrapHandoff.adoptNativeExpectation(data:good,capability:run.capability,rolePolicyDigest:String(repeating:"7",count:64),epoch:3)
+        #expect(adopted?.expectation.rolePolicyDigest == String(repeating:"7",count:64) && adopted?.expectation.epoch == 3)
+        #expect(adopted?.expectation.probeEpochDigest == String(repeating:"e",count:64) && adopted?.lostCount == 0)
+    }
+
+    // X26 and Task 2 m1: requireNativeComposition is called on the native path; a v1 composition is refused there, while
+    // the shared requireComposition() still admits it for the offline paths.
+    @Test func native_composition_refuses_a_v1_composition() throws {
+        let n = try NativeApplianceFixture()
+        let r = try #require(try? nativeRun())
+        let v1 = try n.verified(try n.v1Composition())
+        let v1Run = try BootstrapRunFixture(appliance:v1,durationMs:60000).run
+        #expect(throws:Never.self) { try v1.manifest.requireComposition() }
+        #expect(throws:ApplianceFailure.qualificationUnavailable) {
+            _ = try NativeVMHost.composeBootstrap(run:v1Run,port:r.port,population:r.population,clock:r.clock) }
+        let members = try ValidatedExecutableMembers.native(manifest:v1.manifest,records:try n.records(),bytes:try n.readBackBytes())
+        #expect(throws:ApplianceFailure.qualificationUnavailable) {
+            _ = try NativeVMHost.qualifyBootstrapPopulation(run:v1Run,members:members,readBack:try n.readBack()) }
+        // Control: the v2 run composes with the same port and population.
+        #expect(throws:Never.self) { _ = try NativeVMHost.composeBootstrap(run:r.run,port:r.port,population:r.population,clock:r.clock) }
     }
 }

@@ -659,3 +659,386 @@ extension VMConfigurationTests {
         #expect((c.bootLoader as? VZLinuxBootLoader)?.commandLine == "console=hvc0 root=/dev/vda ro rootfstype=ext4 init=/opt/acceptance/guest/init.py audit=1 loglevel=4")
     }
 }
+
+// MARK: - Stage 2 Task 14a (contract S6, S7, S14; scan X17, X18, X26; rulings S2-R46, S2-R50, S2-R51)
+
+// The native export (NATIVE_SIDECARS_INPUT, written by appliance_test.py test_native_sidecars_export): the manifest's
+// directory as finalize lays it out (S2-R51 Q2) — appliance.json, base, kernel, initramfs, the three sidecars — and the
+// read-back directory. A NATIVE_ARM64_LINUX twin of the synthetic fixture with the v2 composition record. Test values
+// only, never a receipt.
+struct NativeApplianceFixture {
+    let directory:URL, bytes:Data, object:[String:Any]
+    init() throws {
+        let path = try #require(ProcessInfo.processInfo.environment["NATIVE_SIDECARS_INPUT"])
+        directory = URL(fileURLWithPath:path)
+        bytes = try Data(contentsOf:directory.appendingPathComponent("appliance.json"))
+        object = try #require(try JSONSerialization.jsonObject(with:bytes) as? [String:Any])
+    }
+    var locations:[String:URL] { ["base","kernel","initramfs"].reduce(into:[:]) { $0[$1] = directory.appendingPathComponent($1) } }
+    func manifest(_ value:[String:Any]? = nil) throws -> ApplianceManifest {
+        guard let value else { return try ApplianceManifest.decode(bytes) }
+        return try ApplianceManifest.decode(try JSONSerialization.data(withJSONObject:value,options:[.sortedKeys,.withoutEscapingSlashes]))
+    }
+    func verified(_ value:[String:Any]? = nil) throws -> ArtifactVerifiedAppliance {
+        let m = try manifest(value)
+        return try m.verifyArtifacts(locations:locations,expectedManifestDigest:m.digest)
+    }
+    func sidecar(_ name:String) throws -> Data { try Data(contentsOf:directory.appendingPathComponent(name)) }
+    func document(_ name:String) throws -> [String:Any] { try #require(try JSONSerialization.jsonObject(with:sidecar(name)) as? [String:Any]) }
+    func records() throws -> [ExecutableMemberRecord] {
+        try NativeSidecar.executableMembers(sidecar("executable-members.json"),manifest:manifest())
+    }
+    // A fresh copy of the read-back directory, for tests that change it.
+    func readBack() throws -> URL {
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent("readback-" + UUID().uuidString)
+        try FileManager.default.copyItem(at:directory.appendingPathComponent("readback"),to:copy)
+        return copy
+    }
+    // Each read-back file's bytes by installed path, named by the path's last component (read independently here).
+    func readBackBytes() throws -> [String:Data] {
+        let record = try #require(try JSONSerialization.jsonObject(with:Data(contentsOf:directory.appendingPathComponent("readback/readback.json"))) as? [String:Any])
+        let files = try #require(record["files"] as? [String:Any])
+        var result:[String:Data] = [:]
+        for path in files.keys {
+            result[path] = try Data(contentsOf:directory.appendingPathComponent("readback").appendingPathComponent((path as NSString).lastPathComponent))
+        }
+        return result
+    }
+    // The manifest object with CHANGE applied to one of its sections.
+    func object(_ section:String, _ change:(inout [String:Any]) -> Void) -> [String:Any] {
+        var value = object, part = value[section] as! [String:Any]; change(&part); value[section] = part; return value
+    }
+    // The manifest with the synthetic fixture's v1 composition record (taken from the M3 bundle, no digest literal here).
+    func v1Composition() throws -> [String:Any] {
+        let record = try #require((try ApplianceFixture().object["policy"] as? [String:Any])?["bootstrapComposition"])
+        return object("policy") { $0["bootstrapComposition"] = record }
+    }
+}
+// The host's canonical body rule (SerialJSON), applied to a Foundation value: the strict readers' accepted form.
+func nativeCanonical(_ value:Any) throws -> Data { try SerialJSON.from(foundation:value).canonical() }
+// A JSON copy of VALUE with CHANGE applied.
+func nativeChanged(_ value:[String:Any], _ change:(inout [String:Any]) -> Void) -> [String:Any] { var copy = value; change(&copy); return copy }
+
+extension VMConfigurationTests {
+    // X17: runConfiguration() and inspectRun(_:) beside the unchanged inspection shell and inspect(_:).
+    @Test func run_configuration_has_one_read_only_base_and_private_serial_pipe() throws {
+        let n = try NativeApplianceFixture(), a = try n.verified()
+        let run = try #require(try? a.runConfiguration()), c = run.configuration
+        #expect(c.storageDevices.count == 1)
+        #expect(c.storageDevices.first.map { type(of:$0) == VZVirtioBlockDeviceConfiguration.self } == true)
+        let disk = c.storageDevices.first?.attachment as? VZDiskImageStorageDeviceAttachment
+        #expect(disk?.isReadOnly == true); #expect(disk?.url == n.locations["base"])
+        #expect(c.serialPorts.count == 1)
+        let serial = c.serialPorts.first?.attachment as? VZFileHandleSerialPortAttachment
+        #expect(serial.map { type(of:$0) == VZFileHandleSerialPortAttachment.self } == true)
+        #expect(serial?.fileHandleForReading === run.serial.vmRead); #expect(serial?.fileHandleForWriting === run.serial.vmWrite)
+        #expect(run.serial.intact)
+        #expect(c.networkDevices.isEmpty && c.directorySharingDevices.isEmpty && c.socketDevices.count == 1 && c.entropyDevices.count == 1)
+        #expect(BootstrapDeviceAttestation(configuration:c).networkDevices == 0)
+        #expect(throws:Never.self) { try a.inspectRun(run) }
+        // inspect is unchanged: a run configuration is not the inspection shell.
+        #expect(throws:ApplianceFailure.policy) { try a.inspect(c) }
+        #expect(throws:Never.self) { try a.inspect(try a.inspectionConfiguration()) }
+        // Each run configuration has its own private pipes.
+        let other = try a.runConfiguration()
+        #expect(other.serial.vmRead !== run.serial.vmRead && other.serial.hostGuestOutputRead != run.serial.hostGuestOutputRead)
+    }
+    // X17: the inspection shell's drift mutations (implicit_device_and_resource_drift_denied), duplicated for the run
+    // variant, plus the run variant's own: its disk and its serial attachment.
+    @Test func run_configuration_drift_denied() throws {
+        let n = try NativeApplianceFixture(), a = try n.verified()
+        let logFile = FileManager.default.temporaryDirectory.appendingPathComponent("serial-" + UUID().uuidString)
+        let otherImage = FileManager.default.temporaryDirectory.appendingPathComponent("image-" + UUID().uuidString)
+        try Data(repeating:0,count:512).write(to:otherImage)   // a raw image of one sector, not the base
+        let mutations:[(String,(VMRunConfiguration) throws -> Void)] = [
+            ("network",{ $0.configuration.networkDevices = [VZVirtioNetworkDeviceConfiguration()] }),
+            ("console",{ $0.configuration.consoleDevices = [VZVirtioConsoleDeviceConfiguration()] }),
+            ("cpu",{ $0.configuration.cpuCount = 8 }),
+            ("no disk",{ $0.configuration.storageDevices = [] }),
+            ("writable base",{ $0.configuration.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment:
+                try VZDiskImageStorageDeviceAttachment(url:n.locations["base"]!,readOnly:false))] }),
+            ("second disk",{ $0.configuration.storageDevices += [VZVirtioBlockDeviceConfiguration(attachment:
+                try VZDiskImageStorageDeviceAttachment(url:n.locations["base"]!,readOnly:true))] }),
+            ("other image",{ $0.configuration.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment:
+                try VZDiskImageStorageDeviceAttachment(url:otherImage,readOnly:true))] }),
+            ("unattached serial",{ $0.configuration.serialPorts[0].attachment = nil }),
+            ("another run's pipes",{ $0.configuration.serialPorts[0].attachment = try a.runConfiguration().configuration.serialPorts[0].attachment }),
+            ("second serial port",{ $0.configuration.serialPorts += [VZVirtioConsoleDeviceSerialPortConfiguration()] }),
+            ("file serial",{ $0.configuration.serialPorts[0].attachment = try VZFileSerialPortAttachment(url:logFile,append:false) }),
+            ("closed pipes",{ $0.serial.close() }),
+        ]
+        for (name,mutate) in mutations {
+            let run = try a.runConfiguration()
+            #expect(throws:Never.self,"control before \(name)") { try a.inspectRun(run) }
+            try mutate(run)
+            #expect(throws:ApplianceFailure.policy,"\(name)") { try a.inspectRun(run) }
+        }
+    }
+    // Brief: the native inventory's pins are executed and equal the member records (S14: tests execute pins(manifest:)).
+    @Test func native_inventory_pins_execute_and_match_members() throws {
+        let n = try NativeApplianceFixture(), a = try n.verified(), m = a.manifest
+        let rows = try #require(try n.document("executable-members.json")["members"] as? [[String:Any]])
+        let expectedPins = Dictionary(uniqueKeysWithValues:rows.map { ($0["installedPath"] as! String,$0["memberSHA256"] as! String) })
+        #expect(Set(expectedPins.keys) == Set(BootstrapExecutableAuthority.requiredPaths))
+        let records = try n.records()
+        #expect(records.count == 7)
+        let members = Result { try ValidatedExecutableMembers.native(manifest:m,records:records,bytes:try n.readBackBytes()) }
+        let inventory = Result { try InstalledExecutableInventory.native(members:try members.get(),appliance:a,readBack:try n.readBack()) }
+        let pins = Result { try inventory.get().pins(manifest:m) }
+        #expect((try? pins.get()) == expectedPins)
+        #expect((try? inventory.get().pins(manifest:m)) == expectedPins)   // pins re-checks on each call
+        // The native inventory is what BootstrapExecutableAuthority.qualify needs: its pins, bound to this manifest.
+        let authority = try? BootstrapExecutableAuthority.qualify(manifest:m,inventory:try inventory.get())
+        #expect(authority?.pins == expectedPins); #expect(authority?.manifestIdentity == m.digest)
+    }
+    // Brief: a read-back byte that differs from its member record, or a read-back of another base, is refused.
+    @Test func native_inventory_rejects_readback_byte_mismatch_or_wrong_base() throws {
+        let n = try NativeApplianceFixture(), a = try n.verified(), m = a.manifest
+        let members = try ValidatedExecutableMembers.native(manifest:m,records:try n.records(),bytes:try n.readBackBytes())
+        func nativeInventory(_ change:(URL) throws -> Void) throws -> InstalledExecutableInventory {
+            let directory = try n.readBack(); try change(directory)
+            return try InstalledExecutableInventory.native(members:members,appliance:a,readBack:directory)
+        }
+        func flip(_ url:URL) throws { var data = try Data(contentsOf:url); data[0] ^= 1; try data.write(to:url) }
+        func record(_ directory:URL, _ change:(inout [String:Any]) -> Void) throws {
+            let url = directory.appendingPathComponent("readback.json")
+            var value = try #require(try JSONSerialization.jsonObject(with:Data(contentsOf:url)) as? [String:Any])
+            change(&value); try nativeCanonical(value).write(to:url)
+        }
+        let proxy = "/opt/acceptance/guest/proxy.py"
+        #expect(throws:Never.self) { _ = try nativeInventory { _ in } }   // control
+        // A flipped byte, the record unchanged: the file is not its member record.
+        #expect(throws:ApplianceFailure.artifactMismatch) { _ = try nativeInventory { try flip($0.appendingPathComponent("proxy.py")) } }
+        // The record restated for the flipped file: the record is not the member record either.
+        #expect(throws:ApplianceFailure.artifactMismatch) { _ = try nativeInventory { directory in
+            let file = directory.appendingPathComponent("proxy.py"); try flip(file); let data = try Data(contentsOf:file)
+            try record(directory) { value in
+                var files = value["files"] as! [String:Any]; files[proxy] = ["sha256":applianceHash(data),"size":data.count]; value["files"] = files }
+        } }
+        // Another base's read-back.
+        #expect(throws:ApplianceFailure.identityMismatch) { _ = try nativeInventory { try record($0) { $0["baseSHA256"] = String(repeating:"0",count:64) } } }
+        // A missing file, a link, a writable file and a second link to the file are not retained.
+        #expect(throws:ApplianceFailure.artifactMismatch) { _ = try nativeInventory { try FileManager.default.removeItem(at:$0.appendingPathComponent("proxy.py")) } }
+        #expect(throws:ApplianceFailure.artifactMismatch) { _ = try nativeInventory { directory in
+            let file = directory.appendingPathComponent("proxy.py"), moved = directory.appendingPathComponent("moved")
+            try FileManager.default.moveItem(at:file,to:moved); try FileManager.default.createSymbolicLink(at:file,withDestinationURL:moved) } }
+        #expect(throws:ApplianceFailure.artifactMismatch) { _ = try nativeInventory {
+            try FileManager.default.setAttributes([.posixPermissions:0o666],ofItemAtPath:$0.appendingPathComponent("proxy.py").path) } }
+        #expect(throws:ApplianceFailure.artifactMismatch) { _ = try nativeInventory {
+            try FileManager.default.linkItem(at:$0.appendingPathComponent("proxy.py"),to:$0.appendingPathComponent("second")) } }
+        // A record without one program is not a read-back record.
+        #expect(throws:ApplianceFailure.invalidManifest) { _ = try nativeInventory { try record($0) { value in
+            var files = value["files"] as! [String:Any]; files.removeValue(forKey:proxy); value["files"] = files } } }
+        // A changed read-back after construction is seen by pins.
+        let directory = try n.readBack()
+        let inventory = try InstalledExecutableInventory.native(members:members,appliance:a,readBack:directory)
+        try flip(directory.appendingPathComponent("node"))
+        #expect(throws:ApplianceFailure.inputChanged) { _ = try inventory.pins(manifest:m) }
+    }
+    // Brief: members of the offline origin never reach the native inventory, whatever their bytes.
+    @Test func native_inventory_refuses_offline_origin_members() throws {
+        let n = try NativeApplianceFixture(), a = try n.verified()
+        let f = try ApplianceFixture(), synthetic = try f.verified()
+        let offlineMembers = try OfflineInstalledExecutableInventory.decode(f.inventoryBytes(),appliance:synthetic).validateMemberBytes(f.memberBytes())
+        #expect(throws:ApplianceFailure.qualificationUnavailable) {
+            _ = try InstalledExecutableInventory.native(members:offlineMembers,appliance:a,readBack:try n.readBack()) }
+        // Control: native-origin members with the same rows are accepted.
+        let records = try n.records(), bytes = try n.readBackBytes()
+        #expect(throws:Never.self) {
+            _ = try InstalledExecutableInventory.native(members:try ValidatedExecutableMembers.native(manifest:a.manifest,records:records,bytes:bytes),
+                                                        appliance:a,readBack:try n.readBack()) }
+        // Native members validated against another manifest are refused.
+        let foreign = try ValidatedExecutableMembers.native(manifest:synthetic.manifest,records:records,bytes:bytes)
+        #expect(throws:ApplianceFailure.identityMismatch) {
+            _ = try InstalledExecutableInventory.native(members:foreign,appliance:a,readBack:try n.readBack()) }
+    }
+    // Brief: each member row must be its manifest component's artifact and the fixed mapping's installed path; its bytes
+    // the row's.
+    @Test func native_members_reject_row_not_matching_manifest_component() throws {
+        let n = try NativeApplianceFixture(), m = try n.manifest(), records = try n.records(), bytes = try n.readBackBytes()
+        #expect(records.count == 7)
+        #expect(throws:Never.self) { _ = try ValidatedExecutableMembers.native(manifest:m,records:records,bytes:bytes) }
+        func row(_ index:Int, componentID:String? = nil, artifact:String? = nil, member:String? = nil, memberSHA256:String? = nil,
+                 size:Int? = nil, installed:String? = nil) -> [ExecutableMemberRecord] {
+            guard records.indices.contains(index) else { return records }
+            var rows = records; let r = rows[index]
+            rows[index] = ExecutableMemberRecord(componentID:componentID ?? r.componentID,artifactSHA256:artifact ?? r.artifactSHA256,
+                memberPath:member ?? r.memberPath,memberSHA256:memberSHA256 ?? r.memberSHA256,sizeBytes:size ?? r.sizeBytes,
+                installedPath:installed ?? r.installedPath)
+            return rows
+        }
+        let zero = String(repeating:"0",count:64), other = Data("another program\n".utf8)
+        let chromium = records.firstIndex { $0.componentID == "chromium" } ?? 1, worker = records.firstIndex { $0.componentID == "browserWorker" } ?? 0
+        var swapped = records; if swapped.count > 2 { swapped.swapAt(0,2) }
+        var otherBytes = bytes; otherBytes[records.indices.contains(worker) ? records[worker].installedPath:""] = other
+        let cases:[(String,[ExecutableMemberRecord],[String:Data])] = [
+            ("archive artifact",row(chromium,artifact:zero),bytes),
+            ("direct artifact",row(worker,artifact:zero),bytes),
+            ("component",row(chromium,componentID:"node"),bytes),
+            ("member path",row(chromium,member:"chrome-sandbox"),bytes),
+            ("installed path",row(chromium,installed:"/opt/acceptance/runtime/chromium/chrome-sandbox"),bytes),
+            ("order",swapped,bytes),
+            ("missing row",Array(records.dropLast()),bytes),
+            ("direct member not its artifact",row(worker,memberSHA256:applianceHash(other),size:other.count),otherBytes),
+            ("size",row(chromium,size:(records.indices.contains(chromium) ? records[chromium].sizeBytes:0) + 1),bytes),
+            ("bytes",records,otherBytes),
+            ("extra bytes",records,bytes.merging(["/opt/acceptance/guest/extra":other]) { $1 }),
+        ]
+        for (name,rows,data) in cases {
+            #expect(throws:ApplianceFailure.artifactMismatch,"\(name)") { _ = try ValidatedExecutableMembers.native(manifest:m,records:rows,bytes:data) }
+        }
+    }
+    // X26 (Task 2 m1): the v1-never-native check is in the native inventory, never in the shared requireComposition().
+    @Test func native_inventory_refuses_v1_composition_and_synthetic_assembly() throws {
+        let n = try NativeApplianceFixture(), records = try n.records(), bytes = try n.readBackBytes()
+        let v1 = try n.verified(try n.v1Composition())
+        #expect(throws:Never.self) { try v1.manifest.requireComposition() }   // the shared offline check is unchanged
+        let v1Members = try ValidatedExecutableMembers.native(manifest:v1.manifest,records:records,bytes:bytes)
+        #expect(throws:ApplianceFailure.qualificationUnavailable) {
+            _ = try InstalledExecutableInventory.native(members:v1Members,appliance:v1,readBack:try n.readBack()) }
+        let synthetic = try n.verified(n.object("provenance") { $0["assemblyMode"] = "SYNTHETIC" })
+        let syntheticMembers = try ValidatedExecutableMembers.native(manifest:synthetic.manifest,records:records,bytes:bytes)
+        #expect(throws:ApplianceFailure.identityMismatch) {
+            _ = try InstalledExecutableInventory.native(members:syntheticMembers,appliance:synthetic,readBack:try n.readBack()) }
+        let a = try n.verified()
+        #expect(throws:Never.self) {
+            _ = try InstalledExecutableInventory.native(members:try ValidatedExecutableMembers.native(manifest:a.manifest,records:records,bytes:bytes),
+                                                        appliance:a,readBack:try n.readBack()) }
+    }
+    // X18: executable-members.json, one shared vector with the Python producer (assemble.executable_members_sidecar).
+    @Test func executable_members_sidecar_matches_python_vector() throws {
+        let n = try NativeApplianceFixture(), m = try n.manifest(), document = try n.document("executable-members.json")
+        let rows = try #require(document["members"] as? [[String:Any]])
+        #expect(Set(document.keys) == ["version","manifestDigest","inputsDigest","baseIdentity","members"])
+        #expect(document["manifestDigest"] as? String == m.digest)
+        let expected = rows.map { ExecutableMemberRecord(componentID:$0["componentId"] as! String,artifactSHA256:$0["artifactSHA256"] as! String,
+            memberPath:$0["memberPath"] as! String,memberSHA256:$0["memberSHA256"] as! String,sizeBytes:$0["sizeBytes"] as! Int,
+            installedPath:$0["installedPath"] as! String) }
+        let decoded = try? NativeSidecar.executableMembers(try n.sidecar("executable-members.json"),manifest:m)
+        #expect(decoded == expected)
+        #expect(decoded?.map { [$0.componentID,$0.memberPath,$0.installedPath] } == OfflineInstalledExecutableInventory.mapping.map { [$0.0,$0.1,$0.2] })
+        func decode(_ value:[String:Any], _ manifest:ApplianceManifest? = nil) throws {
+            _ = try NativeSidecar.executableMembers(try nativeCanonical(value),manifest:manifest ?? m)
+        }
+        #expect(throws:Never.self) { try decode(document) }   // control: the canonical re-encoding
+        for (name,change) in [("manifestDigest",{ (v:inout [String:Any]) in v["manifestDigest"] = String(repeating:"0",count:64) }),
+                              ("inputsDigest",{ $0["inputsDigest"] = String(repeating:"0",count:64) }),
+                              ("baseIdentity",{ var b = $0["baseIdentity"] as! [String:Any]; b["sha256"] = String(repeating:"0",count:64); $0["baseIdentity"] = b })] {
+            #expect(throws:ApplianceFailure.identityMismatch,"\(name)") { try decode(nativeChanged(document,change)) }
+        }
+        #expect(throws:ApplianceFailure.identityMismatch) { try decode(document,try ApplianceFixture().manifest()) }   // another manifest
+        let malformed:[(String,(inout [String:Any]) -> Void)] = [
+            ("version",{ $0["version"] = 2 }), ("extra key",{ $0["extra"] = 0 }), ("missing key",{ $0.removeValue(forKey:"inputsDigest") }),
+            ("six members",{ $0["members"] = Array(rows.dropLast()) }),
+            ("member extra key",{ var r = rows; r[0]["extra"] = 0; $0["members"] = r }),
+            ("size zero",{ var r = rows; r[0]["sizeBytes"] = 0; $0["members"] = r }),
+            ("uppercase digest",{ var r = rows; r[0]["memberSHA256"] = (r[0]["memberSHA256"] as! String).uppercased(); $0["members"] = r }),
+        ]
+        for (name,change) in malformed {
+            #expect(throws:ApplianceFailure.invalidManifest,"\(name)") { try decode(nativeChanged(document,change)) }
+        }
+        #expect(throws:ApplianceFailure.invalidManifest) { _ = try NativeSidecar.executableMembers(Data("{\"version\":1,\"version\":1}".utf8),manifest:m) }
+    }
+    // S2-R46: receiver-catalogue.json, one shared vector with the Python producer (assemble.receiver_catalogue_sidecar).
+    // Its inventory is the one the guest's INIT reader accepted (SERIAL_FRAMES), apart from the sample digests.
+    @Test func receiver_catalogue_sidecar_matches_python_vector() throws {
+        let n = try NativeApplianceFixture(), m = try n.manifest(), document = try n.document("receiver-catalogue.json")
+        let catalogue = try #require(document["catalogue"] as? [[String:Any]]), samples = try #require(document["sampleDigests"] as? [String:String])
+        #expect(Set(document.keys) == ["version","manifestDigest","catalogue","sampleDigests"])
+        #expect(catalogue.count == 94 && samples.count == 16)
+        let inventory = try? NativeSidecar.receiverInventory(try n.sidecar("receiver-catalogue.json"),manifest:m)
+        let vector = try serialVectorInventory()
+        func shape(_ row:ReceiverInventoryRow) -> [String] { [row.probeId,row.operationId,row.family,row.transport,String(row.port),row.numericEndpoint] }
+        #expect(inventory?.rows.map(shape) == vector.rows.map(shape))
+        #expect(inventory?.rows.map { $0.sampleDigest == ReceiverInventory.noSampleDigest } == vector.rows.map { $0.sampleDigest == ReceiverInventory.noSampleDigest })
+        #expect(inventory?.rows.map(\.sampleDigest) == catalogue.map { ($0["helperSample"] as? String).map { samples[$0]! } ?? ReceiverInventory.noSampleDigest })
+        func decode(_ value:[String:Any], _ manifest:ApplianceManifest? = nil) throws {
+            _ = try NativeSidecar.receiverInventory(try nativeCanonical(value),manifest:manifest ?? m)
+        }
+        #expect(throws:Never.self) { try decode(document) }
+        #expect(throws:ApplianceFailure.identityMismatch) { try decode(nativeChanged(document) { $0["manifestDigest"] = String(repeating:"0",count:64) }) }
+        let positive = catalogue.firstIndex { $0["operationId"] as? String == ReceiverInventory.positiveOperation } ?? 0
+        let helper = catalogue.firstIndex { $0["helperSample"] is String } ?? 0
+        let malformed:[(String,(inout [String:Any]) -> Void)] = [
+            ("version",{ $0["version"] = 2 }), ("extra key",{ $0["extra"] = 0 }),
+            ("93 rows",{ $0["catalogue"] = Array(catalogue.dropLast()) }),
+            ("duplicate row",{ var c = catalogue; c[1] = c[0]; $0["catalogue"] = c }),
+            ("row extra key",{ var c = catalogue; c[0]["family"] = "VSOCK"; $0["catalogue"] = c }),
+            ("no positive control",{ var c = catalogue; c[positive]["operationId"] = "PROXY.another"; $0["catalogue"] = c }),
+            ("helper sample type",{ var c = catalogue; c[helper]["helperSample"] = 7; $0["catalogue"] = c }),
+            ("sample missing",{ var s = samples; s.removeValue(forKey:s.keys.sorted()[0]); $0["sampleDigests"] = s }),
+            ("sample unused",{ var s = samples; s["unused-sample"] = samples.values.sorted()[0]; $0["sampleDigests"] = s }),
+            ("sample digest zero",{ var s = samples; s[s.keys.sorted()[0]] = ReceiverInventory.noSampleDigest; $0["sampleDigests"] = s }),
+        ]
+        for (name,change) in malformed {
+            #expect(throws:ApplianceFailure.invalidManifest,"\(name)") { try decode(nativeChanged(document,change)) }
+        }
+        let spaced = Data(String(decoding:try n.sidecar("receiver-catalogue.json"),as:UTF8.self).replacingOccurrences(of:"\"version\":1",with:"\"version\": 1").utf8)
+        #expect(throws:ApplianceFailure.invalidManifest) { _ = try NativeSidecar.receiverInventory(spaced,manifest:m) }
+    }
+    // S2-R51 Q1: runtime-identity.json, one shared vector with the Python producer (assemble.runtime_identity_sidecar);
+    // INIT's imageSHA256 is the verified manifest's base output.
+    @Test func runtime_identity_sidecar_matches_python_vector() throws {
+        let n = try NativeApplianceFixture(), m = try n.manifest(), document = try n.document("runtime-identity.json")
+        #expect(Set(document.keys) == ["version","manifestDigest","libcPath","libcSHA256","buildEpochMs"])
+        let base = try #require((n.object["outputs"] as? [[String:Any]])?.first?["sha256"] as? String)
+        let identity = try? NativeSidecar.runtimeIdentity(try n.sidecar("runtime-identity.json"),manifest:m)
+        #expect(identity == NativeRuntimeIdentity(runtime:.init(libcPath:document["libcPath"] as! String,libcSHA256:document["libcSHA256"] as! String,
+                                                                imageSHA256:base),buildEpochMs:document["buildEpochMs"] as! Int))
+        func decode(_ value:[String:Any]) throws { _ = try NativeSidecar.runtimeIdentity(try nativeCanonical(value),manifest:m) }
+        #expect(throws:Never.self) { try decode(document) }
+        #expect(throws:ApplianceFailure.identityMismatch) { try decode(nativeChanged(document) { $0["manifestDigest"] = String(repeating:"0",count:64) }) }
+        #expect(throws:ApplianceFailure.identityMismatch) {
+            _ = try NativeSidecar.runtimeIdentity(try n.sidecar("runtime-identity.json"),manifest:try ApplianceFixture().manifest()) }
+        let malformed:[(String,(inout [String:Any]) -> Void)] = [
+            ("version",{ $0["version"] = 2 }), ("extra key",{ $0["extra"] = 0 }), ("missing key",{ $0.removeValue(forKey:"buildEpochMs") }),
+            ("relative libc",{ $0["libcPath"] = "lib/libc.so.6" }), ("libc with a space",{ $0["libcPath"] = "/lib/libc .so.6" }),
+            ("short digest",{ $0["libcSHA256"] = String(repeating:"0",count:63) }),
+            ("uppercase digest",{ $0["libcSHA256"] = (document["libcSHA256"] as! String).uppercased() }),
+            ("epoch zero",{ $0["buildEpochMs"] = 0 }), ("epoch boolean",{ $0["buildEpochMs"] = true }),
+        ]
+        for (name,change) in malformed {
+            #expect(throws:ApplianceFailure.invalidManifest,"\(name)") { try decode(nativeChanged(document,change)) }
+        }
+        // An epoch beyond 2^53 - 1 has no canonical form here; its bytes are written directly.
+        let epoch = String(document["buildEpochMs"] as! Int)
+        let beyond = Data(String(decoding:try n.sidecar("runtime-identity.json"),as:UTF8.self)
+            .replacingOccurrences(of:"\"buildEpochMs\":" + epoch,with:"\"buildEpochMs\":9007199254740992").utf8)
+        #expect(beyond != (try n.sidecar("runtime-identity.json")))
+        #expect(throws:ApplianceFailure.invalidManifest) { _ = try NativeSidecar.runtimeIdentity(beyond,manifest:m) }
+    }
+    // The readers' file rule (regular file, never a link, bounded) and readback.json's exact record.
+    @Test func sidecar_and_readback_files_are_read_strictly() throws {
+        let n = try NativeApplianceFixture()
+        #expect((try? NativeSidecar.read("executable-members.json",in:n.directory)) == (try n.sidecar("executable-members.json")))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("sidecars-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:false)
+        try FileManager.default.createSymbolicLink(at:directory.appendingPathComponent("link.json"),withDestinationURL:n.directory.appendingPathComponent("executable-members.json"))
+        try Data(repeating:0x20,count:NativeSidecar.maxBytes + 1).write(to:directory.appendingPathComponent("large.json"))
+        try FileManager.default.createDirectory(at:directory.appendingPathComponent("folder.json"),withIntermediateDirectories:false)
+        for name in ["link.json","large.json","folder.json","missing.json"] {
+            #expect(throws:ApplianceFailure.invalidManifest,"\(name)") { _ = try NativeSidecar.read(name,in:directory) }
+        }
+        // readback.json: {baseSHA256, files:{installedPath:{sha256,size}}} for exactly the seven programs.
+        let raw = try Data(contentsOf:n.directory.appendingPathComponent("readback/readback.json"))
+        let document = try #require(try JSONSerialization.jsonObject(with:raw) as? [String:Any])
+        let files = try #require(document["files"] as? [String:[String:Any]])
+        let expected = ReadBackRecord(baseSHA256:document["baseSHA256"] as! String,
+            files:files.mapValues { ReadBackRecord.File(sha256:$0["sha256"] as! String,size:$0["size"] as! Int) })
+        #expect((try? NativeSidecar.readBackRecord(raw)) == expected)
+        #expect(Set(files.keys) == Set(BootstrapExecutableAuthority.requiredPaths))
+        for path in BootstrapExecutableAuthority.requiredPaths { #expect(NativeSidecar.readBackName(path) == (path as NSString).lastPathComponent) }
+        let path = files.keys.sorted()[0]
+        let malformed:[(String,(inout [String:Any]) -> Void)] = [
+            ("extra key",{ $0["version"] = 1 }), ("missing base",{ $0.removeValue(forKey:"baseSHA256") }),
+            ("six files",{ var f = files; f.removeValue(forKey:path); $0["files"] = f }),
+            ("another path",{ var f = files; f["/opt/acceptance/guest/extra.py"] = f.removeValue(forKey:path); $0["files"] = f }),
+            ("size zero",{ var f = files; f[path]!["size"] = 0; $0["files"] = f }),
+            ("file extra key",{ var f = files; f[path]!["mode"] = 420; $0["files"] = f }),
+            ("short base",{ $0["baseSHA256"] = String(repeating:"0",count:63) }),
+        ]
+        for (name,change) in malformed {
+            #expect(throws:ApplianceFailure.invalidManifest,"\(name)") { _ = try NativeSidecar.readBackRecord(try nativeCanonical(nativeChanged(document,change))) }
+        }
+    }
+}

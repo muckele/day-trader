@@ -5,7 +5,7 @@ import importlib.util
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 import tarfile
 import tempfile
@@ -345,6 +345,118 @@ class ApplianceTests(unittest.TestCase):
         self.assertIs(type(inventory),a.OfflineInstalledExecutableInventory)
         with (out/'executable-members.json').open('xb') as f: f.write(inventory.canonical)
         self.assertEqual(len(list(out.iterdir())),5)
+
+    # --- Stage 2 Task 14a (contract S7, S14; scan X18; rulings S2-R46, S2-R50, S2-R51): the three finalize sidecars and
+    # the read-back record. test_native_sidecars_export is the NATIVE_SIDECARS_EXCHANGE producer; the Swift host reads its
+    # directory as NATIVE_SIDECARS_INPUT (VMConfigurationTests, BootstrapGateTests). Test values only.
+    def native_assembly(self):
+        """(validated inputs, the assembled SYNTHETIC manifest, its native twin, the twin's base image): the twin has
+        assemblyMode NATIVE_ARM64_LINUX, the schema's v2 composition record, and a base of whole 512-byte sectors (the
+        synthetic base zero-padded; a raw disk image is whole sectors, and VZ refuses any other size)."""
+        self.f.complete(); checked=self.f.validate()
+        result=a.assemble(checked,self.root/'assembled',image_tool=FakeImageTool())
+        native=copy.deepcopy(result); native['provenance']['assemblyMode']='NATIVE_ARM64_LINUX'
+        native['policy']['bootstrapComposition'].update(version=2,eventSource='LINUX_AUDIT_ROUTE_UEVENT_INOTIFY_V2',
+                                                        referenceDigest=REFERENCE_V2_DIGEST)
+        base=(self.root/'assembled'/'base.synthetic').read_bytes()
+        image=base+b'\0'*(-len(base)%512)
+        native['outputs'][0]=dict(native['outputs'][0],sha256=sha(image),sizeBytes=len(image))
+        return checked,result,a.decode_appliance(a.canonical_manifest(native)),image
+    def member_bytes(self, rows):
+        """Each executable member's bytes, read from the fixture's own inputs (archive members extracted)."""
+        result={}
+        for row in rows:
+            data=self.f.bytes[row['componentId']]
+            if row['memberPath']:
+                with tarfile.open(fileobj=io.BytesIO(data)) as tf: data=tf.extractfile(row['memberPath']).read()
+            self.assertEqual((sha(data),len(data)),(row['memberSHA256'],row['sizeBytes']))
+            result[row['installedPath']]=data
+        return result
+    def probe_catalogue(self):
+        spec=importlib.util.spec_from_file_location('_appliance_test_probe_catalogue',ROOT/'tests/guest/confinement_probe.py')
+        module=importlib.util.module_from_spec(spec); sys.modules[spec.name]=module; spec.loader.exec_module(module)
+        return module
+    SAMPLE_DIGEST=staticmethod(lambda sample: sha(('synthetic helper sample '+sample).encode()))
+    LIBC=('/usr/lib/aarch64-linux-gnu/libc.so.6',sha(b'synthetic libc'),1764000000000)
+
+    def test_native_sidecars_export(self):
+        checked,_,native,image=self.native_assembly()
+        self.assertEqual((len(image)%512,native['outputs'][0]['sha256']),(0,sha(image)))
+        members=a.derive_executable_members(checked)
+        digest=a.manifest_digest(native)
+        # executable-members.json (scan X18): exactly the five fields, the seven rows in the fixed mapping order.
+        raw=a.executable_members_sidecar(members,native)
+        self.assertEqual(raw,wire(json.loads(raw)) if raw else b'not canonical')
+        self.assertEqual(json.loads(raw or b'{}'),{'version':1,'manifestDigest':digest,'inputsDigest':native['inputsDigest'],
+                                                  'baseIdentity':native['outputs'][0],'members':members.rows})
+        self.assertEqual([(r['componentId'],r['memberPath'],r['installedPath']) for r in members.rows],list(a.EXECUTABLE_MAPPING))
+        # receiver-catalogue.json (S2-R46): the 94 catalogue rows {probeId, operationId, helperSample} in the probe
+        # catalogue's order (PROBES, then each case's operations) and each helper sample's digest, exactly the 16.
+        p=self.probe_catalogue()
+        samples={sample:self.SAMPLE_DIGEST(sample) for sample in sorted(set(p.HELPER_SAMPLES.values()))}
+        catalogue=a.receiver_catalogue_sidecar(native,samples)
+        expected=[{'probeId':name,'operationId':operation,'helperSample':p.HELPER_SAMPLES.get(operation.partition('.')[2])}
+                  for name,case in p.PROBES.items() for operation in case.operations]
+        self.assertEqual((len(expected),len(samples)),(94,16))
+        self.assertEqual(catalogue,wire({'version':1,'manifestDigest':digest,'catalogue':expected,'sampleDigests':samples}))
+        # runtime-identity.json (S2-R51 Q1): finalize's build record for the libc pin and the build epoch.
+        identity=a.runtime_identity_sidecar(native,*self.LIBC)
+        self.assertEqual(identity,wire({'version':1,'manifestDigest':digest,'libcPath':self.LIBC[0],'libcSHA256':self.LIBC[1],
+                                        'buildEpochMs':self.LIBC[2]}))
+        # readback.json (contract S14): {baseSHA256, files:{installedPath:{sha256,size}}}; each file lies in the read-back
+        # directory under its installed path's last component, seven distinct names.
+        files=self.member_bytes(members.rows)
+        record=a.readback_record(native['outputs'][0]['sha256'],files)
+        self.assertEqual(record,wire({'baseSHA256':native['outputs'][0]['sha256'],
+                                      'files':{r['installedPath']:{'sha256':r['memberSHA256'],'size':r['sizeBytes']} for r in members.rows}}))
+        self.assertEqual(a.READBACK_NAMES,{path:PurePosixPath(path).name for _,_,path in a.EXECUTABLE_MAPPING})
+        self.assertEqual(len(set(a.READBACK_NAMES.values())),7)
+        self.assertEqual(a.SIDECAR_NAMES,('executable-members.json','receiver-catalogue.json','runtime-identity.json'))
+        destination=os.environ.get('NATIVE_SIDECARS_EXCHANGE')
+        if not destination: return
+        # The manifest's directory as finalize lays it out (S2-R51 Q2): the manifest, the three artifacts, the three
+        # sidecars, and (for the test) the read-back directory.
+        out=Path(destination); self.assertFalse(os.path.lexists(out)); out.mkdir()
+        def put(path,data):
+            with path.open('xb') as f: f.write(data)
+        put(out/'appliance.json',a.canonical_manifest(native))
+        put(out/'base',image)
+        for id in ['initramfs','kernel']: put(out/id,(self.root/'assembled'/(id+'.synthetic')).read_bytes())
+        for name,data in zip(a.SIDECAR_NAMES,(raw,catalogue,identity)): put(out/name,data)
+        readback=out/'readback'; readback.mkdir()
+        for path,data in files.items(): put(readback/a.READBACK_NAMES[path],data)
+        put(readback/a.READBACK_RECORD,record)
+        self.assertEqual(len(list(out.iterdir())),8); self.assertEqual(len(list(readback.iterdir())),8)
+
+    def test_native_sidecar_writers_refuse_synthetic_v1_and_foreign_inputs(self):
+        checked,synthetic,native,_=self.native_assembly()
+        members=a.derive_executable_members(checked)
+        p=self.probe_catalogue()
+        samples={sample:self.SAMPLE_DIGEST(sample) for sample in set(p.HELPER_SAMPLES.values())}
+        writers=[lambda m:a.executable_members_sidecar(members,m),lambda m:a.receiver_catalogue_sidecar(m,samples),
+                 lambda m:a.runtime_identity_sidecar(m,*self.LIBC)]
+        for writer in writers:
+            self.denied('SYNTHETIC_ONLY',lambda:writer(synthetic))
+        legacy=copy.deepcopy(native)
+        legacy['policy']['bootstrapComposition'].update(version=1,eventSource='LINUX_AUDIT_ROUTE_UEVENT_INOTIFY_V1',
+                                                        referenceDigest=REFERENCE_DIGEST)
+        for writer in writers:
+            self.denied('POLICY',lambda:writer(legacy))   # a v1 composition never runs natively (X26)
+        self.denied('UNAUTHORIZED_INPUT',lambda:a.executable_members_sidecar(members.rows,native))
+        foreign=copy.deepcopy(native); foreign['inputsDigest']='0'*64
+        self.denied('IDENTITY_MISMATCH',lambda:a.executable_members_sidecar(members,foreign))
+        some=sorted(samples)[0]
+        for bad in [{k:v for k,v in samples.items() if k!=some},{**samples,'extra-sample':samples[some]},
+                    {**samples,some:'0'*64},{**samples,some:samples[some].upper()},{**samples,some:None}]:
+            self.denied('ARTIFACT_MISMATCH',lambda:a.receiver_catalogue_sidecar(native,bad))
+        for libc in [('lib/libc.so.6',self.LIBC[1],self.LIBC[2]),('/usr/lib/libc so',self.LIBC[1],self.LIBC[2]),
+                     (self.LIBC[0],'0'*63,self.LIBC[2]),(self.LIBC[0],self.LIBC[1],0),(self.LIBC[0],self.LIBC[1],True),
+                     (self.LIBC[0],self.LIBC[1],2**53)]:
+            self.denied('INVALID_MANIFEST',lambda:a.runtime_identity_sidecar(native,*libc))
+        files=self.member_bytes(members.rows); path=sorted(files)[0]
+        for bad in [{k:v for k,v in files.items() if k!=path},{**files,'/opt/acceptance/guest/extra':b'x'},{**files,path:b''}]:
+            self.denied('ARTIFACT_MISMATCH',lambda:a.readback_record(native['outputs'][0]['sha256'],bad))
+        self.denied('ARTIFACT_MISMATCH',lambda:a.readback_record('0'*63,files))
 
     def test_v1_browser_worker_is_direct_required_payload(self):
         self.assertIn('browserWorker',a.PAYLOAD_IDS)
