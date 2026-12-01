@@ -2216,7 +2216,8 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
     // given; SUPERVISORCLOCK replaces the supervisor's own clock (the run keeps the test clock).
     private func supervisedRun(failingAt:Int? = nil, beforeSupervision:((BootstrapQualification) -> Void)? = nil,
                                supervisedPort:SerialBootstrapPort? = nil,
-                               supervisorClock:((SerialTestClock) -> any BrokerClock)? = nil) throws -> SupervisedRun {
+                               supervisorClock:((SerialTestClock) -> any BrokerClock)? = nil,
+                               pause:((SerialTestClock) -> any SupervisionPause)? = nil) throws -> SupervisedRun {
         let run=try BootstrapRunFixture(durationMs:60000).run, originals=runtimeRows()
         let clock=SerialTestClock(monotonic:10,wall:100)
         let guest=ScriptedSerialGuest(clock:clock) { challenge,sequence in
@@ -2236,7 +2237,7 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
         let stop=GuestStopFake()
         beforeSupervision?(q)
         let supervisor=BootstrapSupervisor(port:supervisedPort ?? port,clock:supervisorClock?(clock) ?? clock,
-                                           pause:SerialClockPause(clock:clock),guest:stop)
+                                           pause:pause?(clock) ?? SerialClockPause(clock:clock),guest:stop)
         let result=Result { try supervisor.supervise(qualification:q) }
         return SupervisedRun(supervisor:supervisor,port:port,guest:guest,stop:stop,qualification:q,result:result,anchor:anchor)
     }
@@ -2645,12 +2646,15 @@ private final class FakeNativeVM: NativeVirtualMachine, @unchecked Sendable {
     var hostStops:Int { lock.withLock { _hostStops } }
     var guestWaits:[Int] { lock.withLock { _waits } }
     var listenedPorts:[UInt32] { lock.withLock { _ports } }
+    // Called as the bounded guest stop begins waiting (fix round 1: a signal during that wait).
+    var onGuestWait:(@Sendable () -> Void)?
     func serialIO() throws -> any SerialIO { guest }
     func listen(receiver:Port4050Receiver, port:UInt32) throws { lock.withLock { _ports.append(port) }; guest.receiver = receiver }
     func start() throws { lock.withLock { _starts += 1; running = true }; guest.start() }
     var stopped:Bool { lock.withLock { !running } }
     func guestStopped(withinMs bound:Int) -> Bool {
-        lock.withLock { _waits.append(bound); if _guestStops { running = false }; return !running }
+        onGuestWait?()
+        return lock.withLock { _waits.append(bound); if _guestStops { running = false }; return !running }
     }
     func hostStop() -> Bool { lock.withLock { _hostStops += 1; running = false }; return true }
 }
@@ -2717,6 +2721,11 @@ private final class NativeCLIWorld: @unchecked Sendable {
     var rawKeySequence:Int?
     var inert:InertBrokerChannels? { lock.withLock { _inert } }
     var onInert:((InertBrokerChannels) -> Void)? { get { lock.withLock { _onInert } } set { lock.withLock { _onInert = newValue } } }
+    // S2-R56 m10: a world removes its run directory and its read-back copy.
+    deinit {
+        try? FileManager.default.removeItem(at:directory)
+        try? FileManager.default.removeItem(at:readBack)
+    }
     init() throws {
         fixture = try NativeApplianceFixture()
         directory = try nativeEvidenceDirectory().appendingPathComponent("native-run-" + UUID().uuidString)
@@ -2875,6 +2884,7 @@ extension BootstrapGateTests {
     @Test func synthetic_release_has_synthetic_origins_and_no_private_key_on_disk() throws {
         let key = Curve25519.Signing.PrivateKey(), privateKeyRaw = key.rawRepresentation
         let directory = try nativeEvidenceDirectory().appendingPathComponent("synthetic-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at:directory) }
         let url = try? SyntheticRelease.generate(directory:directory,key:key,wallMs:NativeCLIWorld.wallMs)
         let release = url.flatMap { try? NativeRelease.read($0) }
         #expect(release?.origins == ["https://frontend.acceptance.invalid","https://backend.acceptance.invalid"])
@@ -2891,15 +2901,21 @@ extension BootstrapGateTests {
         #expect(Set(document?.keys.map { $0 } ?? []) == ["version","expectedRelease","candidateRelease","publicKey","maxAgeMs","notBefore","releaseDeadline"])
         // The CLI command writes one into --out, which then exists once.
         let out = try nativeEvidenceDirectory().appendingPathComponent("synthetic-cli-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at:out) }
         let made = HostCLI.run(["synthetic-release","--out",out.path],effects:.system)
         #expect(made.status == 0 && made.stdout == "SYNTHETIC_RELEASE " + out.appendingPathComponent("release.json").path + "\n")
         #expect((try? NativeRelease.read(out.appendingPathComponent("release.json")))?.origins == SyntheticRelease.origins)
         #expect(HostCLI.run(["synthetic-release","--out",out.path],effects:.system).stderr == "RECEIPT_WRITE_DENIED\n")
+        // S2-R56 m10: --out is created only once its parent is a durable place; a transient one is refused and left untouched.
+        let transient = perUserTemporaryDirectory().appendingPathComponent("synthetic-transient-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at:transient) }
+        #expect(HostCLI.run(["synthetic-release","--out",transient.path],effects:.system).stderr == "RECEIPT_WRITE_DENIED\n")
+        #expect(!FileManager.default.fileExists(atPath:transient.path))
     }
 
     // Contract S12, Review Focus 4: SIGINT or SIGTERM during the probe epoch stops the VM and writes a FAILED receipt.
     @Test func sigint_during_probe_epoch_stops_vm_and_writes_failed_receipt() throws {
-        for signal in [SIGINT,SIGTERM] {
+        for signal in [SIGINT,SIGTERM,SIGHUP] {   // S2-R56 m8: SIGHUP exactly as SIGTERM
             let world = try nativeCLIWorld { guest,world in
                 guest.mutateRequest = { number,request in if number == 21 { world.signals.fire(signal) }; return request }
             }
@@ -3035,24 +3051,33 @@ extension BootstrapGateTests {
         #expect(throws:(any Error).self) { _ = try stream.read(max:19,deadline:.now + .seconds(1)) }
     }
 
-    // Contract S12, Review Focus 4: the production signal handlers ignore SIGINT and SIGTERM while installed, deliver each to
-    // the run, and restore the previous actions when removed.
+    // Contract S12, Review Focus 4; S2-R56 m8: the production signal handlers ignore SIGINT, SIGTERM and SIGHUP as process
+    // actions while installed, make one source per signal that delivers it to the run, and on removal cancel the sources and
+    // restore the previous actions. The sources are injected: no real signal is sent to the shared test process. Setting
+    // and restoring the three dispositions is real (it only ever moves them to "ignore" and back).
     @Test func production_signals_reach_the_run_and_are_restored() throws {
         // A disposition as a number: 0 is SIG_DFL, 1 is SIG_IGN.
         func action(_ number:Int32) -> Int { var old = sigaction(); sigaction(number,nil,&old); return unsafeBitCast(old.__sigaction_u.__sa_handler,to:Int.self) }
-        final class Seen: @unchecked Sendable { let lock = NSLock(); var numbers:[Int32] = [] }
-        let before = SystemRunSignals.handled.map(action), seen = Seen()
-        let installation = SystemRunSignals().install { number in seen.lock.withLock { seen.numbers.append(number) } }
-        let ignored = SystemRunSignals.handled.allSatisfy { action($0) == unsafeBitCast(SIG_IGN,to:Int.self) }
-        #expect(ignored)
-        if ignored {   // only an ignored signal is safe to send to the test process
-            for number in SystemRunSignals.handled { kill(getpid(),number) }
-            let end = Date(timeIntervalSinceNow:5)
-            while seen.lock.withLock({ seen.numbers.count }) < 2 && Date() < end { Thread.sleep(forTimeInterval:0.01) }
+        final class Source: NativeSignalSource, @unchecked Sendable {
+            let number:Int32, deliver:@Sendable () -> Void, lock = NSLock(); var cancelled = false
+            init(_ number:Int32, _ deliver:@escaping @Sendable () -> Void) { self.number = number; self.deliver = deliver }
+            func cancel() { lock.withLock { cancelled = true } }
         }
+        final class Made: @unchecked Sendable { let lock = NSLock(); var sources:[Source] = [], seen:[Int32] = [] }
+        let made = Made()
+        let signals = SystemRunSignals(makeSource:{ number,_,deliver in
+            let source = Source(number,deliver); made.lock.withLock { made.sources.append(source) }; return source })
+        #expect(SystemRunSignals.handled == [SIGINT,SIGTERM,SIGHUP])
+        let before = [SIGINT,SIGTERM,SIGHUP].map(action)
+        let installation = signals.install { number in made.lock.withLock { made.seen.append(number) } }
+        let sources = made.lock.withLock { made.sources }
+        #expect(sources.map(\.number) == [SIGINT,SIGTERM,SIGHUP])
+        #expect([SIGINT,SIGTERM,SIGHUP].allSatisfy { action($0) == unsafeBitCast(SIG_IGN,to:Int.self) })
+        sources.forEach { $0.deliver() }
+        #expect(made.lock.withLock { made.seen } == [SIGINT,SIGTERM,SIGHUP])
         installation.remove()
-        #expect(Set(seen.lock.withLock { seen.numbers }) == Set(SystemRunSignals.handled))
-        #expect(SystemRunSignals.handled.map(action) == before)
+        #expect(sources.allSatisfy { source in source.lock.withLock { source.cancelled } })
+        #expect([SIGINT,SIGTERM,SIGHUP].map(action) == before)
     }
 
     // Contract S9, S12: the receipt's host block is this process's own: its macOS build, executable digest, code directory
@@ -3090,10 +3115,7 @@ extension BootstrapGateTests {
         #expect(world.factory.made.isEmpty && !FileManager.default.fileExists(atPath:world.receiptURL.path))
         // A release in a transient directory (the per-user system temporary area macOS purges) has nowhere durable for its
         // receipt: refused before any VM (contract S12 evidence rules).
-        var buffer = [CChar](repeating:0,count:Int(PATH_MAX))
-        let userTemp = confstr(_CS_DARWIN_USER_TEMP_DIR,&buffer,buffer.count) > 0
-            ? String(decoding:buffer.prefix { $0 != 0 }.map { UInt8(bitPattern:$0) },as:UTF8.self) : "/private/var/folders/"
-        let transient = URL(fileURLWithPath:userTemp).appendingPathComponent("native-release-" + UUID().uuidString)
+        let transient = perUserTemporaryDirectory().appendingPathComponent("native-release-" + UUID().uuidString)
         try FileManager.default.createDirectory(at:transient,withIntermediateDirectories:true)
         defer { try? FileManager.default.removeItem(at:transient) }
         try Data(contentsOf:world.release).write(to:transient.appendingPathComponent("release.json"))
@@ -3113,6 +3135,7 @@ extension BootstrapGateTests {
     @Test func a_manifest_file_that_is_not_canonical_is_refused_before_any_vm() throws {
         let world = try nativeCLIWorld()
         let copy = try nativeEvidenceDirectory().appendingPathComponent("manifest-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at:copy) }
         try FileManager.default.copyItem(at:world.fixture.directory,to:copy)
         let spaced = try JSONSerialization.data(withJSONObject:world.fixture.object,options:[.prettyPrinted,.sortedKeys,.withoutEscapingSlashes])
         try FileManager.default.removeItem(at:copy.appendingPathComponent("appliance.json"))
@@ -3153,5 +3176,141 @@ extension BootstrapGateTests {
         #expect((try? NativeRelease.read(world.release)) != nil)
         #expect(world.cli() == HostCLIResult(stdout:"",stderr:"invalidSignature\n",status:78))
         #expect(world.factory.made.isEmpty && !FileManager.default.fileExists(atPath:world.receiptURL.path))
+    }
+}
+
+// MARK: - Stage 2 Task 14b fix round 1 (ruling S2-R56: review minors m1–m10)
+
+// A pause cut short, as by a forward wall-clock step: it advances the clock by half what was asked (at least 1 ms).
+private struct ShortPause: SupervisionPause {
+    let clock:SerialTestClock
+    func pause(milliseconds:Int) { clock.advance(by:max(1,milliseconds / 2)) }
+}
+// A pause that is interrupted once it has paused AFTER times; each pause advances the clock in full.
+private final class InterruptedAfterPause: SupervisionPause, @unchecked Sendable {
+    let clock:SerialTestClock, after:Int
+    private let lock = NSLock(); private var pauses = 0
+    init(clock:SerialTestClock, after:Int) { self.clock = clock; self.after = after }
+    func pause(milliseconds:Int) { lock.withLock { pauses += 1 }; clock.advance(by:milliseconds) }
+    var interrupted:Bool { lock.withLock { pauses >= after } }
+}
+// The CLI world's pause, honouring the run's cancellation: interrupted once it is cancelled; the clock still advances.
+private struct CancellationClockPause: SupervisionPause {
+    let clock:SerialTestClock, cancellation:NativeRunCancellation
+    func pause(milliseconds:Int) { clock.advance(by:milliseconds) }
+    var interrupted:Bool { cancellation.cancelled }
+}
+// The per-user system temporary area macOS purges (never a durable record's home).
+func perUserTemporaryDirectory() -> URL {
+    var buffer = [CChar](repeating:0,count:Int(PATH_MAX))
+    let path = confstr(_CS_DARWIN_USER_TEMP_DIR,&buffer,buffer.count) > 0
+        ? String(decoding:buffer.prefix { $0 != 0 }.map { UInt8(bitPattern:$0) },as:UTF8.self) : "/private/var/folders/"
+    return URL(fileURLWithPath:path)
+}
+
+extension BootstrapGateTests {
+    // m1 (S2-R55, contract S7): the native CLI run composes before INIT, so INIT's gap to the initial CHALLENGE holds
+    // admission's entry, RunAuthority's and its pre-challenge rechecks only: 3 full hashes of the base.
+    @Test func native_run_composes_before_init() throws {
+        final class Base: @unchecked Sendable { let lock = NSLock(); var atInit:Int?, atChallenge:Int? }
+        let base = Base()
+        let world = try nativeCLIWorld { guest,world in
+            let factory = world.factory
+            let hashes = { factory.made.first?.appliance.hashCounts["base"] }
+            guest.onInit = { let value = hashes(); base.lock.withLock { base.atInit = value } }
+            guest.mutateRequest = { number,request in
+                if number == 1 { let value = hashes(); base.lock.withLock { base.atChallenge = value } }   // at the initial CHALLENGE
+                return request
+            }
+        }
+        let result = world.cli()
+        let (atInit,atChallenge) = base.lock.withLock { (base.atInit,base.atChallenge) }
+        #expect(result.status == 0 && atInit != nil)
+        #expect(atChallenge.flatMap { challenge in atInit.map { challenge - $0 } } == 3)
+    }
+
+    // m2 (contract S13): check k is issued at anchor + k × 2000 ms of host monotonic time, never earlier, even when the
+    // pause returns early (a wall-clock step cutting a wall-bounded wait short).
+    @Test func supervisor_waits_for_its_monotonic_target_when_the_pause_returns_early() throws {
+        let r = try supervisedRun(pause:{ ShortPause(clock:$0) })
+        #expect(throws:Never.self) { _ = try r.result.get() }
+        #expect(r.supervisor.log == (1...15).map { SupervisionEvent.check($0,atMs:r.anchor + 2000*$0) } + [.stop(atMs:r.anchor + 30000)])
+    }
+
+    // m8(a): an interrupted pause (the run was cancelled) ends supervision at once: no further check is logged or issued.
+    @Test func supervision_ends_at_once_when_its_pause_is_interrupted() throws {
+        let r = try supervisedRun(pause:{ InterruptedAfterPause(clock:$0,after:3) })
+        #expect(throws:VMFailure.cancelled) { _ = try r.result.get() }
+        #expect(r.supervisor.log == (1...2).map { SupervisionEvent.check($0,atMs:r.anchor + 2000*$0) })
+        #expect(r.supervisor.outcome?.currentChecks == 2 && r.supervisor.outcome?.verified == 2)
+    }
+
+    // m2, m8(a): the production pause waits its time on the monotonic clock, returns at once when the run is cancelled, and
+    // then reports itself interrupted.
+    @Test func cancellation_pause_returns_at_once_once_cancelled() throws {
+        let cancellation = NativeRunCancellation(), pause = CancellableSupervisionPause(cancellation:cancellation)
+        let start = ContinuousClock.now
+        pause.pause(milliseconds:30)
+        #expect(ContinuousClock.now - start >= .milliseconds(30) && !pause.interrupted)
+        DispatchQueue.global().asyncAfter(deadline:.now() + .milliseconds(50)) { cancellation.cancel(signal:SIGTERM) }
+        #expect(onAnotherThread(within:3) { pause.pause(milliseconds:10000); return true } == true)
+        #expect(pause.interrupted && cancellation.signal == SIGTERM)
+        cancellation.cancel(signal:SIGINT)
+        #expect(cancellation.signal == SIGTERM)   // the first signal is the run's
+    }
+
+    // m3: measure-boot still writes its record, but exits 78 with the run's code when no TERMINAL was read.
+    @Test func measure_boot_without_a_terminal_exits_78_with_the_run_code() throws {
+        let cases:[(String,String,(ScriptedSerialGuest,NativeCLIWorld) -> Void)] = [
+            ("no READY","READY_TIMEOUT",{ guest,_ in guest.readyAfterMs = nil }),
+            ("a signal at INIT","CANCELLED",{ guest,world in guest.onInit = { world.signals.fire(SIGTERM) } }),
+        ]
+        for (name,code,configure) in cases {
+            let world = try nativeCLIWorld(configure)
+            let result = world.cli("measure-boot")
+            #expect(result.status == 78 && result.stdout.isEmpty && result.stderr.hasPrefix(code + "\n"),"\(name)")
+            #expect(result.stderr.contains("measurement record " + world.measurementURL.path),"\(name)")
+            #expect(world.written(world.measurementURL)?["kind"] as? String == "MEASUREMENT_RECORD","\(name)")   // still written
+            #expect(!result.stderr.contains("BOOTSTRAP_CONFINEMENT"),"\(name)")
+        }
+    }
+
+    // m4: a failure the port recorded before the signal keeps its code; the signal is only the run's failure when nothing
+    // failed before it.
+    @Test func a_failure_recorded_before_the_signal_keeps_its_code() throws {
+        let world = try nativeCLIWorld { guest,world in
+            guest.mutateRequest = { [unowned guest] number,request in
+                if number == 21 {
+                    guest.receiver?.handle(stream:PayloadStream(Data()))   // outside any window: RECEIVER_FORBIDDEN
+                    world.signals.fire(SIGTERM)
+                }
+                return request
+            }
+        }
+        let result = world.cli()
+        let receipt = world.written(world.receiptURL)
+        #expect(receipt?["failureCode"] as? String == "RECEIVER_FORBIDDEN")
+        #expect(result.stderr.hasPrefix("RECEIVER_FORBIDDEN\n") && world.vm.hostStops == 1 && world.vm.guestWaits.isEmpty)
+        // A host-side refusal caught before the signal (here a HANDOFF MAC'd with the raw capability; the signal arrives
+        // during the bounded guest stop that follows) also keeps its code.
+        let refused = try nativeCLIWorld { _,world in
+            world.rawKeySequence = 1
+            world.vm.onGuestWait = { [unowned world] in world.signals.fire(SIGTERM) }
+        }
+        let refusedResult = refused.cli()
+        #expect(refused.written(refused.receiptURL)?["failureCode"] as? String == "ADMISSION_UNAVAILABLE")
+        #expect(refusedResult.stderr.hasPrefix("ADMISSION_UNAVAILABLE\n") && refused.vm.guestWaits == [PostTerminalStop.boundMs])
+    }
+
+    // m8(a): a signal during supervision cancels the run there: FAILED CANCELLED, no wait for the guest, fewer than 15 checks.
+    @Test func cancel_during_supervision_ends_the_run_cancelled() throws {
+        let world = try nativeCLIWorld { guest,world in guest.afterHandoff = { sequence in if sequence == 3 { world.signals.fire(SIGINT) } } }
+        let clock = world.clock
+        world.effects.pause = { CancellationClockPause(clock:clock,cancellation:$0) }
+        let result = world.cli()
+        let receipt = world.written(world.receiptURL), supervision = receipt?["supervision"] as? [String:Any]
+        #expect(receipt?["verdict"] as? String == "BOOTSTRAP_CONFINEMENT_FAILED" && receipt?["failureCode"] as? String == "CANCELLED")
+        #expect((supervision?["currentChecks"] as? Int).map { $0 >= 1 && $0 < 15 } == true)
+        #expect(world.vm.hostStops == 1 && world.vm.guestWaits.isEmpty && result.status == 78)
     }
 }

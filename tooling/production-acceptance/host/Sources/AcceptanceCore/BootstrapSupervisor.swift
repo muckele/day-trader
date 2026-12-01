@@ -23,7 +23,12 @@ enum SupervisionEvent: Equatable, Sendable { case check(Int,atMs:Int), stop(atMs
 struct SupervisionOutcome: Equatable, Sendable {
     let currentChecks:Int, verified:Int, windowMs:Int, terminal:SerialTerminal?, cleanupProven:Bool, guestStop:GuestStopOutcome
 }
-protocol SupervisionPause: Sendable { func pause(milliseconds:Int) }
+protocol SupervisionPause: Sendable {
+    func pause(milliseconds:Int)
+    // Stage 2 Task 14b fix round 1 (S2-R56 m2, m8): true once the run is cancelled; supervision then ends at once.
+    var interrupted:Bool { get }
+}
+extension SupervisionPause { var interrupted:Bool { false } }
 struct ThreadSupervisionPause: SupervisionPause {
     func pause(milliseconds:Int) { if milliseconds > 0 { Thread.sleep(forTimeInterval:Double(milliseconds) / 1000) } }
 }
@@ -84,9 +89,15 @@ final class BootstrapSupervisor: @unchecked Sendable {
             let anchor = try port.lastGuestRecordAt ?? monotonic()
             for check in 1...schedule.checks {
                 let target = anchor + check * schedule.intervalMs
-                let now = try monotonic()
-                if now < target { pause.pause(milliseconds:target - now) }
-                let at = try monotonic()
+                // Stage 2 Task 14b fix round 1 (S2-R56 m2): never before the target on host monotonic time, however early a
+                // pause returns. An interrupted pause (the run was cancelled, m8) ends supervision at once.
+                var at = try monotonic()
+                while at < target {
+                    if pause.interrupted { throw VMFailure.cancelled }
+                    pause.pause(milliseconds:target - at)
+                    at = try monotonic()
+                }
+                if pause.interrupted { throw VMFailure.cancelled }
                 lock.withLock { _log.append(.check(check,atMs:at)) }
                 _ = try qualification.requireBrowserAdmission()
                 verified += 1

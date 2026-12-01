@@ -109,8 +109,20 @@ final class NativeRunParts: @unchecked Sendable {
         self.run = run
         population = try NativeVMHost.qualifyBootstrapPopulation(run:run,members:inputs.members,readBack:inputs.readBack)
         let machine = try effects.factory.make(configuration:configuration); self.machine = machine
-        port = SerialBootstrapPort(io:CancellableSerialIO(try machine.serialIO(),cancellation:cancellation),clock:effects.clock,
-                                   receiver:receiver,devices:devices)
+        let made = SerialBootstrapPort(io:CancellableSerialIO(try machine.serialIO(),cancellation:cancellation),clock:effects.clock,
+                                       receiver:receiver,devices:devices)
+        port = made
+        // S2-R56 m4: a signal keeps a failure the port had already recorded.
+        cancellation.observeFailure { made.failure?.rawValue }
+    }
+    // The run's failure code (S2-R48, S2-R56 m4): without a signal, the port's first failure, else the run's error. After a
+    // signal, a failure recorded before it keeps its code (the port's at that instant, else an error caught before it);
+    // only a run that had not failed is CANCELLED.
+    func runFailure(error:(any Error)?, errorBeforeCancel:Bool) -> String? {
+        guard cancellation.cancelled else { return GateReceipt.runFailureCode(port:port?.failure,error:error) }
+        if let earlier = cancellation.failureAtCancel { return earlier }
+        if errorBeforeCancel, let error { return GateReceipt.runFailureCode(port:nil,error:error) }
+        return GateReceipt.runFailureCode(port:nil,error:VMFailure.cancelled)
     }
     // One VM-side serial channel owner for the channel set (S8): the run's own pipe end, its facts as observed now. The
     // pipes belong to PrivateSerialPipes, so disposing the owner closes nothing (contract S7).
@@ -158,13 +170,17 @@ final class NativeGuestStop: GuestStopControl, @unchecked Sendable {
 // MARK: - bootstrap-check and measure-boot
 
 struct NativeGateResult: Sendable { let receipt:GateReceipt, url:URL }
-struct NativeMeasureResult: Sendable { let record:MeasurementRecord, url:URL, terminal:SerialTerminal? }
+// A measurement run's record, the guest's TERMINAL if one was read, and (S2-R56 m3) the run's own failure code when none was:
+// the CLI then exits 78 with it.
+struct NativeMeasureResult: Sendable {
+    let record:MeasurementRecord, url:URL, terminal:SerialTerminal?, runFailure:String?
+}
 
 extension VMHost {
     // bootstrap-check (contract S12): the receipt of one native gate run, written at <release directory>/gate-receipt.json.
     // Throws only before the run's identity is known (then no receipt can name the run) or when the receipt cannot be
     // written.
-    // From the run's start until its receipt is written, SIGINT and SIGTERM cancel the run instead of ending the process.
+    // From the run's start until its receipt is written, SIGINT, SIGTERM and SIGHUP cancel the run instead of ending the process.
     static func bootstrapCheck(invocation:BootstrapInvocation, effects:NativeHostEffects) throws -> NativeGateResult {
         let start = try NativeGateRun.prepare(invocation,effects:effects,record:NativeGateRun.receiptName)
         let cancellation = NativeRunCancellation()
@@ -182,11 +198,11 @@ extension VMHost {
         let cancellation = NativeRunCancellation()
         let signals = effects.signals.install { cancellation.cancel(signal:$0) }
         defer { signals.remove() }
-        let terminal = NativeGateRun.measure(start,effects:effects,cancellation:cancellation)
+        let (terminal,runFailure) = NativeGateRun.measure(start,effects:effects,cancellation:cancellation)
         let items = try MeasurementItem.ids.map { try MeasurementItem(id:$0,c10:[],status:"UNAVAILABLE",value:.null) }
         let record = try MeasurementRecord.make(host:start.identity.host,appliance:start.identity.appliance,build:start.identity.build,items:items)
         try GateReceipt.writeDurable(record.bytes,to:start.url)
-        return NativeMeasureResult(record:record,url:start.url,terminal:terminal)
+        return NativeMeasureResult(record:record,url:start.url,terminal:terminal,runFailure:runFailure)
     }
 }
 
@@ -258,7 +274,7 @@ enum NativeGateRun {
     // Steps 3 and 4 of a gate run. Never throws: every path ends in the receipt's outcome.
     static func gate(_ start:Start, effects:NativeHostEffects, cancellation:NativeRunCancellation) -> GateReceiptOutcome {
         let parts = NativeRunParts(cancellation:cancellation)
-        var error:(any Error)?, composition:NativeBootstrapComposition?
+        var error:(any Error)?, errorBeforeCancel = false, composition:NativeBootstrapComposition?
         var qualification:BootstrapQualification?, supervisor:BootstrapSupervisor?
         do {
             try parts.make(start.inputs,bootstrap:start.bootstrap,capability:start.capability,effects:effects)
@@ -274,13 +290,11 @@ enum NativeGateRun {
                                               guest:NativeGuestStop(machine,cancellation:cancellation))
             supervisor = watcher
             _ = try watcher.supervise(qualification:admitted)
-        } catch let failure { error = failure }
+        } catch let failure { error = failure; errorBeforeCancel = !cancellation.cancelled }
         let port = parts.port
         let supervision = supervisor?.outcome ?? unsupervised(parts,error:error)
         let unread = parts.finish()
-        let runFailure:String?
-        if cancellation.cancelled { runFailure = GateReceipt.runFailureCode(port:nil,error:VMFailure.cancelled) }
-        else { runFailure = GateReceipt.runFailureCode(port:port?.failure,error:error) ?? (unread != 0 ? inertUnreadCode:nil) }
+        let runFailure = parts.runFailure(error:error,errorBeforeCancel:errorBeforeCancel) ?? (unread != 0 ? inertUnreadCode:nil)
         // S2-R48: the admission's fields come from the admitted HANDOFF (the qualification's own proof) and the S2-R2 adoption.
         let adoption = qualification == nil ? nil : composition?.adoption
         let admission = qualification.flatMap { q in adoption.map {
@@ -301,18 +315,21 @@ enum NativeGateRun {
     }
 
     // A measurement run: the same start, INIT in MEASURE mode, then the port's stop (STOP, TERMINAL), the bounded guest stop
-    // and the VM's host stop. Returns the guest's TERMINAL, if one was read.
-    static func measure(_ start:Start, effects:NativeHostEffects, cancellation:NativeRunCancellation) -> SerialTerminal? {
+    // and the VM's host stop. Returns the guest's TERMINAL, if one was read, and (S2-R56 m3) when none was, the run's own
+    // failure code, the gate run's rule (RUN_FAILED when the run recorded none).
+    static func measure(_ start:Start, effects:NativeHostEffects, cancellation:NativeRunCancellation) -> (SerialTerminal?,String?) {
         let parts = NativeRunParts(cancellation:cancellation)
+        var error:(any Error)?, errorBeforeCancel = false
         do {
             try parts.make(start.inputs,bootstrap:start.bootstrap,capability:start.capability,effects:effects)
             guard let port = parts.port else { throw VMFailure.admissionUnavailable }
             try parts.start(start.inputs)
             try port.open(initial:try parts.initial(start.inputs,mode:.measure,
                 rolePolicyDigest:try NativeBootstrapComposition.rolePolicyDigest(for:start.inputs.appliance.manifest),clock:effects.clock))
-        } catch {}
-        _ = unsupervised(parts,error:nil)
+        } catch let failure { error = failure; errorBeforeCancel = !cancellation.cancelled }
+        _ = unsupervised(parts,error:error)
         _ = parts.finish()
-        return parts.port?.terminal
+        let terminal = parts.port?.terminal
+        return (terminal,terminal == nil ? parts.runFailure(error:error,errorBeforeCancel:errorBeforeCancel) ?? "RUN_FAILED" : nil)
     }
 }

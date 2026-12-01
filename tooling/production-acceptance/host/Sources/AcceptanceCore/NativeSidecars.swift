@@ -136,6 +136,10 @@ enum NativeSidecar {
     static func hex64(_ value:String) -> Bool {
         value.utf8.count == 64 && value.utf8.allSatisfy { (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }
     }
+    // BYTES as lowercase hex, two digits each (Stage 2 Task 14b fix round 1, S2-R56 m10: the one encoder of the native path).
+    static func lowercaseHex<Bytes:Sequence>(_ bytes:Bytes) -> String where Bytes.Element == UInt8 {
+        bytes.map { String(format:"%02x",$0) }.joined()
+    }
     private static func name(_ value:String) -> Bool {
         !value.isEmpty && value.utf8.count <= 128 && value.utf8.allSatisfy { (0x21...0x7E).contains($0) }
     }

@@ -60,7 +60,7 @@ enum SyntheticRelease {
     // How long the release may be used after it is made: one hour, so a run follows its release at once.
     static let validityMs = 3600000
 
-    // A fresh release in DIRECTORY (created if absent; it must be a durable path, as a receipt's): release.json, signed
+    // A fresh release in DIRECTORY (created if absent, under an existing durable parent, as a receipt's): release.json, signed
     // with an Ed25519 key that exists only in memory and is dropped when this returns. Returns release.json's URL.
     static func generate(directory:URL) throws -> URL {
         try generate(directory:directory,key:Curve25519.Signing.PrivateKey(),wallMs:try SystemBrokerClock().sample().wall)
@@ -69,12 +69,14 @@ enum SyntheticRelease {
     static func generate(directory:URL, key:Curve25519.Signing.PrivateKey, wallMs:Int) throws -> URL {
         guard directory.isFileURL, directory.path.hasPrefix("/"), wallMs >= 0, wallMs <= SerialJSON.safeInteger - validityMs
               else { throw VMFailure.usage }
+        // S2-R56 m10: DIRECTORY is made only once its existing parent passes the durable rule; a transient one is left as it was.
+        _ = try GateReceipt.durableDirectory(of:directory)
         try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
         let publicKey = key.publicKey.rawRepresentation
-        let keyHex = publicKey.map { String(format:"%02x",$0) }.joined(), keyID = applianceHash(publicKey)
+        let keyHex = NativeSidecar.lowercaseHex(publicKey), keyID = applianceHash(publicKey)
         func random(_ count:Int) -> String {
             var bytes = [UInt8](repeating:0,count:count); arc4random_buf(&bytes,count)
-            return bytes.map { String(format:"%02x",$0) }.joined()
+            return NativeSidecar.lowercaseHex(bytes)
         }
         let runID = random(16), configIdentity = random(32), zero40 = String(repeating:"0",count:40), zero64 = String(repeating:"0",count:64)
         func frame(issuedAt:Int, expiresAt:Int, keyId:String, signature:String) -> SerialJSON {
@@ -93,7 +95,7 @@ enum SyntheticRelease {
         let expires = wallMs + validityMs
         let unsigned = try frame(issuedAt:wallMs,expiresAt:expires,keyId:keyID,signature:String(repeating:"0",count:128)).canonical()
         let signing = try Contracts.receiptSigningBytes(try Contracts.decode(unsigned,kind:.releaseReceipt))
-        let signature = try key.signature(for:signing).map { String(format:"%02x",$0) }.joined()
+        let signature = NativeSidecar.lowercaseHex(try key.signature(for:signing))
         let candidate = frame(issuedAt:wallMs,expiresAt:expires,keyId:keyID,signature:signature)
         let expected = frame(issuedAt:0,expiresAt:1,keyId:zero64,signature:String(repeating:"0",count:128))
         let body = try SerialJSON.record(["version":.integer(1),"expectedRelease":expected,"candidateRelease":candidate,

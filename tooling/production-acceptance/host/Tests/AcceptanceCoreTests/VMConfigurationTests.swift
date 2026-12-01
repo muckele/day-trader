@@ -1126,3 +1126,22 @@ extension VMConfigurationTests {
         #expect(GateReceiptHost.entitlements == plist?.keys.sorted() && VMHost.virtualizationEntitlement == "com.apple.security.virtualization")
     }
 }
+
+// MARK: - Stage 2 Task 14b fix round 1 (ruling S2-R56 m6)
+extension VMConfigurationTests {
+    // m6 (contract S14, T10-14): the production VM factory checks the configuration again right before it would create the
+    // VM: a network device (the device attestation) or any drift from the inspected run configuration (inspectRun) is
+    // refused there. Both cases are refused before validate() or any VZVirtualMachine, which this test never reaches.
+    @Test func production_factory_checks_the_configuration_before_any_vm() throws {
+        let n = try NativeApplianceFixture(), a = try n.verified()
+        let withNetwork = try a.runConfiguration()
+        withNetwork.configuration.networkDevices = [VZVirtioNetworkDeviceConfiguration()]
+        #expect(throws:VMFailure.descriptor) { _ = try VZNativeVMFactory().make(configuration:withNetwork) }
+        let writable = try a.runConfiguration()
+        writable.configuration.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment:
+            try VZDiskImageStorageDeviceAttachment(url:n.locations["base"]!,readOnly:false))]
+        #expect(throws:ApplianceFailure.policy) { _ = try VZNativeVMFactory().make(configuration:writable) }
+        // The configuration it checks is the run's own: its appliance is the one it was made from.
+        #expect(writable.appliance === a)
+    }
+}

@@ -46,7 +46,7 @@ enum NativeHostIdentity {
               let executable = info[kSecCodeInfoMainExecutable as String] as? URL else { throw VMFailure.signatureUnavailable }
         let entitlements = (info[kSecCodeInfoEntitlementsDict as String] as? [String:Any])?.keys.sorted() ?? []
         return GateReceiptHost(osBuild:try osBuild(),launcherSHA256:try fileSHA256(executable),
-                               launcherCDHash:unique.map { String(format:"%02x",$0) }.joined(),entitlements:entitlements)
+                               launcherCDHash:NativeSidecar.lowercaseHex(unique),entitlements:entitlements)
     }
     static func osBuild() throws -> String {
         var size = 0
@@ -65,7 +65,7 @@ enum NativeHostIdentity {
             guard let chunk, !chunk.isEmpty else { break }   // nil or empty: end of file
             hasher.update(data:chunk)
         }
-        return hasher.finalize().map { String(format:"%02x",$0) }.joined()
+        return NativeSidecar.lowercaseHex(hasher.finalize())
     }
 }
 
@@ -101,11 +101,19 @@ final class VZNativeVirtualMachine: NSObject, NativeVirtualMachine, VZVirtualMac
     private let run:VMRunConfiguration
     private let queue = DispatchQueue(label:"acceptance.native-vm")
     private var machine:VZVirtualMachine?, listener:Port4050Listener?, socketListener:VZVirtioSocketListener?
-    private let condition = NSCondition()
+    private let state = NSLock()
     private var started = false, ended = false
+    // S2-R56 m6 (T10-14, contract S14): the configuration is a mutable object, so the factory checks it again right before the
+    // VM is made from it: no network device (the device attestation, DESCRIPTOR) and exactly the inspected run configuration
+    // (inspectRun: one read-only base, the run's own intact serial pipes, the inspection shell; POLICY). Then validate().
+    static func admit(_ run:VMRunConfiguration) throws {
+        _ = try NativeGateRun.attest(run)
+        try run.appliance.inspectRun(run)
+    }
     init(run:VMRunConfiguration) throws {
         self.run = run
         super.init()
+        try Self.admit(run)
         do { try run.configuration.validate() } catch { throw VMFailure.start }
         queue.sync {
             let machine = VZVirtualMachine(configuration:run.configuration,queue:queue)
@@ -134,15 +142,19 @@ final class VZNativeVirtualMachine: NSObject, NativeVirtualMachine, VZVirtualMac
         }
         let finished = done.wait(timeout:.now() + .milliseconds(Self.startBoundMs)) == .success
         // A start that did not answer within its bound may still come up: it counts as started, so the run stops it.
-        if box.value || !finished { condition.withLock { started = true } }
+        if box.value || !finished { state.withLock { started = true } }
         guard finished, box.value else { throw VMFailure.start }
     }
-    var stopped:Bool { condition.withLock { !started || ended } }
+    var stopped:Bool { state.withLock { !started || ended } }
+    // S2-R56 m2: bounded on the monotonic clock, in relative slices.
     func guestStopped(withinMs bound:Int) -> Bool {
-        let deadline = Date(timeIntervalSinceNow:Double(max(0,bound)) / 1000)
-        condition.lock(); defer { condition.unlock() }
-        while started && !ended { if !condition.wait(until:deadline) { break } }
-        return !started || ended
+        let end = ContinuousClock.now + .milliseconds(max(0,bound))
+        while !stopped {
+            let remaining = ContinuousClock.now.duration(to:end)
+            guard remaining > .zero else { break }
+            Thread.sleep(forTimeInterval:min(Double(NativeRunCancellation.sliceMs) / 1000,NativeRunCancellation.seconds(remaining)))
+        }
+        return stopped
     }
     func hostStop() -> Bool {
         if stopped { return true }
@@ -157,7 +169,7 @@ final class VZNativeVirtualMachine: NSObject, NativeVirtualMachine, VZVirtualMac
         _ = done.wait(timeout:.now() + .milliseconds(Self.stopBoundMs))
         return stopped
     }
-    private func markEnded() { condition.withLock { ended = true; condition.broadcast() } }
+    private func markEnded() { state.withLock { ended = true } }
     // VZVirtualMachineDelegate, on the VM's queue (VZVirtualMachine.h:97-99).
     func guestDidStop(_ virtualMachine:VZVirtualMachine) { markEnded() }
     func virtualMachine(_ virtualMachine:VZVirtualMachine, didStopWithError error:any Error) { markEnded() }
@@ -235,22 +247,43 @@ private final class NativeSocketConnection: @unchecked Sendable {
 
 // MARK: - Signals and cancellation (contract S12; Review Focus 4)
 
-// One run's cancellation: the first SIGINT or SIGTERM. Once cancelled, the run's serial IO fails at its next call, so a
-// pending READY, capture or stop returns within one poll slice, and a supervision pause returns at once.
+// One run's cancellation: the first SIGINT, SIGTERM or SIGHUP. Once cancelled, the run's serial IO fails at its next call,
+// so a pending READY, capture or stop returns within one poll slice, and a supervision pause returns at once and reports
+// itself interrupted.
 final class NativeRunCancellation: @unchecked Sendable {
-    private let condition = NSCondition(); private var _signal:Int32?
-    var cancelled:Bool { condition.withLock { _signal != nil } }
-    var signal:Int32? { condition.withLock { _signal } }
-    func cancel(signal:Int32) { condition.withLock { if _signal == nil { _signal = signal }; condition.broadcast() } }
+    // The longest relative wait between two looks at the cancellation and the monotonic deadline.
+    static let sliceMs = 10
+    private let lock = NSLock()
+    private var _signal:Int32?, _failureAtCancel:String?, snapshot:(@Sendable () -> String?)?
+    var cancelled:Bool { lock.withLock { _signal != nil } }
+    var signal:Int32? { lock.withLock { _signal } }
+    // S2-R56 m4: the run's failure as it stood when the cancellation landed (nil when it had none). SNAPSHOT is read
+    // before the cancellation becomes visible, so no failure the cancellation itself causes can be taken for an earlier one.
+    var failureAtCancel:String? { lock.withLock { _failureAtCancel } }
+    func observeFailure(_ snapshot:@escaping @Sendable () -> String?) { lock.withLock { self.snapshot = snapshot } }
+    func cancel(signal:Int32) {
+        let read = lock.withLock { _signal == nil ? snapshot : nil }
+        let failure = read?()
+        lock.withLock { if _signal == nil { _signal = signal; _failureAtCancel = failure } }
+    }
+    // Waits MILLISECONDS on the monotonic clock (S2-R56 m2), in relative slices of at most sliceMs, and returns as soon as
+    // the run is cancelled.
     func pause(milliseconds:Int) {
-        let deadline = Date(timeIntervalSinceNow:Double(max(0,milliseconds)) / 1000)
-        condition.lock(); defer { condition.unlock() }
-        while _signal == nil { if !condition.wait(until:deadline) { break } }
+        let end = ContinuousClock.now + .milliseconds(max(0,milliseconds))
+        while !cancelled {
+            let remaining = ContinuousClock.now.duration(to:end)
+            guard remaining > .zero else { return }
+            Thread.sleep(forTimeInterval:min(Double(Self.sliceMs) / 1000,Self.seconds(remaining)))
+        }
+    }
+    static func seconds(_ duration:Duration) -> Double {
+        Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
     }
 }
 struct CancellableSupervisionPause: SupervisionPause {
     let cancellation:NativeRunCancellation
     func pause(milliseconds:Int) { cancellation.pause(milliseconds:milliseconds) }
+    var interrupted:Bool { cancellation.cancelled }
 }
 // The run's serial IO: the VM's, failing (as a broken pipe) once the run is cancelled.
 final class CancellableSerialIO: SerialIO, @unchecked Sendable {
@@ -262,36 +295,51 @@ final class CancellableSerialIO: SerialIO, @unchecked Sendable {
     func write(_ data:Data) throws -> Int { try live(); return try io.write(data) }
 }
 protocol NativeRunSignals: Sendable {
-    // Calls HANDLER with the signal number for each SIGINT or SIGTERM until the installation is removed.
+    // Calls HANDLER with the signal number for each SIGINT, SIGTERM or SIGHUP until the installation is removed.
     func install(_ handler:@escaping @Sendable (Int32) -> Void) -> any NativeSignalInstallation
 }
 protocol NativeSignalInstallation: Sendable { func remove() }
-// SIGINT and SIGTERM through dispatch signal sources. Each signal is ignored while installed (the kqueue still sees an
-// ignored signal), so neither ends the process before the receipt is written; removal restores the previous actions.
+// One delivery source for one signal; the production one is a dispatch signal source.
+protocol NativeSignalSource: AnyObject, Sendable { func cancel() }
+// Makes the source for NUMBER that calls DELIVER on QUEUE for each such signal.
+typealias NativeSignalSourceMaker = @Sendable (Int32, DispatchQueue, @escaping @Sendable () -> Void) -> any NativeSignalSource
+// SIGINT, SIGTERM and SIGHUP (S2-R56 m8: a dropped session is a stop too) through signal sources. Each signal is ignored as a
+// process action while installed (a kqueue still sees an ignored signal), so none ends the process before the receipt is
+// written; removal cancels the sources and restores the previous actions. MAKESOURCE is the source seam (tests inject it).
 struct SystemRunSignals: NativeRunSignals {
-    static let handled:[Int32] = [SIGINT,SIGTERM]
+    static let handled:[Int32] = [SIGINT,SIGTERM,SIGHUP]
+    let makeSource:NativeSignalSourceMaker
+    init(makeSource:@escaping NativeSignalSourceMaker = SystemRunSignals.dispatchSource) { self.makeSource = makeSource }
     func install(_ handler:@escaping @Sendable (Int32) -> Void) -> any NativeSignalInstallation {
         let queue = DispatchQueue(label:"acceptance.native-run.signals")
-        var previous:[(Int32,sigaction)] = [], sources:[any DispatchSourceSignal] = []
+        var previous:[(Int32,sigaction)] = [], sources:[any NativeSignalSource] = []
         for number in Self.handled {
             var old = sigaction(), ignore = sigaction()
             ignore.__sigaction_u.__sa_handler = SIG_IGN
             sigemptyset(&ignore.sa_mask)
             sigaction(number,&ignore,&old)
             previous.append((number,old))
-            let source = DispatchSource.makeSignalSource(signal:number,queue:queue)
-            source.setEventHandler { handler(number) }
-            source.resume()
-            sources.append(source)
+            sources.append(makeSource(number,queue) { handler(number) })
         }
         return SystemSignalInstallation(sources:sources,previous:previous)
     }
+    static let dispatchSource:NativeSignalSourceMaker = { number,queue,deliver in
+        let source = DispatchSource.makeSignalSource(signal:number,queue:queue)
+        source.setEventHandler { deliver() }
+        source.resume()
+        return DispatchSignalSource(source)
+    }
+}
+private final class DispatchSignalSource: NativeSignalSource, @unchecked Sendable {
+    private let source:any DispatchSourceSignal
+    init(_ source:any DispatchSourceSignal) { self.source = source }
+    func cancel() { source.cancel() }
 }
 private final class SystemSignalInstallation: NativeSignalInstallation, @unchecked Sendable {
-    private let lock = NSLock(); private var sources:[any DispatchSourceSignal], previous:[(Int32,sigaction)]
-    init(sources:[any DispatchSourceSignal], previous:[(Int32,sigaction)]) { self.sources = sources; self.previous = previous }
+    private let lock = NSLock(); private var sources:[any NativeSignalSource], previous:[(Int32,sigaction)]
+    init(sources:[any NativeSignalSource], previous:[(Int32,sigaction)]) { self.sources = sources; self.previous = previous }
     func remove() {
-        let (taken,actions) = lock.withLock { () -> ([any DispatchSourceSignal],[(Int32,sigaction)]) in
+        let (taken,actions) = lock.withLock { () -> ([any NativeSignalSource],[(Int32,sigaction)]) in
             defer { sources = []; previous = [] }; return (sources,previous)
         }
         taken.forEach { $0.cancel() }

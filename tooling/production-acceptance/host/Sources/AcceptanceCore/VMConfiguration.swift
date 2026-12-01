@@ -243,7 +243,7 @@ public final class ArtifactVerifiedAppliance: @unchecked Sendable {
             let disk = try VZDiskImageStorageDeviceAttachment(url:artifacts["base"]!.url,readOnly:true)
             c.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment:disk)]
             c.serialPorts[0].attachment = VZFileHandleSerialPortAttachment(fileHandleForReading:serial.vmRead,fileHandleForWriting:serial.vmWrite)
-            let run = VMRunConfiguration(configuration:c,serial:serial)
+            let run = VMRunConfiguration(configuration:c,serial:serial,appliance:self)
             try inspectRun(run); return run
         } catch { serial.close(); throw (error as? ApplianceFailure) ?? ApplianceFailure.policy }
     }
@@ -338,9 +338,12 @@ public final class PrivateSerialPipes: @unchecked Sendable {
 public final class VMRunConfiguration: @unchecked Sendable {
     public let configuration:VZVirtualMachineConfiguration
     let serial:PrivateSerialPipes
+    // Stage 2 Task 14b fix round 1 (S2-R56 m6): the appliance this configuration was made from, so the production VM factory
+    // can inspect the configuration again (inspectRun) right before it creates the VM.
+    let appliance:ArtifactVerifiedAppliance
     private let lock = NSLock(); private var issued = false
-    fileprivate init(configuration:VZVirtualMachineConfiguration, serial:PrivateSerialPipes) {
-        self.configuration = configuration; self.serial = serial
+    fileprivate init(configuration:VZVirtualMachineConfiguration, serial:PrivateSerialPipes, appliance:ArtifactVerifiedAppliance) {
+        self.configuration = configuration; self.serial = serial; self.appliance = appliance
     }
     // The host's serial IO over the guest-output read end and the guest-input write end (Task 13's PipeSerialIO, which
     // makes both non-blocking and never closes them). The IO holds the pipes, so they stay open while it exists.

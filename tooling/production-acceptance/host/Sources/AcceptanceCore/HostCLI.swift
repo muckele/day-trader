@@ -8,7 +8,10 @@ import Foundation
 //   `BOOTSTRAP_CONFINEMENT_QUALIFIED <receipt-sha256>` and exits 0; any other outcome prints its code on stderr and exits
 //   78. Either way stderr says where the receipt is and that it is the host's verdict only: appliance/verify_gate_receipt.py
 //   must accept it before it is gate evidence (contract S12, Task 25).
-// - measure-boot (same arguments): the measurement run; it never prints a verdict.
+// - measure-boot (same arguments): the measurement run; it never prints a verdict. It always writes its record; it exits 0
+//   with `MEASUREMENT_RECORD <sha256>` when the guest's TERMINAL was read, otherwise 78 with the run's code on stderr.
+// - Before a run's identity is known, a failure prints its error's raw value: a VMFailure in camelCase (usage, unavailable,
+//   entitlementMissing, invalidSignature, …), an ApplianceFailure or GateReceiptFailure in upper snake case.
 // - synthetic-release --out <abs>: a fresh synthetic release.json in that directory.
 // - validate-appliance and the closed commands, unchanged.
 public struct HostCLIResult: Equatable, Sendable {
@@ -34,8 +37,10 @@ public enum HostCLI {
             }
             if let invocation = try HostDispatch.measureInvocation(arguments) {
                 let result = try VMHost.measureBoot(invocation:invocation,effects:effects)
-                return HostCLIResult(stdout:"MEASUREMENT_RECORD " + applianceHash(result.record.bytes) + "\n",
-                                     stderr:"measurement record " + result.url.path + "\n" + measurementNote,status:0)
+                let note = "measurement record " + result.url.path + "\n" + measurementNote
+                // S2-R56 m3: the record is always written; a run that read no TERMINAL exits 78 with its own code.
+                if let code = result.runFailure { return HostCLIResult(stdout:"",stderr:code + "\n" + note,status:usageStatus) }
+                return HostCLIResult(stdout:"MEASUREMENT_RECORD " + applianceHash(result.record.bytes) + "\n",stderr:note,status:0)
             }
             if let directory = try HostDispatch.syntheticReleaseDirectory(arguments) {
                 let url = try SyntheticRelease.generate(directory:URL(fileURLWithPath:directory))
