@@ -3107,4 +3107,51 @@ extension BootstrapGateTests {
         #expect(HostCLI.run(world.arguments("bootstrap-check"),effects:again.effects).stderr == "RECEIPT_WRITE_DENIED\n")
         #expect(world.factory.made.count == 1)
     }
+
+    // S2-R49: the receipt's manifestDigest is manifest.digest and the verifier hashes the file, so a manifest file that is not
+    // the canonical encoding is refused before any VM, though it decodes to the same manifest.
+    @Test func a_manifest_file_that_is_not_canonical_is_refused_before_any_vm() throws {
+        let world = try nativeCLIWorld()
+        let copy = try nativeEvidenceDirectory().appendingPathComponent("manifest-" + UUID().uuidString)
+        try FileManager.default.copyItem(at:world.fixture.directory,to:copy)
+        let spaced = try JSONSerialization.data(withJSONObject:world.fixture.object,options:[.prettyPrinted,.sortedKeys,.withoutEscapingSlashes])
+        try FileManager.default.removeItem(at:copy.appendingPathComponent("appliance.json"))
+        try spaced.write(to:copy.appendingPathComponent("appliance.json"))
+        #expect((try? ApplianceManifest.decode(spaced))?.digest == (try world.fixture.manifest().digest))   // the same manifest
+        var arguments = world.arguments("bootstrap-check"); arguments[2] = copy.appendingPathComponent("appliance.json").path
+        #expect(HostCLI.run(arguments,effects:world.effects) == HostCLIResult(stdout:"",stderr:"IDENTITY_MISMATCH\n",status:78))
+        #expect(world.factory.made.isEmpty && !FileManager.default.fileExists(atPath:world.receiptURL.path))
+        // Control: the canonical file in the same copied directory runs.
+        try FileManager.default.removeItem(at:copy.appendingPathComponent("appliance.json"))
+        try world.fixture.bytes.write(to:copy.appendingPathComponent("appliance.json"))
+        #expect(HostCLI.run(arguments,effects:world.effects).status == 0 && world.factory.made.count == 1)
+    }
+
+    // S2-R51 Q4: release.json is read strictly, and its candidate must verify against its expected release and key at the
+    // run's start, before any VM; otherwise INVALID_SIGNATURE and no receipt.
+    @Test func release_json_is_read_strictly_and_must_verify() throws {
+        let world = try nativeCLIWorld()
+        let raw = try Data(contentsOf:world.release)
+        let document = try #require(try JSONSerialization.jsonObject(with:raw) as? [String:Any])
+        #expect((try? NativeRelease.decode(raw))?.origins == SyntheticRelease.origins)
+        let malformed:[(String,(inout [String:Any]) -> Void)] = [
+            ("version",{ $0["version"] = 2 }), ("extra key",{ $0["extra"] = 0 }), ("missing key",{ $0.removeValue(forKey:"notBefore") }),
+            ("short key",{ $0["publicKey"] = String(repeating:"0",count:63) }), ("zero age",{ $0["maxAgeMs"] = 0 }),
+            ("deadline before notBefore",{ $0["releaseDeadline"] = 1 }), ("candidate not a release",{ $0["candidateRelease"] = ["version":1] }),
+        ]
+        for (name,change) in malformed {
+            #expect(throws:VMFailure.invalidSignature,"\(name)") { _ = try NativeRelease.decode(try nativeCanonical(nativeChanged(document,change))) }
+        }
+        let spacedText = String(decoding:raw,as:UTF8.self).replacingOccurrences(of:"\"version\":1}",with:"\"version\": 1}")
+        #expect(spacedText != String(decoding:raw,as:UTF8.self))
+        #expect(throws:VMFailure.invalidSignature) { _ = try NativeRelease.decode(Data(spacedText.utf8)) }
+        // Another key's signature: well formed, but it does not verify.
+        var forged = document
+        forged["publicKey"] = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation.map { String(format:"%02x",$0) }.joined()
+        try FileManager.default.removeItem(at:world.release)
+        try nativeCanonical(forged).write(to:world.release)
+        #expect((try? NativeRelease.read(world.release)) != nil)
+        #expect(world.cli() == HostCLIResult(stdout:"",stderr:"invalidSignature\n",status:78))
+        #expect(world.factory.made.isEmpty && !FileManager.default.fileExists(atPath:world.receiptURL.path))
+    }
 }
