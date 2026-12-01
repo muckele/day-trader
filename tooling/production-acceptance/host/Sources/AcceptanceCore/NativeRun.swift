@@ -92,12 +92,16 @@ final class NativeRunParts: @unchecked Sendable {
     let receiver = Port4050Receiver(), cancellation:NativeRunCancellation
     var inert:InertBrokerChannels?, configuration:VMRunConfiguration?, channels:VMChannelSet?, run:RunConfiguration?
     var population:NativeBootstrapPopulationAuthority?, machine:(any NativeVirtualMachine)?, port:SerialBootstrapPort?
+    // Task 16a (S2-R60 Q4; measurement item M28): the clock sample INIT's hostWallMs came from, and the VM start's host
+    // monotonic span; nil until each happened.
+    var initSample:ClockSample?, startBegan:Int?, startEnded:Int?, started = false, clock:(any BrokerClock)?
     init(cancellation:NativeRunCancellation) { self.cancellation = cancellation }
 
     // Step 3, up to the VM made but not started. The inert set comes first, so the run's own pipes land above fd 35.
     func make(_ inputs:NativeRunInputs, bootstrap:BootstrapConfiguration, capability:Data, effects:NativeHostEffects) throws {
         let uid = getuid()
         let inert = try effects.inertChannels(uid); self.inert = inert
+        clock = effects.clock
         let configuration = try inputs.appliance.runConfiguration(); self.configuration = configuration
         let devices = try NativeGateRun.attest(configuration)
         let channels = VMChannelSet(brokerFacts:inert.facts,broker:inert.broker,
@@ -139,15 +143,20 @@ final class NativeRunParts: @unchecked Sendable {
     // The run's INIT (contract S7): the INIT builder's one native call site.
     func initial(_ inputs:NativeRunInputs, mode:BootstrapInit.Mode, rolePolicyDigest:String, clock:any BrokerClock) throws -> BootstrapInit {
         guard let run, let population else { throw VMFailure.admissionUnavailable }
+        let sample = try clock.sample()
+        initSample = sample
         return try BootstrapInit.build(run:run,mode:mode,rolePolicyDigest:rolePolicyDigest,epoch:NativeBootstrapComposition.epoch,
             runtimeIdentity:inputs.runtime.runtime,inventory:inputs.inventory,programPins:population.programPins,
-            hostWallMs:try clock.sample().wall,buildEpochMs:inputs.runtime.buildEpochMs)
+            hostWallMs:sample.wall,buildEpochMs:inputs.runtime.buildEpochMs)
     }
-    // The listener, then the VM's start; never once the run is cancelled.
+    // The listener, then the VM's start; never once the run is cancelled. The start's span is kept for M28 (Task 16a).
     func start(_ inputs:NativeRunInputs) throws {
         guard let machine, !cancellation.cancelled else { throw VMFailure.cancelled }
         try machine.listen(receiver:receiver,port:inputs.appliance.plan.socketPort)
+        startBegan = try? clock?.sample().monotonic
+        defer { startEnded = try? clock?.sample().monotonic }
         try machine.start()
+        started = true
     }
     // Step 4's end: the VM's host stop if it still runs, then the channels closed. Returns the inert set's unread count
     // (S8, S2-R42: a run's stop requires 0).
@@ -172,10 +181,10 @@ final class NativeGuestStop: GuestStopControl, @unchecked Sendable {
 // MARK: - bootstrap-check and measure-boot
 
 struct NativeGateResult: Sendable { let receipt:GateReceipt, url:URL }
-// A measurement run's record, the guest's TERMINAL if one was read, and (S2-R56 m3) the run's own failure code when none was:
-// the CLI then exits 78 with it.
+// A measurement run's record, the guest's TERMINAL if one was read, and the run's own failure code when the measurement did
+// not complete (S2-R56 m3; Task 16a): the CLI then exits 78 with it. The host log lies beside the record (S2-R60 Q3).
 struct NativeMeasureResult: Sendable {
-    let record:MeasurementRecord, url:URL, terminal:SerialTerminal?, runFailure:String?
+    let record:MeasurementRecord, url:URL, hostLog:URL, terminal:SerialTerminal?, runFailure:String?
 }
 
 extension VMHost {
@@ -192,19 +201,113 @@ extension VMHost {
         try receipt.write(to:start.url)
         return NativeGateResult(receipt:receipt,url:start.url)
     }
-    // measure-boot (contract S11): the same start in MEASURE mode; no composition, no admission, no verdict. Task 16 adds the
-    // guest's MEASUREMENT records; until then every item of the record written at <release directory>/measurement-record.json
-    // is UNAVAILABLE. A measurement record is never gate evidence.
+    // measure-boot (contract S11; Task 16a, rulings S2-R59, S2-R60): the same start in MEASURE mode; never an admission or a
+    // verdict. The record at <release directory>/measurement-record.json holds the guest's MEASUREMENT items as it sent them
+    // (any item it did not send is UNAVAILABLE), each with the host's own c10 ids, and the host's own M24, M27 and M28; the
+    // host log (measurement-host-log.json) lies beside it. A measurement record is never gate evidence.
     static func measureBoot(invocation:BootstrapInvocation, effects:NativeHostEffects) throws -> NativeMeasureResult {
-        let start = try NativeGateRun.prepare(invocation,effects:effects,record:NativeGateRun.measurementName)
+        let start = try NativeGateRun.prepare(invocation,effects:effects,record:NativeGateRun.measurementName,
+                                              beside:[MeasurementHostLog.fileName])
         let cancellation = NativeRunCancellation()
         let signals = effects.signals.install { cancellation.cancel(signal:$0) }
         defer { signals.remove() }
-        let (terminal,runFailure) = NativeGateRun.measure(start,effects:effects,cancellation:cancellation)
-        let items = try MeasurementItem.ids.map { try MeasurementItem(id:$0,c10:[],status:"UNAVAILABLE",value:.null) }
+        let run = NativeGateRun.measure(start,effects:effects,cancellation:cancellation)
+        let guest = Dictionary(uniqueKeysWithValues:run.items.map { ($0.id,$0) })
+        let items = try MeasurementItem.ids.map { id in try run.host[id] ?? guest[id] ?? MeasurementItem.unavailable(id) }
         let record = try MeasurementRecord.make(host:start.identity.host,appliance:start.identity.appliance,build:start.identity.build,items:items)
         try GateReceipt.writeDurable(record.bytes,to:start.url)
-        return NativeMeasureResult(record:record,url:start.url,terminal:terminal,runFailure:runFailure)
+        let logURL = start.url.deletingLastPathComponent().appendingPathComponent(MeasurementHostLog.fileName)
+        try GateReceipt.writeDurable(run.log.bytes,to:logURL)
+        return NativeMeasureResult(record:record,url:start.url,hostLog:logURL,terminal:run.terminal,runFailure:run.failure)
+    }
+}
+
+// MARK: - The measurement run (Task 16a; contract S11, S7; rulings S2-R59, S2-R60 Q3, Q4, Q5, Q6)
+
+// What one measurement run observed: the guest's items as read, the host's own items, the host log, the guest's TERMINAL
+// and the run's failure code when the measurement did not complete.
+struct NativeMeasureRun: Sendable {
+    let items:[MeasurementItem], host:[String:MeasurementItem], log:MeasurementHostLog, terminal:SerialTerminal?, failure:String?
+}
+
+extension NativeGateRun {
+    // S2-R60 Q5 (contract S7, S11): the measurement phase's one deadline, host monotonic. Every record must arrive by the
+    // binding's expiry, read on the monotonic clock from INIT's sample, and the whole phase within runTimeoutMs of that
+    // sample: the earlier of the two. An expiry already passed leaves none. A provisional host bound; Phase 3 measures it.
+    static func measurementDeadline(initSample:ClockSample, expiresAt:Int, runTimeoutMs:Int) -> Int {
+        initSample.monotonic + max(0,min(expiresAt - initSample.wall,runTimeoutMs))
+    }
+
+    // A measurement run: the gate's start in MEASURE mode. The composition comes before INIT, as the gate's does (S2-R60
+    // Q3), but is never admitted: its recheck is timed for the host log, once at INIT and once after each MEASUREMENT
+    // record, and a failed recheck is only logged FAILED. Then the 28 records and the guest's TERMINAL by the phase's
+    // deadline, the port's own stop (a no-op once TERMINAL was read), the bounded guest stop and the VM's host stop.
+    static func measure(_ start:Start, effects:NativeHostEffects, cancellation:NativeRunCancellation) -> NativeMeasureRun {
+        let parts = NativeRunParts(cancellation:cancellation), clock = effects.clock
+        var error:(any Error)?, errorBeforeCancel = false, composeMs:Int?, rechecks:[MeasurementHostLog.Recheck] = []
+        func elapsed(_ from:Int?) -> Int? { from.flatMap { begin in (try? clock.sample().monotonic).map { $0 - begin } } }
+        func recheck(_ composition:NativeBootstrapComposition, at point:String) {
+            let begin = try? clock.sample().monotonic
+            let held = (try? composition.measurementRecheck()) != nil
+            rechecks.append(MeasurementHostLog.Recheck(at:point,observed:held,ms:elapsed(begin)))
+        }
+        do {
+            try parts.make(start.inputs,bootstrap:start.bootstrap,capability:start.capability,effects:effects)
+            guard let run = parts.run, let port = parts.port, let population = parts.population else { throw VMFailure.admissionUnavailable }
+            let began = try? clock.sample().monotonic
+            let composition = try NativeVMHost.composeBootstrap(run:run,port:port,population:population,clock:clock,nonces:effects.nonces)
+            composeMs = elapsed(began)
+            try parts.start(start.inputs)
+            try port.open(initial:try parts.initial(start.inputs,mode:.measure,rolePolicyDigest:composition.rolePolicyDigest,clock:clock))
+            guard let sample = parts.initSample else { throw VMFailure.admissionUnavailable }
+            let end = measurementDeadline(initSample:sample,expiresAt:start.bootstrap.binding.expiresAt,
+                                          runTimeoutMs:start.bootstrap.binding.manifest.durationMs)
+            recheck(composition,at:"INIT")
+            var ended = false
+            for id in MeasurementItem.ids where !ended {
+                if try port.readMeasurement(id,until:end) == nil { ended = true } else { recheck(composition,at:id) }
+            }
+            if !ended { _ = try port.readMeasurement(nil,until:end) }
+        } catch let failure { error = failure; errorBeforeCancel = !cancellation.cancelled }
+        let guestStop = unsupervised(parts,error:error).guestStop
+        _ = parts.finish()
+        let port = parts.port, terminal = port?.terminal
+        // S2-R56 m3, tightened by Task 16a: a code unless the measurement completed (all 28 records, then a MEASURED TERMINAL,
+        // with no failure): the run's own code first; else a guest TERMINAL's other code; else MEASUREMENT_INCOMPLETE after
+        // a MEASURED TERMINAL that came early; else RUN_FAILED when no TERMINAL was read.
+        var failure = parts.runFailure(error:error,errorBeforeCancel:errorBeforeCancel)
+        let complete = port?.measurements.count == MeasurementItem.ids.count && terminal?.code == "MEASURED"
+        if failure == nil, !complete {
+            failure = terminal.map { $0.code == "MEASURED" ? "MEASUREMENT_INCOMPLETE" : $0.code } ?? "RUN_FAILED"
+        }
+        var host:[String:MeasurementItem] = [:]
+        host["M24"] = try? MeasurementItem.host("M24",status:port == nil ? .unavailable:.observed,
+                                                value:port.map { .record(["strayBytes":.integer($0.strayBytes)]) } ?? .null)
+        host["M27"] = try? MeasurementItem.unavailable("M27")
+        host["M28"] = try? m28(parts,port:port,guestStop:guestStop)
+        let log = (try? MeasurementHostLog.make(composeMs:composeMs,rechecks:rechecks)) ?? MeasurementHostLog(bytes:Data())
+        return NativeMeasureRun(items:port?.measurements ?? [],host:host,log:log,terminal:terminal,failure:failure)
+    }
+    // M28 (S2-D10; S2-R60 Q4): whether the VM started, its start latency, READY's arrival after the start, the lag of INIT's
+    // hostWallMs behind INIT's write (host monotonic, from the sample hostWallMs came from), and how the VM stopped:
+    // POWERED_OFF (the guest), HOST_STOPPED or HOST_STOP_FAILED, or NOT_STARTED. UNAVAILABLE when no VM was made.
+    private static func m28(_ parts:NativeRunParts, port:SerialBootstrapPort?, guestStop:GuestStopOutcome) throws -> MeasurementItem {
+        guard parts.machine != nil else { return try MeasurementItem.unavailable("M28") }
+        let events = port?.events ?? []
+        let ready = events.first { $0.direction == .guest && $0.kind == .ready }?.atMs
+        let written = events.first { $0.direction == .host && $0.kind == .hostInit }?.atMs
+        func span(_ from:Int?, _ to:Int?) -> SerialJSON { if let from, let to, to >= from { return .integer(to - from) }; return .null }
+        let stop:String
+        switch (parts.started,guestStop) {
+        case (false,_): stop = "NOT_STARTED"
+        case (true,.poweredOff): stop = "POWERED_OFF"
+        case (true,.hostStopped): stop = "HOST_STOPPED"
+        case (true,.hostStopFailed): stop = "HOST_STOP_FAILED"
+        }
+        return try MeasurementItem.host("M28",status:.observed,value:.record([
+            "started":.bool(parts.started),"startLatencyMs":span(parts.startBegan,parts.startEnded),
+            "readyAfterStartMs":span(parts.started ? parts.startEnded:nil,ready),
+            "initWallLagMs":span(parts.initSample?.monotonic,written),"stopReason":.string(stop)]))
     }
 }
 
@@ -218,8 +321,10 @@ enum NativeGateRun {
     struct Start: Sendable {
         let inputs:NativeRunInputs, bootstrap:BootstrapConfiguration, capability:Data, identity:GateReceiptIdentity, url:URL
     }
-    // Steps 1 and 2. Nothing here makes a VZ object.
-    static func prepare(_ invocation:BootstrapInvocation, effects:NativeHostEffects, record name:String) throws -> Start {
+    // Steps 1 and 2. Nothing here makes a VZ object. BESIDE names the files written next to the record (Task 16a: the
+    // measurement host log); each must be free too.
+    static func prepare(_ invocation:BootstrapInvocation, effects:NativeHostEffects, record name:String,
+                        beside:[String] = []) throws -> Start {
         let platform = effects.platform()
         guard platform.sysname == "Darwin", platform.machine == "arm64" else { throw VMFailure.unavailable }
         try effects.entitlement()
@@ -232,8 +337,10 @@ enum NativeGateRun {
         // Somewhere durable to write the record (contract S12), and one record per release, both before any VM.
         let url = inputs.releaseDirectory.appendingPathComponent(name)
         _ = try GateReceipt.durableDirectory(of:url)
-        var facts = stat()
-        guard lstat(url.path,&facts) != 0, errno == ENOENT else { throw GateReceiptFailure.write }
+        for path in [url] + beside.map({ url.deletingLastPathComponent().appendingPathComponent($0) }) {
+            var facts = stat()
+            guard lstat(path.path,&facts) != 0, errno == ENOENT else { throw GateReceiptFailure.write }
+        }
         return Start(inputs:inputs,bootstrap:bootstrap,capability:capability,identity:identity,url:url)
     }
     // The run's BootstrapConfiguration from the verified release (S2-R51 Q4): runId, configIdentity and origins from the
@@ -314,24 +421,5 @@ enum NativeGateRun {
         let guestStop = PostTerminalStop.finish(NativeGuestStop(parts.machine,cancellation:parts.cancellation))
         return SupervisionOutcome(currentChecks:0,verified:0,windowMs:schedule.windowMs,terminal:parts.port?.terminal,
                                   cleanupProven:stopped == .stopped && !(error is BootstrapCleanupFailure),guestStop:guestStop)
-    }
-
-    // A measurement run: the same start, INIT in MEASURE mode, then the port's stop (STOP, TERMINAL), the bounded guest stop
-    // and the VM's host stop. Returns the guest's TERMINAL, if one was read, and (S2-R56 m3) when none was, the run's own
-    // failure code, the gate run's rule (RUN_FAILED when the run recorded none).
-    static func measure(_ start:Start, effects:NativeHostEffects, cancellation:NativeRunCancellation) -> (SerialTerminal?,String?) {
-        let parts = NativeRunParts(cancellation:cancellation)
-        var error:(any Error)?, errorBeforeCancel = false
-        do {
-            try parts.make(start.inputs,bootstrap:start.bootstrap,capability:start.capability,effects:effects)
-            guard let port = parts.port else { throw VMFailure.admissionUnavailable }
-            try parts.start(start.inputs)
-            try port.open(initial:try parts.initial(start.inputs,mode:.measure,
-                rolePolicyDigest:try NativeBootstrapComposition.rolePolicyDigest(for:start.inputs.appliance.manifest),clock:effects.clock))
-        } catch let failure { error = failure; errorBeforeCancel = !cancellation.cancelled }
-        _ = unsupervised(parts,error:error)
-        _ = parts.finish()
-        let terminal = parts.port?.terminal
-        return (terminal,terminal == nil ? parts.runFailure(error:error,errorBeforeCancel:errorBeforeCancel) ?? "RUN_FAILED" : nil)
     }
 }

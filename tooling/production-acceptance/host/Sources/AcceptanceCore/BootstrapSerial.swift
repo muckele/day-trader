@@ -131,6 +131,7 @@ enum SerialPortFailure: String, Error, Equatable, Sendable {
     case receiverForbidden = "RECEIVER_FORBIDDEN"    // a port-4050 delivery outside the positive window (S8)
     case positiveDeliveryMissing = "POSITIVE_DELIVERY_MISSING"  // an epoch without exactly one positive delivery
     case networkDevicePresent = "NETWORK_DEVICE_PRESENT"
+    case measurementTimeout = "MEASUREMENT_TIMEOUT"  // a measurement record missed its deadline (S11; S2-R60 Q5)
 }
 
 // One record on the channel: its direction, kind and host monotonic instant. Never its body.
@@ -336,6 +337,8 @@ final class SerialBootstrapPort: BootstrapProbePort, BootstrapLifecyclePort, Boo
     private let ioLock = NSLock()
     private var buffer:[UInt8] = []
     private var readySeen = false, initSent = false, writeBroken = false, stopSent = false, terminalSeen = false
+    // The mode INIT carried (Task 16a): a MEASURE port never captures, and only a MEASURE port reads measurements.
+    private var mode:BootstrapInit.Mode?
     private var readFailure:SerialPortFailure?, stopResult:BootstrapStopOutcome?
     // Never held across I/O or a call-out. Guards what observers read, and the failure and drift state.
     private let stateLock = NSLock()
@@ -343,7 +346,7 @@ final class SerialBootstrapPort: BootstrapProbePort, BootstrapLifecyclePort, Boo
     private var responder:SerialReceiverResponder?, handoffs = 0, lastHandoff:Data?
     private var _events:[SerialEvent] = [], _strayBytes = 0, _lateRecords = 0, _challengesWritten = 0
     private var _bufferedBytes = 0, _noiseLatched = false
-    private var _terminal:SerialTerminal?, _probeResults:[ProbeResultRow]?
+    private var _terminal:SerialTerminal?, _probeResults:[ProbeResultRow]?, _measurements:[MeasurementItem] = []
 
     init(io:any SerialIO, clock:any BrokerClock, receiver:Port4050Receiver, devices:BootstrapDeviceAttestation) {
         self.io = io; self.clock = clock; self.receiver = receiver; self.devices = devices
@@ -360,6 +363,8 @@ final class SerialBootstrapPort: BootstrapProbePort, BootstrapLifecyclePort, Boo
     var lateRecords:Int { stateLock.withLock { _lateRecords } }
     var terminal:SerialTerminal? { stateLock.withLock { _terminal } }
     var probeResults:[ProbeResultRow]? { stateLock.withLock { _probeResults } }
+    // The measurement phase's items so far, each host-checked, in order (Task 16a).
+    var measurements:[MeasurementItem] { stateLock.withLock { _measurements } }
     // CHALLENGE records written, the initial one included (S2-R41 M8: a check counts only once its CHALLENGE is sent).
     var challengesWritten:Int { stateLock.withLock { _challengesWritten } }
     var receiverLog:[ReceiverLogEntry] { stateLock.withLock { responder }?.log ?? [] }
@@ -484,7 +489,7 @@ final class SerialBootstrapPort: BootstrapProbePort, BootstrapLifecyclePort, Boo
                 let value:SerialJSON
                 do { value = try readGuestRecord(until:end,accept:[.ready]).1 } catch is Deadline { throw SerialPortFailure.readyTimeout }
                 guard value == .record(["version":.integer(1)]) else { throw SerialPortFailure.recordDenied }
-                readySeen = true
+                readySeen = true; mode = initial.mode
                 let created = SerialReceiverResponder(inventory:initial.inventory,binding:initial.binding.record,
                                                       devices:devices,receiver:receiver)
                 stateLock.withLock { responder = created }
@@ -507,7 +512,7 @@ final class SerialBootstrapPort: BootstrapProbePort, BootstrapLifecyclePort, Boo
     }
     private func captureLocked(ids:[BootstrapProbeID], challenge:BootstrapChallenge?) throws -> Data {
         let (responder,captured) = stateLock.withLock { (self.responder,handoffs) }
-        guard ids == BootstrapProbeID.allCases, let challenge, let responder, initSent, failure == nil,
+        guard ids == BootstrapProbeID.allCases, let challenge, let responder, initSent, mode == .gate, failure == nil,
               !terminalSeen, !stopSent else { throw SerialPortFailure.protocolDenied }
         let initial = captured == 0
         guard challenge.kind == (initial ? .initial : .current) else { throw SerialPortFailure.protocolDenied }
@@ -555,6 +560,38 @@ final class SerialBootstrapPort: BootstrapProbePort, BootstrapLifecyclePort, Boo
         }
     }
 
+    // MARK: The measurement phase (Task 16a; contract S11; rulings S2-R59, S2-R60 Q5, Q6)
+
+    // After INIT in MEASURE mode the guest sends the 28 MEASUREMENT records M01..M28 in order, then TERMINAL, and reads
+    // nothing. One call reads one record by END (host monotonic): the item EXPECTED, host-checked (MeasurementItem.guest,
+    // which also gives it the host's c10 ids) and kept; or, with EXPECTED nil, the TERMINAL that follows the 28th. A
+    // TERMINAL before then ends the phase early: it is kept, and the call returns nil. A record out of order or outside
+    // the rule is RECORD_DENIED, and a missed END is MEASUREMENT_TIMEOUT; after either the phase reads nothing more. Only a
+    // port opened in MEASURE mode reads here (a GATE port's call is PROTOCOL_DENIED), and that port never captures.
+    func readMeasurement(_ expected:String?, until end:Int) throws -> MeasurementItem? {
+        try ioLock.withLock {
+            do {
+                guard initSent, mode == .measure, failure == nil, !terminalSeen, !stopSent else { throw SerialPortFailure.protocolDenied }
+                let next:(SerialRecordKind,SerialJSON,Data)
+                do { next = try readGuestRecord(until:end,accept:expected == nil ? [.terminal] : [.measurement,.terminal]) }
+                catch is Deadline { throw SerialPortFailure.measurementTimeout }
+                if next.0 == .terminal {
+                    let parsed:SerialTerminal
+                    do { parsed = try SerialTerminal.parse(next.1) } catch { throw SerialPortFailure.recordDenied }
+                    stateLock.withLock { _terminal = parsed }
+                    return nil
+                }
+                guard let expected else { throw SerialPortFailure.recordDenied }
+                let item:MeasurementItem
+                do { item = try MeasurementItem.guest(next.1,expected:expected) } catch { throw SerialPortFailure.recordDenied }
+                stateLock.withLock { _measurements.append(item) }
+                return item
+            } catch let failure as SerialPortFailure {
+                record(failure); throw VMFailure.admissionUnavailable
+            }
+        }
+    }
+
     // MARK: BootstrapLifecyclePort and BootstrapOwnedLifecycle
 
     // The host adopts the HANDOFF this port just returned; the lifecycle is this port. A port-4050 delivery after
@@ -595,7 +632,10 @@ final class SerialBootstrapPort: BootstrapProbePort, BootstrapLifecyclePort, Boo
                     }
                     while readFailure == nil, !terminalSeen {
                         do {
-                            let next = try readGuestRecord(until:end,accept:[.receiverRequest,.handoff,.probeResults,.terminal])
+                            // Task 16a: a MEASURE port discards late MEASUREMENT records as it discards late HANDOFFs.
+                            let late:Set<SerialRecordKind> = mode == .measure ? [.receiverRequest,.measurement,.terminal]
+                                : [.receiverRequest,.handoff,.probeResults,.terminal]
+                            let next = try readGuestRecord(until:end,accept:late)
                             if next.0 == .terminal {
                                 do { let parsed = try SerialTerminal.parse(next.1); stateLock.withLock { _terminal = parsed } }
                                 catch { record(.recordDenied) }

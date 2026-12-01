@@ -52,6 +52,59 @@ struct MeasurementItem: Equatable, Sendable {
         }
     }
 }
+// MARK: - The guest's MEASUREMENT records (Stage 2 Task 16a; contract S11; rulings S2-R59, S2-R60 Q6)
+
+extension MeasurementItem {
+    // Contract Appendix A's "C10 ids" column: the host fills each item's c10 from here, so a guest never chooses them.
+    static let c10ByID:[String:[String]] = [
+        "M01":[], "M02":["C10-42"], "M03":["C10-07","C10-40","C10-64"], "M04":["C10-30"], "M05":["C10-20"],
+        "M06":["C10-22","C10-23"], "M07":["C10-18","C10-24"], "M08":["C10-26"], "M09":["C10-28"], "M10":["C10-34"],
+        "M11":["C10-33"], "M12":["C10-03"], "M13":["C10-45"],
+        "M14":["C10-08","C10-49","C10-50","C10-51","C10-52","C10-53"], "M15":[], "M16":["C10-57"], "M17":["C10-58"],
+        "M18":["C10-59"], "M19":["C10-61"], "M20":[], "M21":["C10-04"], "M22":["C10-46"], "M23":[], "M24":[], "M25":[],
+        "M26":[], "M27":[], "M28":[],
+    ]
+    // The host's own items (S2-R60 Q6): the guest sends each UNAVAILABLE with a null value, and the record holds the
+    // host's observation instead.
+    static let hostItems:Set<String> = ["M24","M27","M28"]
+
+    // ID with the host's c10 ids, as STATUS with VALUE.
+    static func host(_ id:String, status:Status, value:SerialJSON) throws -> MeasurementItem {
+        guard let c10 = c10ByID[id] else { throw GateReceiptFailure.measurement }
+        return try MeasurementItem(id:id,c10:c10,status:status.rawValue,value:value)
+    }
+    static func unavailable(_ id:String) throws -> MeasurementItem { try host(id,status:.unavailable,value:.null) }
+
+    // One guest MEASUREMENT body (guest/measure.py): exactly {version:1, id, status, value}, its id EXPECTED, its value
+    // under the record v1 rule; an UNAVAILABLE item and a host item (sent UNAVAILABLE) carry a null value. Anything else is
+    // refused.
+    static func guest(_ value:SerialJSON, expected id:String) throws -> MeasurementItem {
+        guard value.keys == ["id","status","value","version"], value["version"] == .integer(1), value["id"]?.stringValue == id,
+              let text = value["status"]?.stringValue, let status = Status(rawValue:text), let item = value["value"],
+              status != .unavailable || item.isNull, !hostItems.contains(id) || status == .unavailable
+              else { throw GateReceiptFailure.measurement }
+        return try host(id,status:status,value:item)
+    }
+}
+
+// The host log beside a measurement record (S2-R60 Q3; contract S7, the hash budget): the composition's own recheck before
+// INIT, then one full recheck at INIT and one after each MEASUREMENT record, each with its host monotonic duration and
+// whether it held. Not a receipt field, not one of M01..M28, never gate evidence:
+// {version:1, kind:"MEASUREMENT_HOST_LOG", mode:"MEASURE", composeMs, rechecks:[{at, status, ms}]}, status OBSERVED or FAILED.
+struct MeasurementHostLog: Sendable {
+    static let fileName = "measurement-host-log.json"
+    struct Recheck: Equatable, Sendable { let at:String, observed:Bool, ms:Int? }
+    let bytes:Data
+    static func make(composeMs:Int?, rechecks:[Recheck]) throws -> MeasurementHostLog {
+        func duration(_ value:Int?) -> SerialJSON { value.map { $0 >= 0 && $0 <= SerialJSON.safeInteger ? .integer($0):.null } ?? .null }
+        let value = SerialJSON.record(["version":.integer(1),"kind":.string("MEASUREMENT_HOST_LOG"),"mode":.string("MEASURE"),
+            "composeMs":duration(composeMs),
+            "rechecks":.array(rechecks.map { .record(["at":.string($0.at),"status":.string($0.observed ? "OBSERVED":"FAILED"),
+                                                      "ms":duration($0.ms)]) })])
+        guard let bytes = try? value.canonical() else { throw GateReceiptFailure.measurement }
+        return MeasurementHostLog(bytes:bytes)
+    }
+}
 // {version:1, kind:"MEASUREMENT_RECORD", mode:"MEASURE", host, appliance, items:[M01..M28]}. Never gate evidence: the
 // receipt verifier refuses every measurement record, and measure-boot prints no verdict.
 struct MeasurementRecord: Sendable {

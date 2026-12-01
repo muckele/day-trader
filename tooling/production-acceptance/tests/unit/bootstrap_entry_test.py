@@ -719,11 +719,13 @@ class BootstrapEntryTests(unittest.TestCase):
                 mock.patch.object(t, 'qualify_topology_authority', record('qualify_topology_authority')), \
                 mock.patch.object(c, 'derive_channel_key', record('derive_channel_key')):
             entry = e.Bootstrap(calls)
-            self.assertEqual(entry.run(), 'MEASURE_UNAVAILABLE')
+            # Task 16a: the measurement runs (its items are measure_test's subject) and TERMINAL says MEASURED.
+            self.assertEqual(entry.run(), 'MEASURED')
         self.assertEqual(measure_run.count('compose_bootstrap_v1'), 0)
         self.assertEqual(measure_run, [])
-        self.assertEqual(host.terminal()['code'], 'MEASURE_UNAVAILABLE')
+        self.assertEqual(host.terminal()['code'], 'MEASURED')
         self.assertNotIn(0x82, host.kinds())
+        self.assertEqual(host.kinds().count(frames.MEASUREMENT), 28)
         # Scan X16: the wall clock before it is set is kept for the measurement dispatch.
         names = calls.names()
         self.assertLess(names.index('wall_ms'), names.index('clock_settime'))

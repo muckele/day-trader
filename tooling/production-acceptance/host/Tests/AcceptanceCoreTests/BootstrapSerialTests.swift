@@ -151,6 +151,14 @@ final class ScriptedSerialGuest: SerialIO, @unchecked Sendable {
     // Stage 2 Task 14b: called when INIT arrives (the hash budget's INIT instant, ruling S2-R55).
     var onInit:(() -> Void)?
     var handoffOverride:((Int) throws -> (SerialRecordKind,Data))?
+    // Stage 2 Task 16a (contract S11): a MEASURE-mode INIT makes the guest send MEASUREMENTS, record n (from 1) at least
+    // MEASUREMENTDELAYS[n] ms after INIT and never before an earlier one, then MEASURETERMINAL (TERMINAL MEASURED) unless it
+    // is nil. It answers nothing after that INIT, as the guest's measurement waits for no host record. By default the 28
+    // items arrive, each UNAVAILABLE with a null value, as a guest with nothing to measure sends them.
+    var measurements:[SerialJSON] = MeasurementItem.ids.map { guestMeasurement($0) }
+    var measurementDelays:[Int:Int] = [:]
+    var measureTerminal:SerialJSON? = .record(["cleanupStatus":.string("UNCERTAIN"),"code":.string("MEASURED"),
+        "currentChecks":.integer(0),"generation":.null,"lostCount":.null,"version":.integer(1)])
     // TERMINAL's delay after STOP; and a gate: the next readable wait signals ENTERED, then blocks (real time) until
     // RELEASE is signalled, so the port holds its I/O lock meanwhile.
     var terminalDelayMs = 0
@@ -206,6 +214,12 @@ final class ScriptedSerialGuest: SerialIO, @unchecked Sendable {
             rows = value["receiverInventory"]?["rows"]?.arrayValue ?? []
             binding = value["binding"] ?? .null
             onInit?()
+            if value["mode"]?.stringValue == "MEASURE" {
+                for (index,record) in measurements.enumerated() {
+                    send(.measurement,record,afterMs:latencyMs + (measurementDelays[index + 1] ?? 0))
+                }
+                if let measureTerminal { send(.terminal,measureTerminal,afterMs:latencyMs) }
+            }
         case .challenge:
             challenges.append(value["challenge"]?.stringValue ?? "")
             if challenges.count == 1 && runEpoch { send(.receiverRequest,request(1),afterMs:latencyMs + (requestDelays[1] ?? 0)) }

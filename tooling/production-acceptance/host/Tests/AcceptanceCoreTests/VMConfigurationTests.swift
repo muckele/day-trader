@@ -662,6 +662,17 @@ extension VMConfigurationTests {
 
 // MARK: - Stage 2 Task 14a (contract S6, S7, S14; scan X17, X18, X26; rulings S2-R46, S2-R50, S2-R51)
 
+// Task 16 carry (14b re-review): every read-back copy this test process makes lies in one directory under its own TMPDIR
+// (the evidence root), never the per-user temporary folder; the directory is removed when the process exits. A copy
+// outlives the fixture that made it (the native-run harness keeps only its URL), so the process, not a fixture, owns it.
+private let readBackRoot:URL = {
+    let root = URL(fileURLWithPath:ProcessInfo.processInfo.environment["TMPDIR"] ?? "/nonexistent",isDirectory:true)
+        .appendingPathComponent("readback-" + UUID().uuidString,isDirectory:true)
+    try? FileManager.default.createDirectory(at:root,withIntermediateDirectories:false)
+    atexit { try? FileManager.default.removeItem(at:readBackRoot) }
+    return root
+}()
+
 // The native export (NATIVE_SIDECARS_INPUT, written by appliance_test.py test_native_sidecars_export): the manifest's
 // directory as finalize lays it out (S2-R51 Q2) — appliance.json, base, kernel, initramfs, the three sidecars — and the
 // read-back directory. A NATIVE_ARM64_LINUX twin of the synthetic fixture with the v2 composition record. Test values
@@ -688,9 +699,10 @@ struct NativeApplianceFixture {
     func records() throws -> [ExecutableMemberRecord] {
         try NativeSidecar.executableMembers(sidecar("executable-members.json"),manifest:manifest())
     }
-    // A fresh copy of the read-back directory, for tests that change it.
+    // A fresh copy of the read-back directory, for tests that change it, under readBackRoot (Task 16 carry).
     func readBack() throws -> URL {
-        let copy = FileManager.default.temporaryDirectory.appendingPathComponent("readback-" + UUID().uuidString)
+        _ = try #require(ProcessInfo.processInfo.environment["TMPDIR"])
+        let copy = readBackRoot.appendingPathComponent(UUID().uuidString)
         try FileManager.default.copyItem(at:directory.appendingPathComponent("readback"),to:copy)
         return copy
     }

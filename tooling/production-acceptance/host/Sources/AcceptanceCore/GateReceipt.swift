@@ -2,7 +2,7 @@ import Foundation
 import Darwin
 
 // Stage 2 Task 15 (contract S12, S11; decisions S2-D1, S2-D12, S2-D18 A, S2-D21; scan X15, X33; S2-R42): the gate
-// receipt v1 and its writer, the build.json reader and the measurement record v1.
+// receipt v1 and its writer and the build.json reader. The measurement record v1 is in MeasurementRecord.swift (Task 16a).
 //
 // - The writer is total: every run whose identity is known gets a receipt. QUALIFIED only when every condition the
 //   writer can see holds; any other run is FAILED, with the first failing reason as its failureCode.

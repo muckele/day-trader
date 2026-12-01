@@ -23,7 +23,9 @@ main(argv) runs, in order (contract S7):
      PROBE_RESULTS, scan X15); each later CHALLENGE runs host_current and sends a fresh HANDOFF; STOP stops the
      composition (the event owner's fenced stop, then the roles) and sends TERMINAL. An event owner that latches a
      terminal code while the bootstrap waits sends TERMINAL with that code at once, after the bounded stop;
-  6. MEASURE: no composition and no admission key; MEASURE_UNAVAILABLE until Task 16 adds the dispatch (scan X30);
+  6. MEASURE (Task 16a; contract S11): no composition, no capability and no admission key; measure.main runs the fixed
+     items M01..M28 over this bootstrap's port, the measurement port and topology's own modules, one MEASUREMENT record
+     each, then TERMINAL with the code MEASURED (scan X16, X30; rulings S2-R59, S2-R60);
   7. PID 1 (ruling Q10): at the admission and at each current check, the children of PID 1's tasks must be exactly
      the owned helpers, else ORPHAN_REPARENTED.
 TERMINAL is {version:1, code, generation, lostCount, cleanupStatus, currentChecks}: code is the event owner's latched
@@ -85,6 +87,7 @@ _BUILD_EPOCH = str(_HERE.with_name('build-epoch.json'))
 _TOOLING = _HERE.parent.parent
 _MANIFEST_SCHEMA = str(_TOOLING / 'appliance/manifest.schema.json')
 _TOPOLOGY = _HERE.with_name('topology.py')
+_MEASURE = _HERE.with_name('measure.py')
 _PROBE_FIXTURES = _TOOLING / 'tests/guest/probe_fixtures.py'
 _PID1_TASKS = '/proc/1/task'
 _BOOTSTRAP_ARGV = ('bootstrap',)
@@ -274,8 +277,9 @@ class Bootstrap:
         self.confinement_module = self.topology._CONFINEMENT
         self.probes = self.topology._PROBES
         self.fixtures_module = _load('_acceptance_bootstrap_probe_fixtures', _PROBE_FIXTURES)
+        self.measure = _load('_acceptance_bootstrap_measure', _MEASURE)
         self.clock = _GuestClock(calls)
-        self.transport = self.composition = self.kernel = self.preset_wall_ms = None
+        self.transport = self.composition = self.kernel = self.preset_wall_ms = self.build_epoch_ms = None
         self.ports, self.pinned = (), ()
         self.current_checks, self.cleanup_status = 0, 'UNCERTAIN'
 
@@ -350,7 +354,8 @@ class Bootstrap:
 
     def _set_clock(self, init):
         """Set CLOCK_REALTIME from hostWallMs, refusing a value below the build epoch, before any expiry use."""
-        _require(init.host_wall_ms >= self._build_epoch_ms(), 'CLOCK_DENIED')
+        self.build_epoch_ms = self._build_epoch_ms()
+        _require(init.host_wall_ms >= self.build_epoch_ms, 'CLOCK_DENIED')
         self.calls.clock_settime(init.host_wall_ms)
         wall = self.clock.sample()[0]
         _require(type(wall) is int and wall >= init.host_wall_ms, 'CLOCK_DENIED')
@@ -529,6 +534,16 @@ class Bootstrap:
             sequence = self._send_handoff(proof, challenge, sequence)
             self.current_checks += 1
 
+    # --- MEASURE ----------------------------------------------------------------------------------------------------
+    def _measure(self):
+        """MEASURE (contract S11; rulings S2-R59, S2-R60): the fixed items over this bootstrap's port, the measurement
+        port and topology's own module instance, with the wall clock read before it was set (M01). Nothing here holds the
+        capability (INIT's was dropped) or composes, so no HANDOFF can be sent; TERMINAL follows with MEASURED."""
+        m = self.measure
+        m.main(self.transport, m.MeasurePorts(self.calls, m.LinuxMeasureCalls(self.calls), self.topology,
+                                              self.preset_wall_ms, self.build_epoch_ms))
+        return 'MEASURED'
+
     # --- the run -------------------------------------------------------------------------------------------------
     def _session(self):
         init = self._read_init()
@@ -541,7 +556,7 @@ class Bootstrap:
         self.kernel = self._native_kernel(init)
         ports = self._select_ports(init, self.kernel)
         if init.mode == 'MEASURE':
-            raise BootstrapError('MEASURE_UNAVAILABLE')
+            return self._measure()
         return self._gate(self._compose(init, self.kernel, ports))
 
     def _final_code(self, outcome):

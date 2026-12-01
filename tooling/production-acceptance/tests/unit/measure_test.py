@@ -1,0 +1,439 @@
+"""Stage 2 Task 16a: the fixed measurement mode (contract S11; decision S2-D12 A; rulings S2-R3, S2-R59, S2-R60).
+Offline only: a measurement record is never gate evidence, and nothing here is a receipt.
+
+measure.main runs over a real RecordTransport whose serial IO keeps every byte written (Wire), the bootstrap port's
+read_file over synthetic kernel-format /proc texts (ProcCalls), a measurement port double (Probe) and the bootstrap's own
+topology module instance. The bootstrap-level tests drive guest/bootstrap_entry.py in MEASURE mode over
+bootstrap_entry_test's recording port and scripted host, with the native selection's unsealed kernel. Every value here
+is test data in the kernel's text formats, never a measured value.
+
+Also the MEASUREMENT_EXCHANGE producer: with that variable set to an absent directory, test_measurement_vectors_export
+writes measurement.json there, the 28 MEASUREMENT bodies Swift's MeasurePhaseTests reads (MEASUREMENT_INPUT).
+"""
+import gzip
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import types
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def load(name, path):
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+bt = load('bootstrap_entry_test', ROOT / 'tests/unit/bootstrap_entry_test.py')
+tt = load('topology_test', ROOT / 'tests/unit/topology_test.py')
+e, frames, t, c = bt.e, bt.frames, bt.t, bt.c
+m = e._load('_acceptance_bootstrap_measure', ROOT / 'guest/measure.py')
+
+ITEM_IDS = ['M%02d' % n for n in range(1, 29)]
+# The items Task 16a measures; the others wait for Task 16b's hooks or are the host's own (S2-R59, S2-R60 Q6).
+OBSERVED_HERE = ('M01', 'M02', 'M03', 'M04', 'M05', 'M16', 'M17', 'M19', 'M23', 'M26')
+HOST_ITEMS = ('M24', 'M27', 'M28')
+PRESET_WALL_MS, BUILD_EPOCH_MS = 1700000000123, bt.BUILD_EPOCH_MS
+CONFIG_TEXT = b'#\n# Automatically generated file; DO NOT EDIT.\n#\nCONFIG_AUDIT=y\nCONFIG_COMPAT=n\n'
+CONFIG_GZ = gzip.compress(CONFIG_TEXT, mtime=0)
+# fs/proc/array.c task_seccomp (:335-340) and render_cap_t (:300-307, "%016llx" per set); test values only.
+STATUS = (b'Name:\tpython3\nUmask:\t0022\nState:\tR (running)\nTgid:\t1\nPid:\t1\nPPid:\t0\n'
+          b'CapInh:\t0000000000000000\nCapPrm:\t000001ffffffffff\nCapEff:\t000001ffffffffff\n'
+          b'CapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\n'
+          b'Seccomp_filters:\t0\nSpeculation_Store_Bypass:\tthread vulnerable\n')
+
+
+def mount_row(mount_id, parent, device, root, point, options, optional, fstype, source, superblock):
+    """fs/proc_namespace.c:135-188 show_mountinfo: id, parent, major:minor, root, point, options, optional, '-', type,
+    source, superblock options."""
+    fields = [str(mount_id), str(parent), device, root, point, options] + list(optional)
+    return (' '.join(fields) + ' - ' + ' '.join((fstype, source, superblock)) + '\n').encode('ascii')
+
+
+MOUNTINFO = (mount_row(20, 1, '254:0', '/', '/', 'ro,relatime', (), 'ext4', '/dev/vda', 'ro')
+             + mount_row(21, 20, '0:5', '/', '/dev', 'rw,nosuid,relatime', ('shared:2',), 'devtmpfs', 'devtmpfs',
+                         'rw,size=4096k,nr_inodes=1024,mode=755')
+             + mount_row(22, 20, '0:20', '/', '/proc', 'rw,nosuid,nodev,noexec,relatime', (), 'proc', 'proc', 'rw')
+             + mount_row(23, 20, '0:21', '/', '/run', 'rw,nosuid,nodev,relatime', (), 'tmpfs', 'tmpfs',
+                         'rw,nr_inodes=4096,mode=755')
+             + mount_row(24, 23, '0:22', '/', '/run/acceptance/crash', 'rw,nosuid,nodev,noexec,relatime', (), 'tmpfs',
+                         'tmpfs', 'rw,size=1024k,nr_inodes=4096'))
+# fs/eventpoll.c:1003-1013 ep_show_fdinfo after fs/proc/fd.c:56-60 (pos, flags, mnt_id, ino); test values only.
+EPOLL_INFO = (b'pos:\t0\nflags:\t02000002\nmnt_id:\t15\nino:\t1057\n'
+              b'tfd:        5 events:       19 data:                5  pos:0 ino:2a1 sdev:d\n')
+EPOLL = (7, 5, EPOLL_INFO, 'anon_inode:[eventpoll]')
+LISTING = (6, 7, ['0', '1', '2', '3', '4', '6', '7'], False)
+# ::1/128 metric 256 on lo: the prefix route a lo bounce adds (C10 item of M19), RTF_UP only; test values only.
+BOUNCE_ROW = tt.ipv6_route_row(tt.LOOPBACK6, 128, tt.ANY6, 256, 1, 0x00000001, 'lo')
+
+
+def proc_files(**changes):
+    files = {'/proc/self/status': STATUS, '/proc/self/mountinfo': MOUNTINFO, '/proc/sys/kernel/pid_max': b'4194304\n',
+             '/proc/self/loginuid': b'4294967295', '/proc/self/sessionid': b'4294967295',
+             '/proc/net/route': tt.ROUTE4_HEADER, '/proc/net/ipv6_route': tt.KERNEL_IPV6_ROUTE,
+             '/proc/config.gz': CONFIG_GZ}
+    for key, value in changes.items():
+        files['/proc/' + key.replace('__', '/')] = value
+    return files
+
+
+class ProcCalls:
+    """The bootstrap port's read_file over FILES (path -> bytes, or an exception to raise)."""
+    def __init__(self, files):
+        self.files, self.reads = files, []
+
+    def read_file(self, path, limit):
+        self.reads.append(path)
+        value = self.files.get(path)
+        if value is None:
+            raise FileNotFoundError(2, 'No such file or directory')
+        if isinstance(value, BaseException):
+            raise value
+        if len(value) > limit:
+            raise OSError('file limit')
+        return value
+
+
+class Probe:
+    """The measurement port double: EPOLL and LISTING are returned, or raised when they are exceptions."""
+    def __init__(self, epoll=EPOLL, listing=LISTING):
+        self.epoll, self.listing, self.calls = epoll, listing, []
+
+    def _answer(self, name, value):
+        self.calls.append(name)
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+    def epoll_fdinfo(self):
+        return self._answer('epoll_fdinfo', self.epoll)
+
+    def listdir_dup(self):
+        return self._answer('listdir_dup', self.listing)
+
+
+class Wire:
+    """A SerialIO that keeps every byte written to FD and never has a byte to read."""
+    def __init__(self):
+        self.data = bytearray()
+
+    def wait(self, fd, writable, timeout_ms):
+        return writable
+
+    def read(self, fd, size):
+        raise BlockingIOError()
+
+    def write(self, fd, data):
+        self.data.extend(data)
+        return len(data)
+
+    def records(self):
+        records, data = [], bytes(self.data)
+        while data:
+            length = int.from_bytes(data[5:9], 'big')
+            kind, body = frames.decode(data[:9 + length])
+            records.append((kind, json.loads(body)))
+            data = data[9 + length:]
+        return records
+
+
+class MonotonicClock:
+    def sample(self):
+        return None, 5000
+
+
+def transport(wire):
+    return frames.RecordTransport(frames.RecordReader(3, MonotonicClock(), wire), 3)
+
+
+class Run:
+    def __init__(self, code, records, calls, probe):
+        self.code, self.records, self.calls, self.probe = code, records, calls, probe
+        self.sent = [body for kind, body in records if kind == frames.MEASUREMENT]
+        self.by_id = {item['id']: item for item in self.sent}
+
+    def status_of(self, item_id):
+        return self.by_id.get(item_id, {}).get('status')
+
+    def value_of(self, item_id):
+        return self.by_id.get(item_id, {}).get('value')
+
+
+def measure(files=None, probe=None, preset=PRESET_WALL_MS, epoch=BUILD_EPOCH_MS):
+    """One measure.main run over the doubles; returns its code and the records it sent."""
+    calls, probe, wire = ProcCalls(proc_files() if files is None else files), probe or Probe(), Wire()
+    code = m.main(transport(wire), m.MeasurePorts(calls, probe, t, preset, epoch))
+    return Run(code, wire.records(), calls, probe)
+
+
+class MeasureCalls(bt.Calls):
+    """bootstrap_entry_test's recording bootstrap port, which also serves the synthetic /proc texts."""
+    files = None
+
+    def read_file(self, path, limit):
+        if path in self.files:
+            self.log.append(('read_file', path))
+            return self.files[path]
+        return super().read_file(path, limit)
+
+
+class MeasureTests(unittest.TestCase):
+    def bootstrap_measure(self):
+        """A whole bootstrap run in MEASURE mode (READY, INIT, the clock, the native ports, the items, TERMINAL), with
+        every key derivation recorded: (entry, host, the labels derived)."""
+        host = bt.Host(bt.init_with(mode='MEASURE'))
+        calls = MeasureCalls(host)
+        calls.files = proc_files()
+        labels, original = [], c.derive_channel_key
+        def derive(capability, label):
+            labels.append(label)
+            return original(capability, label)
+        with bt.native_kernel(), mock.patch.object(c, 'derive_channel_key', derive), \
+                mock.patch.object(m, 'LinuxMeasureCalls', lambda port: Probe()):
+            entry = e.Bootstrap(calls)
+            entry.run()
+        return entry, host, labels
+
+    # --- the brief's tests -----------------------------------------------------------------------------------------
+    def test_items_exactly_m01_to_m28_in_order(self):
+        run = measure()
+        sent = run.sent
+        self.assertEqual([i['id'] for i in sent], [f'M{n:02d}' for n in range(1, 29)])
+        self.assertEqual([kind for kind, _ in run.records], [frames.MEASUREMENT] * 28)
+        self.assertTrue(all(set(i) == {'id', 'status', 'value', 'version'} and i['version'] == 1 for i in sent))
+        self.assertEqual(run.code, 0)
+
+    def test_measure_mode_holds_no_admission_key_and_cannot_send_handoff(self):
+        entry, host, derived_labels = self.bootstrap_measure()
+        sent_kinds = host.kinds()
+        self.assertNotIn('topology-admission', derived_labels)
+        self.assertNotIn(0x82, sent_kinds)
+        self.assertEqual(derived_labels, [])
+        self.assertEqual(sent_kinds, [frames.READY] + [frames.MEASUREMENT] * 28 + [frames.TERMINAL])
+        self.assertEqual(host.terminal()['code'], 'MEASURED')
+        self.assertIsNone(entry.composition)
+        # The capability never leaves INIT: not in any record the guest wrote.
+        self.assertNotIn(bt.CAPABILITY_HEX.encode('ascii'), bytes(entry.calls.written))
+
+    def test_failed_independent_item_recorded_and_next_runs(self):   # M16 made to fail
+        run = measure(probe=Probe(epoll=OSError(24, 'Too many open files')))
+        status_of = run.status_of
+        self.assertEqual((status_of('M16'), status_of('M17')), ('FAILED', 'OBSERVED'))
+        self.assertEqual(run.value_of('M16'), {'errno': 24, 'kind': 'OSError'})
+        self.assertEqual(run.probe.calls, ['epoll_fdinfo', 'listdir_dup'])
+        self.assertEqual(len(run.sent), 28)
+
+    def test_values_sanitized_no_raw_audit_text_pid_or_nonliteral_path(self):
+        run = measure()
+        sent = run.sent
+        self.assertEqual([i['id'] for i in sent if i['status'] == 'OBSERVED'], list(OBSERVED_HERE))
+        self.assertIsNone(re.search(r'audit\(|pid=\d|/proc/\d', json.dumps([i['value'] for i in sent])))
+        # The guest's own rule is the record v1 rule (contract S11): no raw text, path or pid key survives it.
+        for value in ('audit(1700000000.123:42): pid=7', '/proc/7/status', 'a b', 'x=1', "quote'", 'x' * 257):
+            with self.subTest(value=value):
+                self.assertFalse(m.sanitized(value))
+        self.assertFalse(m.sanitized({'pid': 1}))
+        self.assertFalse(m.sanitized({'ppid': 1}))
+        self.assertFalse(m.sanitized([[[[[1]]]]]))
+        self.assertTrue(m.sanitized([[[[1]]]]))
+        self.assertTrue(m.sanitized({'pidMax': 4194304, 'path': '/proc/self/status', 'kind': 'tmpfs'}))
+        # Kernel-derived text is reported only as a short literal without '/', else as the fixed UNREPRESENTABLE.
+        odd = MOUNTINFO.replace(b' ext4 ', b' ext4" ').replace(b'ro,relatime', b'ro,lowerdir=/x/y')
+        root = measure(files=proc_files(self__mountinfo=odd)).value_of('M03')['root']
+        self.assertEqual((root['fstype'], root['mountOptions']), ('UNREPRESENTABLE', ['ro', 'UNREPRESENTABLE']))
+        # A value an item reports that breaks the rule is FAILED, never sent.
+        raw = {'M03': lambda ports, seal: {'text': 'audit(1700000000.123:42): pid=7'}}
+        with mock.patch.dict(m._ITEMS, raw):
+            run = measure()
+        self.assertEqual((run.status_of('M03'), run.value_of('M03')), ('FAILED', {'kind': 'VALUE_DENIED'}))
+        self.assertEqual(run.status_of('M04'), 'OBSERVED')
+
+    def test_measurement_vectors_export(self):   # the MEASUREMENT_EXCHANGE producer
+        """The 28 MEASUREMENT bodies of one run over the doubles (M16 made to fail), exactly as measure.py sends them.
+        With MEASUREMENT_EXCHANGE set to an absent directory they are written to measurement.json there, and Swift's
+        MeasurePhaseTests reads them (MEASUREMENT_INPUT) through the host's own measurement phase, so the guest's body
+        and the host's parser are bound byte for byte."""
+        run = measure(probe=Probe(epoll=OSError(24, 'Too many open files')))
+        records = [frames.canonical(item).decode('ascii') for item in run.sent]
+        self.assertEqual(len(records), 28)
+        self.assertEqual([item['status'] for item in run.sent].count('OBSERVED'), 9)
+        self.assertEqual(run.status_of('M16'), 'FAILED')
+        target = os.environ.get('MEASUREMENT_EXCHANGE')
+        if target is None:
+            return
+        self.assertFalse(Path(target).exists(), 'exchange must start absent')
+        Path(target).mkdir(parents=False)
+        with (Path(target) / 'measurement.json').open('xb') as handle:
+            handle.write(json.dumps({'records': records, 'version': 1}, sort_keys=True, separators=(',', ':'))
+                         .encode('ascii'))
+
+    # --- the framework ---------------------------------------------------------------------------------------------
+    def test_host_items_and_task_16b_items_are_unavailable_with_null(self):
+        run = measure()
+        unavailable = [i['id'] for i in run.sent if i['status'] == 'UNAVAILABLE']
+        self.assertEqual(unavailable, [i for i in ITEM_IDS if i not in OBSERVED_HERE])
+        self.assertTrue(set(HOST_ITEMS) <= set(unavailable))
+        self.assertTrue(all(i['value'] is None for i in run.sent if i['status'] == 'UNAVAILABLE'))
+
+    def test_measure_ports_and_seal_hold_no_key(self):
+        """S2-R3: the seal holds nothing and only measure mints it; the ports take no bytes, so no capability or key can
+        be handed in."""
+        self.assertEqual(m.MeasureSeal.__slots__, ())
+        with self.assertRaises(m.MeasureError):
+            m.MeasureSeal(object())
+        for preset, epoch, probe in ((bt.CAPABILITY, BUILD_EPOCH_MS, Probe()), (PRESET_WALL_MS, BUILD_EPOCH_MS, b'k'),
+                                     (True, BUILD_EPOCH_MS, Probe()), (PRESET_WALL_MS, None, Probe())):
+            with self.subTest(preset=preset, epoch=epoch), self.assertRaises(m.MeasureError):
+                m.MeasurePorts(ProcCalls({}), probe, t, preset, epoch)
+        with self.assertRaises(m.MeasureError):
+            m.main(object(), m.MeasurePorts(ProcCalls({}), Probe(), t, PRESET_WALL_MS, BUILD_EPOCH_MS))
+
+    def test_bootstrap_dispatches_measure_after_the_clock_and_sends_terminal_measured(self):
+        entry, host, _ = self.bootstrap_measure()
+        self.assertEqual(host.terminal(), {'version': 1, 'code': 'MEASURED', 'generation': None, 'lostCount': None,
+                                           'cleanupStatus': 'UNCERTAIN', 'currentChecks': 0})
+        names = entry.calls.names()
+        self.assertLess(names.index('wall_ms'), names.index('clock_settime'))
+        sent = [json.loads(body) for kind, body in host.records if kind == frames.MEASUREMENT]
+        self.assertEqual(sent[0]['value'], {'presetWallMs': 0, 'buildEpochMs': bt.BUILD_EPOCH_MS,
+                                            'deltaMs': -bt.BUILD_EPOCH_MS, 'belowBuildEpoch': True})
+
+    # --- the items Task 16a measures ----------------------------------------------------------------------------
+    def test_m01_preset_wall_clock_against_the_build_epoch(self):
+        self.assertEqual(measure().value_of('M01'), {'presetWallMs': PRESET_WALL_MS, 'buildEpochMs': BUILD_EPOCH_MS,
+                                                     'deltaMs': PRESET_WALL_MS - BUILD_EPOCH_MS, 'belowBuildEpoch': True})
+        late = measure(preset=BUILD_EPOCH_MS + 5)
+        self.assertEqual((late.value_of('M01')['deltaMs'], late.value_of('M01')['belowBuildEpoch']), (5, False))
+
+    def test_m02_bootstrap_seccomp_and_seccomp_filters(self):
+        self.assertEqual(measure().value_of('M02'), {'seccomp': 0, 'seccompFilters': 0})
+        filtered = STATUS.replace(b'Seccomp:\t0', b'Seccomp:\t2').replace(b'Seccomp_filters:\t0', b'Seccomp_filters:\t1')
+        self.assertEqual(measure(files=proc_files(self__status=filtered)).value_of('M02'),
+                         {'seccomp': 2, 'seccompFilters': 1})
+        twice = STATUS + b'Seccomp:\t0\n'
+        self.assertEqual(measure(files=proc_files(self__status=twice)).status_of('M02'), 'FAILED')
+
+    def test_m03_mountinfo_of_root_its_parent_dev_run_and_the_crash_tmpfs(self):
+        run = measure()
+        self.assertEqual(run.status_of('M03'), 'OBSERVED')
+        value = run.value_of('M03')
+        self.assertEqual(value['rows'], 5)
+        self.assertEqual(value['root'], {'mountId': 20, 'parentId': 1, 'major': 254, 'minor': 0, 'rootIsSlash': True,
+                                         'fstype': 'ext4', 'mountOptions': ['ro', 'relatime'], 'propagation': [],
+                                         'superOptions': ['ro'], 'stacked': 1})
+        self.assertIsNone(value['rootParent'])   # mount 1 is not listed: outside this namespace's view
+        self.assertEqual(value['dev']['propagation'], ['shared:2'])
+        self.assertEqual(value['run']['superOptions'], ['rw', 'nr_inodes:4096', 'mode:755'])
+        self.assertEqual((value['crash']['fstype'], value['crash']['parentId'], value['crash']['superOptions']),
+                         ('tmpfs', 23, ['rw', 'size:1024k', 'nr_inodes:4096']))
+        # A stacked mount: the top (last) row is reported with the count; the root's parent when it is listed.
+        stacked = (mount_row(1, 1, '0:2', '/', '/', 'rw', ('shared:1',), 'rootfs', 'rootfs', 'rw') + MOUNTINFO
+                   + mount_row(25, 23, '0:23', '/', '/run', 'ro', (), 'tmpfs', 'tmpfs', 'ro'))
+        value = measure(files=proc_files(self__mountinfo=stacked)).value_of('M03')
+        self.assertEqual((value['root']['stacked'], value['root']['mountId']), (2, 20))
+        self.assertEqual((value['rootParent']['fstype'], value['rootParent']['propagation']), ('rootfs', ['shared:1']))
+        self.assertEqual((value['run']['stacked'], value['run']['mountOptions']), (2, ['ro']))
+        missing = measure(files=proc_files(self__mountinfo=MOUNTINFO.split(b'\n', 1)[1])).value_of('M03')
+        self.assertEqual((missing['root'], missing['rootParent'], missing['dev']['parentId']), (None, None, 20))
+
+    def test_m04_pid_max(self):
+        self.assertEqual(measure().value_of('M04'), {'pidMax': 4194304})
+        self.assertEqual(measure(files=proc_files(sys__kernel__pid_max=b'32768\n')).value_of('M04'), {'pidMax': 32768})
+        self.assertEqual(measure(files=proc_files(sys__kernel__pid_max=b'0x8000\n')).status_of('M04'), 'FAILED')
+
+    def test_m05_loginuid_and_sessionid(self):
+        self.assertEqual(measure().value_of('M05'), {'loginuid': 4294967295, 'sessionid': 4294967295})
+        self.assertEqual(measure(files=proc_files(self__loginuid=b'0')).value_of('M05'),
+                         {'loginuid': 0, 'sessionid': 4294967295})
+
+    def test_m16_epoll_tfd_format(self):
+        self.assertEqual(measure().value_of('M16'), {'tfdLines': 1, 'fields': ['tfd', 'events', 'data', 'pos', 'ino',
+                                                                               'sdev'],
+                                                     'parsed': True, 'targetsMatch': True, 'linkIsEventpoll': True})
+        other = (7, 6, EPOLL_INFO, 'anon_inode:[eventfd]')
+        self.assertEqual(measure(probe=Probe(epoll=other)).value_of('M16')['targetsMatch'], False)
+        self.assertEqual(measure(probe=Probe(epoll=other)).value_of('M16')['linkIsEventpoll'], False)
+        changed = (7, 5, EPOLL_INFO.replace(b'tfd:        5', b'tfd:     0x5'), 'anon_inode:[eventpoll]')
+        value = measure(probe=Probe(epoll=changed)).value_of('M16')
+        self.assertEqual((value['parsed'], value['targetsMatch'], value['tfdLines']), (False, False, 1))
+
+    def test_m17_cpython_listdir_dup(self):
+        self.assertEqual(measure().value_of('M17'), {'listed': 7, 'directoryListed': 1, 'reservedListed': 1,
+                                                     'reservedClosed': True, 'predicted': True})
+        open_after = (6, 7, ['0', '1', '2', '3', '4', '6', '7'], True)
+        self.assertEqual(measure(probe=Probe(listing=open_after)).value_of('M17')['predicted'], False)
+        no_dup = (6, 7, ['0', '1', '2', '3', '4', '6'], False)
+        value = measure(probe=Probe(listing=no_dup)).value_of('M17')
+        self.assertEqual((value['reservedListed'], value['predicted']), (0, False))
+
+    def test_m19_lo_routes(self):
+        self.assertEqual(measure().value_of('M19'), {'ipv4': {'parsed': True, 'rows': []},
+                                                     'ipv6': {'parsed': True, 'rows': []}})
+        bounced = measure(files=proc_files(net__ipv6_route=BOUNCE_ROW + tt.KERNEL_IPV6_ROUTE)).value_of('M19')
+        self.assertEqual(bounced['ipv6']['parsed'], True)
+        self.assertEqual(len(bounced['ipv6']['rows']), 1)
+        self.assertTrue(bounced['ipv6']['rows'][0].startswith('v6:00000000000000000000000000000001:80:'))
+        self.assertTrue(bounced['ipv6']['rows'][0].endswith(':00000100:00000001:00000000:00000001:lo'))
+        broken = measure(files=proc_files(net__route=b'not a route table\n')).value_of('M19')
+        self.assertEqual(broken['ipv4'], {'parsed': False, 'rows': []})
+
+    def test_m23_capability_sets(self):
+        self.assertEqual(measure().value_of('M23'), {'capInh': 0, 'capPrm': 0x1ffffffffff, 'capEff': 0x1ffffffffff,
+                                                     'capBnd': 0x1ffffffffff, 'capAmb': 0})
+        wide = STATUS.replace(b'CapBnd:\t000001ffffffffff', b'CapBnd:\tffffffffffffffff')
+        self.assertEqual(measure(files=proc_files(self__status=wide)).status_of('M23'), 'FAILED')
+
+    def test_m26_config_gz_sha256_and_byte_count(self):
+        self.assertEqual(measure().value_of('M26'), {
+            'gzipBytes': len(CONFIG_GZ), 'gzipSHA256': hashlib.sha256(CONFIG_GZ).hexdigest(),
+            'configBytes': len(CONFIG_TEXT), 'configSHA256': hashlib.sha256(CONFIG_TEXT).hexdigest()})
+        for broken in (CONFIG_GZ[:-4], CONFIG_GZ + b'x', CONFIG_TEXT):   # truncated, trailing bytes, not gzip
+            files = proc_files()
+            files['/proc/config.gz'] = broken
+            self.assertEqual(measure(files=files).status_of('M26'), 'FAILED')
+
+    # --- the native measurement port -------------------------------------------------------------------------------
+    def test_linux_measure_calls_close_everything_they_open(self):
+        """LinuxMeasureCalls over recording os and select doubles: the epoll step registers one pipe end and reads its
+        own fdinfo and link; the listdir step dups and closes the reserved number before listing, as the proxy does
+        (P43). Each closes every descriptor it opened, and neither forks."""
+        log = []
+        class Poller:
+            def register(self, fd, events): log.append(('register', fd, events))
+            def fileno(self): return 9
+            def close(self): log.append(('close-epoll', 9))
+        os_api = types.SimpleNamespace(
+            O_RDONLY=1, O_DIRECTORY=2, O_CLOEXEC=4,   # arbitrary test bits, never Linux values
+            pipe=lambda: log.append(('pipe',)) or (5, 6),
+            close=lambda fd: log.append(('close', fd)),
+            readlink=lambda path: log.append(('readlink', path)) or 'anon_inode:[eventpoll]',
+            open=lambda path, flags: log.append(('open', path, flags)) or 7,
+            dup=lambda fd: log.append(('dup', fd)) or 8,
+            listdir=lambda fd: log.append(('listdir', fd)) or ['0', '7', '8'],
+            fstat=lambda fd: log.append(('fstat', fd)) or (_ for _ in ()).throw(OSError(9, 'EBADF')))
+        select_api = types.SimpleNamespace(EPOLLIN=1, epoll=lambda: log.append(('epoll',)) or Poller())
+        calls = ProcCalls({'/proc/self/fdinfo/9': EPOLL_INFO})
+        port = m.LinuxMeasureCalls(calls, os_api, select_api)
+        self.assertEqual(port.epoll_fdinfo(), (9, 5, EPOLL_INFO, 'anon_inode:[eventpoll]'))
+        self.assertEqual(log, [('pipe',), ('epoll',), ('register', 5, 1), ('readlink', '/proc/self/fd/9'),
+                               ('close-epoll', 9), ('close', 5), ('close', 6)])
+        self.assertEqual(calls.reads, ['/proc/self/fdinfo/9'])
+        log.clear()
+        self.assertEqual(port.listdir_dup(), (7, 8, ['0', '7', '8'], False))
+        self.assertEqual(log, [('open', '/proc/self/fd', 7), ('dup', 7), ('close', 8),
+                               ('listdir', 7), ('close', 7), ('fstat', 8)])
+
+
+if __name__ == '__main__':
+    unittest.main()

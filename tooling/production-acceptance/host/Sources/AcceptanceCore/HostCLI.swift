@@ -37,7 +37,7 @@ public enum HostCLI {
             }
             if let invocation = try HostDispatch.measureInvocation(arguments) {
                 let result = try VMHost.measureBoot(invocation:invocation,effects:effects)
-                let note = "measurement record " + result.url.path + "\n" + measurementNote
+                let note = "measurement record " + result.url.path + "\n" + "measurement host log " + result.hostLog.path + "\n" + measurementNote
                 // S2-R56 m3: the record is always written; a run that read no TERMINAL exits 78 with its own code.
                 if let code = result.runFailure { return HostCLIResult(stdout:"",stderr:code + "\n" + note,status:usageStatus) }
                 return HostCLIResult(stdout:"MEASUREMENT_RECORD " + applianceHash(result.record.bytes) + "\n",stderr:note,status:0)

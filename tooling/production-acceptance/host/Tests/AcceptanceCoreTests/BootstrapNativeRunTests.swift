@@ -297,7 +297,9 @@ private final class FakeNativeVM: NativeVirtualMachine, @unchecked Sendable {
         return io
     }
     func listen(receiver:Port4050Receiver, port:UInt32) throws { lock.withLock { _ports.append(port) }; guest.receiver = receiver }
-    func start() throws { lock.withLock { _starts += 1; running = true }; guest.start() }
+    // Task 16a: called as the start begins, before the guest boots (the VZ start latency M28 records).
+    var onStart:(@Sendable () -> Void)?
+    func start() throws { onStart?(); lock.withLock { _starts += 1; running = true }; guest.start() }
     var stopped:Bool { lock.withLock { !running } }
     func guestStopped(withinMs bound:Int) -> Bool {
         onGuestWait?()
@@ -512,8 +514,10 @@ extension BootstrapGateTests {
         #expect(world.signals.installs == 1 && world.signals.removals == 1)
     }
 
-    // Brief (contract S11): measure-boot runs the same start in MEASURE mode and never prints a verdict. Its record (every
-    // item UNAVAILABLE until Task 16) is written beside the release; no CHALLENGE is ever sent and no gate receipt exists.
+    // Brief (contract S11): measure-boot runs the same start in MEASURE mode and never prints a verdict. Its record is written
+    // beside the release: here the guest has nothing to measure (every guest item UNAVAILABLE), so only the host's own M24
+    // and M28 are OBSERVED (Task 16a). No CHALLENGE and no STOP is ever sent (the guest's TERMINAL ends the phase), and no
+    // gate receipt exists.
     @Test func measure_boot_never_prints_a_verdict() throws {
         let world = try nativeCLIWorld()
         let result = world.cli("measure-boot"), measureStdout = result.stdout
@@ -522,9 +526,10 @@ extension BootstrapGateTests {
         #expect(measureStdout == "MEASUREMENT_RECORD " + applianceHash(recordBytes) + "\n" && result.status == 0)
         let record = world.written(world.measurementURL)
         #expect(record?["kind"] as? String == "MEASUREMENT_RECORD" && record?["mode"] as? String == "MEASURE")
-        #expect((record?["items"] as? [[String:Any]])?.map { $0["status"] as? String } == Array(repeating:"UNAVAILABLE",count:28))
+        #expect((record?["items"] as? [[String:Any]])?.map { $0["status"] as? String }
+                == measurementTestIds.map { ["M24","M28"].contains($0) ? "OBSERVED":"UNAVAILABLE" })
         #expect(world.initBody?["mode"]?.stringValue == "MEASURE")
-        #expect(world.guest.hostKinds == [.hostInit,.stop])   // no CHALLENGE: no admission path
+        #expect(world.guest.hostKinds == [.hostInit])   // no CHALLENGE: no admission path
         #expect(!FileManager.default.fileExists(atPath:world.receiptURL.path))
         #expect(world.vm.starts == 1 && world.vm.guestWaits == [PostTerminalStop.boundMs])
     }
@@ -1029,5 +1034,133 @@ extension BootstrapGateTests {
             #expect(world.vm.issued == nil,"\(name)")   // the port, its CancellableSerialIO and this IO are gone
             #expect(configuration.serial.close(),"\(name)")   // so the loan is back, and the pipes close
         }
+    }
+}
+
+// MARK: - Stage 2 Task 16a (contract S11, S7; rulings S2-R59, S2-R60 Q3, Q4, Q5, Q6; 14b concerns 1, 3, 4)
+
+extension BootstrapGateTests {
+    // Brief (contract S11): a measurement record is never a gate verdict. measure-boot, even with every guest item OBSERVED,
+    // prints only MEASUREMENT_RECORD and writes no gate receipt; its record names no verdict. And in a gate run, a
+    // MEASUREMENT where the initial HANDOFF is due ends the run FAILED with RECORD_DENIED: a measurement never stands in for
+    // a HANDOFF.
+    @Test func measurement_record_never_accepted_as_gate_verdict() throws {
+        let world = try nativeCLIWorld { guest,_ in
+            guest.measurements = measurementTestIds.map {
+                ["M24","M27","M28"].contains($0) ? guestMeasurement($0) : guestMeasurement($0,status:"OBSERVED",value:.integer(1))
+            }
+        }
+        let result = world.cli("measure-boot")
+        #expect(result.status == 0 && result.stdout.hasPrefix("MEASUREMENT_RECORD "))
+        #expect(!result.stdout.contains("BOOTSTRAP_CONFINEMENT") && !result.stderr.contains("BOOTSTRAP_CONFINEMENT"))
+        #expect(!FileManager.default.fileExists(atPath:world.receiptURL.path))
+        let record = try #require(world.written(world.measurementURL))
+        #expect(record["kind"] as? String == "MEASUREMENT_RECORD" && record["verdict"] == nil && record["failureCode"] == nil)
+        let items = try #require(record["items"] as? [[String:Any]])
+        #expect(items.filter { $0["status"] as? String == "OBSERVED" }.count == 27)   // all but M27 (Task 16b)
+        let gate = try nativeCLIWorld { guest,_ in
+            guest.handoffOverride = { _ in (.measurement,try guestMeasurement("M01",status:"OBSERVED",value:.integer(1)).canonical()) }
+        }
+        let gated = gate.cli()
+        #expect(gated.status == 78 && gated.stdout.isEmpty && gated.stderr.hasPrefix("RECORD_DENIED\n"))
+        #expect(gate.written(gate.receiptURL)?["verdict"] as? String == GateVerdict.failed.rawValue)
+    }
+
+    // 14b concern 1 and S2-R60 Q4, Q6: the record holds the guest's items as sent, each with the host's own Appendix A c10
+    // ids, except the host's: M24 (stray console bytes, a count), M27 (UNAVAILABLE until Task 16b) and M28 (whether the VM
+    // started, its start latency, READY after the start, INIT's hostWallMs lag behind its write, and the stop reason).
+    @Test func measure_boot_record_holds_the_guest_items_and_the_host_items() throws {
+        let seccomp = SerialJSON.record(["seccomp":.integer(0),"seccompFilters":.integer(0)])
+        let world = try nativeCLIWorld { guest,world in
+            guest.readyAfterMs = 700
+            let clock = world.clock
+            world.vm.onStart = { clock.advance(by:30) }
+            guest.measurements[1] = guestMeasurement("M02",status:"OBSERVED",value:seccomp)
+            guest.measurements[15] = guestMeasurement("M16",status:"FAILED",value:.record(["errno":.integer(24),"kind":.string("OSError")]))
+        }
+        let result = world.cli("measure-boot")
+        #expect(result.status == 0)
+        let items = try #require(world.written(world.measurementURL)?["items"] as? [[String:Any]])
+        #expect(items.map { $0["id"] as? String } == measurementTestIds)
+        #expect(items[1]["status"] as? String == "OBSERVED" && items[1]["c10"] as? [String] == ["C10-42"])
+        #expect((items[1]["value"] as? [String:Any])?["seccompFilters"] as? Int == 0)
+        #expect(items[15]["status"] as? String == "FAILED" && items[15]["c10"] as? [String] == ["C10-57"])
+        #expect((items[15]["value"] as? [String:Any])?["errno"] as? Int == 24)
+        #expect(items[2]["status"] as? String == "UNAVAILABLE" && items[2]["c10"] as? [String] == ["C10-07","C10-40","C10-64"])
+        #expect(items[23]["status"] as? String == "OBSERVED" && items[23]["value"] as? [String:Int] == ["strayBytes":0])
+        #expect(items[26]["status"] as? String == "UNAVAILABLE" && items[26]["value"] is NSNull)
+        #expect(items[27]["status"] as? String == "OBSERVED")
+        let m28 = try #require(items[27]["value"] as? [String:Any])
+        #expect(Set(m28.keys) == ["started","startLatencyMs","readyAfterStartMs","initWallLagMs","stopReason"])
+        #expect(m28["started"] as? Bool == true && m28["stopReason"] as? String == "POWERED_OFF")
+        #expect(m28["startLatencyMs"] as? Int == 30 && m28["readyAfterStartMs"] as? Int == 700 && m28["initWallLagMs"] as? Int == 700)
+    }
+
+    // S2-R56 m3, tightened (contract S11): measure-boot exits 0 only when the measurement completed: all 28 records, then a
+    // MEASURED TERMINAL. Otherwise it exits 78 with the run's own code, a guest TERMINAL's other code, or
+    // MEASUREMENT_INCOMPLETE; the record is written either way, with the items that arrived (S2-R60 Q5: a record past the
+    // phase's deadline is MEASUREMENT_TIMEOUT).
+    @Test func measure_boot_exits_78_unless_the_measurement_completed() throws {
+        let observed = guestMeasurement("M01",status:"OBSERVED",value:.integer(1))
+        let cases:[(String,String,Int,(ScriptedSerialGuest) -> Void)] = [
+            ("a guest TERMINAL with its own code","WRITE_TIMEOUT",5,{ guest in
+                guest.measurements = [observed] + measurementTestIds[1..<5].map { guestMeasurement($0) }
+                guest.measureTerminal = .record(["cleanupStatus":.string("UNCERTAIN"),"code":.string("WRITE_TIMEOUT"),
+                    "currentChecks":.integer(0),"generation":.null,"lostCount":.null,"version":.integer(1)]) }),
+            ("a MEASURED TERMINAL that came early","MEASUREMENT_INCOMPLETE",5,{ guest in
+                guest.measurements = [observed] + measurementTestIds[1..<5].map { guestMeasurement($0) } }),
+            ("a refused record","RECORD_DENIED",5,{ guest in guest.measurements[0] = observed; guest.measurements[5] = guestMeasurement("M07") }),
+            ("a record past the deadline","MEASUREMENT_TIMEOUT",5,{ guest in
+                guest.measurements[0] = observed; guest.measurementDelays = [6:100_000_000] }),
+        ]
+        for (name,code,count,configure) in cases {
+            let world = try nativeCLIWorld { guest,_ in configure(guest) }
+            let result = world.cli("measure-boot")
+            #expect(result.status == 78 && result.stdout.isEmpty && result.stderr.hasPrefix(code + "\n"),"\(name)")
+            let items = (world.written(world.measurementURL)?["items"] as? [[String:Any]]) ?? []
+            #expect(items.count == 28 && items[0]["status"] as? String == "OBSERVED","\(name)")   // what arrived is kept
+            #expect(items.indices.filter { $0 >= count && !["M24","M28"].contains(measurementTestIds[$0]) }
+                .allSatisfy { items[$0]["status"] as? String == "UNAVAILABLE" },"\(name)")
+        }
+        let complete = try nativeCLIWorld()
+        #expect(complete.cli("measure-boot").status == 0)
+    }
+
+    // S2-R60 Q3 (contract S7, the hash budget): measure-boot composes before INIT, as the gate does, then runs one full
+    // recheck at INIT and one after each MEASUREMENT record, and logs each one's host time in measurement-host-log.json
+    // beside the record. A failed recheck is logged FAILED and the measurement goes on: it is never an admission outcome.
+    @Test func measure_boot_composes_before_init_and_logs_one_recheck_per_boundary() throws {
+        let world = try nativeCLIWorld()
+        #expect(world.cli("measure-boot").status == 0)
+        let logURL = world.directory.appendingPathComponent("measurement-host-log.json")
+        let log = try #require(world.written(logURL))
+        #expect(log["kind"] as? String == "MEASUREMENT_HOST_LOG" && log["version"] as? Int == 1 && log["mode"] as? String == "MEASURE")
+        #expect(log["composeMs"] as? Int == 0)
+        let rechecks = try #require(log["rechecks"] as? [[String:Any]])
+        #expect(rechecks.map { $0["at"] as? String } == ["INIT"] + measurementTestIds)
+        #expect(rechecks.allSatisfy { $0["status"] as? String == "OBSERVED" && $0["ms"] as? Int == 0 })
+        // A read-back program changed in place when INIT arrives: every recheck from INIT on fails, and is only logged.
+        let failing = try nativeCLIWorld { guest,world in
+            let readBack = world.readBack
+            guest.onInit = {
+                let files = FileManager.default
+                guard let name = try? files.contentsOfDirectory(atPath:readBack.path).sorted().first(where:{ !$0.hasSuffix(".json") })
+                      else { return }
+                let path = readBack.appendingPathComponent(name).path
+                let mode = (try? files.attributesOfItem(atPath:path)[.posixPermissions]) ?? 0o444
+                try? files.setAttributes([.posixPermissions:0o600],ofItemAtPath:path)
+                if let handle = FileHandle(forUpdatingAtPath:path) {
+                    let first = (try? handle.read(upToCount:1))?.first ?? 0
+                    try? handle.seek(toOffset:0); try? handle.write(contentsOf:Data([first ^ 0x01])); try? handle.close()
+                }
+                try? files.setAttributes([.posixPermissions:mode],ofItemAtPath:path)
+            }
+        }
+        let failed = failing.cli("measure-boot")
+        #expect(failed.status == 0 && failed.stdout.hasPrefix("MEASUREMENT_RECORD "))
+        let failedLog = try #require(failing.written(failing.directory.appendingPathComponent("measurement-host-log.json")))
+        let failedRechecks = try #require(failedLog["rechecks"] as? [[String:Any]])
+        #expect(failedRechecks.count == 29 && failedRechecks.allSatisfy { $0["status"] as? String == "FAILED" && $0["ms"] is Int })
+        #expect((failing.written(failing.measurementURL)?["items"] as? [[String:Any]])?.count == 28)
     }
 }

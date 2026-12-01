@@ -927,6 +927,12 @@ extension NativeBootstrapComposition: BootstrapAdmissionComposition {
         }
     }
 }
+// Stage 2 Task 16a (ruling S2-R60 Q3; contract S7, the hash budget): measure-boot's timed recheck. It is the gate's own full
+// recheck point (requireNativeComposition, then the population's pins, which hash the base, kernel and initramfs once each
+// with each read-back program and its member bytes); its result only feeds the measurement host log, never an admission.
+extension NativeBootstrapComposition {
+    func measurementRecheck() throws { try recheck(run) }
+}
 
 // Internal native entries. Task 14b's native run (NativeGateRun, NativeRun.swift) qualifies the population and composes
 // before the VM starts, then opens the port with BootstrapInit.build(run:…) and calls bootstrapCheck (contract S7, S14).
