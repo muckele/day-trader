@@ -279,6 +279,20 @@ class MeasureTests(unittest.TestCase):
                          .encode('ascii'))
 
     # --- the framework ---------------------------------------------------------------------------------------------
+    def test_a_value_too_large_for_one_record_is_failed_and_the_next_runs(self):
+        """A sanitized value whose record would exceed the 131072-byte body limit (contract S7) is sent FAILED with the
+        kind RECORD_LIMIT instead, and the next item runs: the measurement never breaks its own transport."""
+        wide = {'a': ['x' * 256] * 256, 'b': ['y' * 256] * 256}
+        self.assertTrue(m.sanitized(wide))
+        self.assertGreater(len(frames.canonical(wide)), frames.RECORD_LIMIT)
+        try:
+            with mock.patch.dict(m._ITEMS, {'M03': lambda ports, seal: wide}):
+                run = measure()
+        except frames.TransportError as error:
+            self.fail('the transport refused the record: %s' % error.code)
+        self.assertEqual((run.status_of('M03'), run.value_of('M03')), ('FAILED', {'kind': 'RECORD_LIMIT'}))
+        self.assertEqual((run.status_of('M04'), len(run.sent)), ('OBSERVED', 28))
+
     def test_host_items_and_task_16b_items_are_unavailable_with_null(self):
         run = measure()
         unavailable = [i['id'] for i in run.sent if i['status'] == 'UNAVAILABLE']
