@@ -1076,13 +1076,18 @@ extension VMConfigurationTests {
 
 // MARK: - Stage 2 Task 14b (ruling S2-R55, 14a re-review N2; contract S7, S8, S9)
 extension VMConfigurationTests {
-    // S2-R55: a run configuration gives out one serial IO, ever.
+    // S2-R55: a run configuration gives out one serial IO, ever: not only while the first lives (the pipes' loan refuses a
+    // second IO then too), but also after it is released.
     @Test func run_configuration_serial_io_is_one_use() throws {
         let run = try NativeApplianceFixture().verified().runConfiguration()
-        let first = try? run.serialIO()
-        #expect(first != nil)
-        #expect(throws:VMFailure.descriptor) { _ = try run.serialIO() }
-        _ = first
+        do {
+            let first = try? run.serialIO()
+            #expect(first != nil)
+            #expect(throws:VMFailure.descriptor) { _ = try run.serialIO() }
+            _ = first
+        }
+        #expect(throws:VMFailure.descriptor) { _ = try run.serialIO() }   // the first is gone; still one use
+        #expect(run.serial.intact)   // the refusal touched nothing
     }
     // S2-R55: while a serial IO is outstanding, the private pipes refuse to close and the IO still works; once it is
     // released they close.
