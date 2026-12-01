@@ -1242,4 +1242,17 @@ extension BootstrapGateTests {
         #expect(result.status == 78 && result.stdout.isEmpty && result.stderr.hasPrefix("RECEIPT_WRITE_DENIED\n"))
         #expect(!FileManager.default.fileExists(atPath:world.measurementURL.path))
     }
+
+    // S2-R63 m1, the other order: a record that cannot be written takes its log with it, so no log names a record that
+    // was never written; the obstacle in the record's place is left as it was.
+    @Test func measure_boot_removes_its_log_when_the_record_cannot_be_written() throws {
+        let world = try nativeCLIWorld { guest,world in
+            let record = world.measurementURL
+            guest.onInit = { FileManager.default.createFile(atPath:record.path,contents:Data("taken".utf8)) }
+        }
+        let result = world.cli("measure-boot")
+        #expect(result.status == 78 && result.stdout.isEmpty && result.stderr.hasPrefix("RECEIPT_WRITE_DENIED\n"))
+        #expect(!FileManager.default.fileExists(atPath:world.directory.appendingPathComponent("measurement-host-log.json").path))
+        #expect((try? Data(contentsOf:world.measurementURL)) == Data("taken".utf8))
+    }
 }
