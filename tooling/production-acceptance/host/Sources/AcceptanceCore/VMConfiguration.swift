@@ -280,11 +280,13 @@ public final class ArtifactVerifiedAppliance: @unchecked Sendable {
 // raw ends are lent, never handed over: nothing else may close them. The VMRunConfiguration that owns these pipes must
 // therefore outlive the VM built from its configuration; a host IO over the host ends comes from serialIO(), which holds
 // the pipes open for as long as the IO exists.
+// Stage 2 Task 14b (ruling S2-R55, 14a re-review N2): the pipes lend their host ends to one IO at a time, and close()
+// refuses, closing nothing, while that IO is outstanding; the IO returns the loan when it is released.
 public final class PrivateSerialPipes: @unchecked Sendable {
     let vmRead:FileHandle, vmWrite:FileHandle
     let hostGuestOutputRead:Int32, hostGuestInputWrite:Int32
     private let identities:[(fd:Int32,device:Int32,inode:UInt64,mode:Int32)]
-    private let lock = NSLock(); private var closed = false
+    private let lock = NSLock(); private var closed = false, lent = false
     init() throws {
         var input:[Int32] = [-1,-1], output:[Int32] = [-1,-1]
         guard pipe(&input) == 0 else { throw VMFailure.descriptor }
@@ -314,10 +316,21 @@ public final class PrivateSerialPipes: @unchecked Sendable {
             }
         }
     }
-    func close() {
-        let ends = lock.withLock { () -> [Int32] in if closed { return [] }; closed = true; return identities.map(\.fd) }
+    // Closes the four ends, once; true when they are closed. While a host IO over them is outstanding it refuses: false,
+    // and nothing is closed (S2-R55).
+    @discardableResult func close() -> Bool {
+        let ends = lock.withLock { () -> [Int32]? in
+            if lent { return nil }
+            if closed { return [] }
+            closed = true; return identities.map(\.fd)
+        }
+        guard let ends else { return false }
         ends.forEach { _ = Darwin.close($0) }
+        return true
     }
+    // One outstanding host IO at a time (S2-R55): a loan of the host ends, refused once they are closed or lent.
+    fileprivate func lend() -> Bool { lock.withLock { guard !closed, !lent else { return false }; lent = true; return true } }
+    fileprivate func giveBack() { lock.withLock { lent = false } }
 }
 
 // The configuration a run starts from: the VZ configuration and the private serial pipes it is attached to. It owns the
@@ -325,21 +338,29 @@ public final class PrivateSerialPipes: @unchecked Sendable {
 public final class VMRunConfiguration: @unchecked Sendable {
     public let configuration:VZVirtualMachineConfiguration
     let serial:PrivateSerialPipes
+    private let lock = NSLock(); private var issued = false
     fileprivate init(configuration:VZVirtualMachineConfiguration, serial:PrivateSerialPipes) {
         self.configuration = configuration; self.serial = serial
     }
     // The host's serial IO over the guest-output read end and the guest-input write end (Task 13's PipeSerialIO, which
     // makes both non-blocking and never closes them). The IO holds the pipes, so they stay open while it exists.
-    func serialIO() throws -> any SerialIO { try OwnedPipeSerialIO(pipes:serial) }
+    // One use (S2-R55): a run configuration gives out one IO, ever; a second call is a descriptor failure.
+    func serialIO() throws -> any SerialIO {
+        try lock.withLock { guard !issued else { throw VMFailure.descriptor }; issued = true }
+        return try OwnedPipeSerialIO(pipes:serial)
+    }
 }
-// PipeSerialIO plus a strong reference to the pipes it reads and writes (ruling S2-R53 M2).
+// PipeSerialIO plus a strong reference to the pipes it reads and writes (ruling S2-R53 M2), and their loan (S2-R55): while
+// it exists the pipes refuse to close; it gives the loan back when it is released.
 private final class OwnedPipeSerialIO: SerialIO, @unchecked Sendable {
     private let pipes:PrivateSerialPipes, io:PipeSerialIO
     init(pipes:PrivateSerialPipes) throws {
-        guard pipes.intact else { throw VMFailure.descriptor }
+        guard pipes.intact, pipes.lend() else { throw VMFailure.descriptor }
         self.pipes = pipes
-        io = try PipeSerialIO(guestOutputRead:pipes.hostGuestOutputRead,guestInputWrite:pipes.hostGuestInputWrite)
+        do { io = try PipeSerialIO(guestOutputRead:pipes.hostGuestOutputRead,guestInputWrite:pipes.hostGuestInputWrite) }
+        catch { pipes.giveBack(); throw error }
     }
+    deinit { pipes.giveBack() }
     func wait(writable:Bool, timeoutMs:Int) throws -> Bool { try io.wait(writable:writable,timeoutMs:timeoutMs) }
     func read(max:Int) throws -> Data { try io.read(max:max) }
     func write(_ data:Data) throws -> Int { try io.write(data) }

@@ -148,6 +148,8 @@ final class ScriptedSerialGuest: SerialIO, @unchecked Sendable {
     var terminal:((Int) -> SerialJSON)?, trailing:[UInt8] = [], answerStop = true
     var probeResults:((SerialJSON) -> SerialJSON)?, withholdProbeResults = false, afterHandoff:((Int) -> Void)?
     var mutateRequest:((Int,SerialJSON) -> SerialJSON)?
+    // Stage 2 Task 14b: called when INIT arrives (the hash budget's INIT instant, ruling S2-R55).
+    var onInit:(() -> Void)?
     var handoffOverride:((Int) throws -> (SerialRecordKind,Data))?
     // TERMINAL's delay after STOP; and a gate: the next readable wait signals ENTERED, then blocks (real time) until
     // RELEASE is signalled, so the port holds its I/O lock meanwhile.
@@ -203,6 +205,7 @@ final class ScriptedSerialGuest: SerialIO, @unchecked Sendable {
         case .hostInit:
             rows = value["receiverInventory"]?["rows"]?.arrayValue ?? []
             binding = value["binding"] ?? .null
+            onInit?()
         case .challenge:
             challenges.append(value["challenge"]?.stringValue ?? "")
             if challenges.count == 1 && runEpoch { send(.receiverRequest,request(1),afterMs:latencyMs + (requestDelays[1] ?? 0)) }

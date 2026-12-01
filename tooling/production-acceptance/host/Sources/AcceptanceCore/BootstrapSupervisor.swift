@@ -97,7 +97,13 @@ final class BootstrapSupervisor: @unchecked Sendable {
         } catch { failure = error }
         // Every path ends in the qualification's terminal decision. After a failed check it has already latched (the
         // port's STOP and TERMINAL ran then); latching again starts nothing new and reports the same cleanup state.
-        let proven = qualification.stopSupervised()
+        _ = qualification.stopSupervised()
+        // Stage 2 Task 14b (ruling S2-R44, Task 13 re-review N1): on the drift path another thread's latch may still be
+        // inside the port's stop, waiting for TERMINAL. The port's own stop, within what is left of the shared cleanup
+        // allowance, waits for it (or makes it), so TERMINAL is read and the cleanup state settled before the bounded
+        // guest stop starts. Only the qualification's own port (S2-R41 M9): another run's port is never touched.
+        if qualification.usesPort(port) { _ = try? port.stopOwned(deadline:cleanupAllowance(qualification)) }
+        let proven = !qualification.cleanupUncertain
         let issued = port.challengesWritten - challengesBefore
         let result = SupervisionOutcome(currentChecks:issued,verified:verified,windowMs:schedule.windowMs,
                                         terminal:port.terminal,cleanupProven:proven,guestStop:PostTerminalStop.finish(guest))
@@ -107,5 +113,11 @@ final class BootstrapSupervisor: @unchecked Sendable {
             throw (failure as? VMFailure) ?? VMFailure.admissionUnavailable
         }
         return result
+    }
+    // What is left of the qualification's shared cleanup allowance (E7: it ends 60000 ms after the terminal decision), on
+    // this supervisor's clock; 0 without a clock or a terminal decision.
+    private func cleanupAllowance(_ qualification:BootstrapQualification) -> Int {
+        guard let end = qualification.cleanupEnd, let now = try? monotonic() else { return 0 }
+        return max(0,end - now)
     }
 }

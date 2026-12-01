@@ -723,7 +723,7 @@ extension VMConfigurationTests {
     // X17: runConfiguration() and inspectRun(_:) beside the unchanged inspection shell and inspect(_:).
     @Test func run_configuration_has_one_read_only_base_and_private_serial_pipe() throws {
         let n = try NativeApplianceFixture(), a = try n.verified()
-        let run = try #require(try? a.runConfiguration()), c = run.configuration
+        let run = try a.runConfiguration(), c = run.configuration
         #expect(c.storageDevices.count == 1)
         #expect(c.storageDevices.first.map { type(of:$0) == VZVirtioBlockDeviceConfiguration.self } == true)
         let disk = c.storageDevices.first?.attachment as? VZDiskImageStorageDeviceAttachment
@@ -1071,5 +1071,53 @@ extension VMConfigurationTests {
         #expect((try? made.io.write(Data("host".utf8))) == 4)
         var buffer = [UInt8](repeating:0,count:8)
         #expect(Darwin.read(made.input,&buffer,8) == 4 && Data(buffer[0..<4]) == Data("host".utf8))
+    }
+}
+
+// MARK: - Stage 2 Task 14b (ruling S2-R55, 14a re-review N2; contract S7, S8, S9)
+extension VMConfigurationTests {
+    // S2-R55: a run configuration gives out one serial IO, ever.
+    @Test func run_configuration_serial_io_is_one_use() throws {
+        let run = try NativeApplianceFixture().verified().runConfiguration()
+        let first = try? run.serialIO()
+        #expect(first != nil)
+        #expect(throws:VMFailure.descriptor) { _ = try run.serialIO() }
+        _ = first
+    }
+    // S2-R55: while a serial IO is outstanding, the private pipes refuse to close and the IO still works; once it is
+    // released they close.
+    @Test func private_pipes_refuse_to_close_under_a_live_serial_io() throws {
+        let run = try NativeApplianceFixture().verified().runConfiguration(), pipes = run.serial
+        let output = pipes.vmWrite.fileDescriptor, input = pipes.vmRead.fileDescriptor
+        do {
+            let io = try run.serialIO()
+            #expect(pipes.close() == false)
+            #expect(pipes.intact)
+            #expect(Data("guest".utf8).withUnsafeBytes { Darwin.write(output,$0.baseAddress,$0.count) } == 5)
+            #expect((try? io.wait(writable:false,timeoutMs:1000)) == true && (try? io.read(max:16)) == Data("guest".utf8))
+            #expect((try? io.write(Data("host".utf8))) == 4)
+            var buffer = [UInt8](repeating:0,count:8)
+            #expect(Darwin.read(input,&buffer,8) == 4)
+        }
+        #expect(pipes.close() == true)
+        #expect(!pipes.intact)
+    }
+    // T10-14 (contract S1, S8): the native run's device attestation is of the configuration the VM is made from, and needs
+    // zero network devices.
+    @Test func device_attestation_requires_zero_network_devices() throws {
+        let run = try NativeApplianceFixture().verified().runConfiguration()
+        #expect((try? NativeGateRun.attest(run))?.networkDevices == 0)
+        run.configuration.networkDevices = [VZVirtioNetworkDeviceConfiguration()]
+        #expect(throws:VMFailure.descriptor) { _ = try NativeGateRun.attest(run) }
+    }
+    // Contract S9: host/virtualization.entitlements holds exactly one key, com.apple.security.virtualization = true, the
+    // one the receipt's host block names and the self-check reads.
+    @Test func entitlements_file_holds_exactly_the_virtualization_key() throws {
+        let url = URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("virtualization.entitlements")
+        let plist = try PropertyListSerialization.propertyList(from:Data(contentsOf:url),format:nil) as? [String:Any]
+        #expect(plist?.keys.sorted() == ["com.apple.security.virtualization"])
+        #expect((plist?["com.apple.security.virtualization"] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } == true)
+        #expect(GateReceiptHost.entitlements == plist?.keys.sorted() && VMHost.virtualizationEntitlement == "com.apple.security.virtualization")
     }
 }

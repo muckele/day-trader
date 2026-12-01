@@ -375,36 +375,47 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
                                     rolePolicyDigest:String = String(repeating:"d",count:64),
                                     programPins:[String:String]? = nil,
                                     mutate:(([String:Any]) -> [String:Any])? = nil) throws -> Data {
-        let path = try #require(ProcessInfo.processInfo.environment["BOOTSTRAP_V1_HANDOFF_INPUT"])
-        let data = try Data(contentsOf:URL(fileURLWithPath:path))
-        let envelope = try #require(try JSONSerialization.jsonObject(with:data) as? [String:Any])
-        var payload = try #require(envelope["payload"] as? [String:Any])
-        payload["runId"] = run.binding.runID
-        payload["manifestIdentity"] = run.appliance.manifest.digest
-        payload["configIdentity"] = run.binding.configIdentity
-        payload["expiresAt"] = run.binding.expiresAt
-        payload["sequence"] = sequence
-        payload["observedWall"] = wall
-        payload["observedMonotonic"] = monotonic
-        let answer = challenge == issuedChallengeAnswer ? countingChallenge(sequence:sequence) : challenge
-        if let answer { payload["hostChallenge"] = answer } else { payload.removeValue(forKey:"hostChallenge") }
-        var proxy = payload["proxy"] as! [String:Any]
-        proxy["runId"] = run.binding.runID
-        proxy["manifestIdentity"] = run.appliance.manifest.digest
-        proxy["configIdentity"] = run.binding.configIdentity
-        proxy["expiresAt"] = run.binding.expiresAt
-        payload["proxy"] = proxy
         let retainedPins:[String:String]
         if let programPins { retainedPins=programPins } else {
             let fixture=try ApplianceFixture()
             let inventory=try OfflineInstalledExecutableInventory.decode(fixture.inventoryBytes(),appliance:run.appliance)
             retainedPins=Dictionary(uniqueKeysWithValues:inventory.records.map { ($0.installedPath,$0.memberSHA256) })
         }
+        return try compositionHandoff(HandoffRun(runID:run.binding.runID,manifestDigest:run.appliance.manifest.digest,
+            configIdentity:run.binding.configIdentity,expiresAt:run.binding.expiresAt,capability:run.capability),
+            originals:originals,sequence:sequence,epoch:epoch,generation:generation,wall:wall,monotonic:monotonic,
+            challenge:challenge,rawKey:rawKey,rolePolicyDigest:rolePolicyDigest,programPins:retainedPins,mutate:mutate)
+    }
+    // Stage 2 Task 14b: the run values a composition HANDOFF binds, from a RunConfiguration or from the INIT a native run
+    // sent its guest (the guest's only source of the run's capability, as in a real run).
+    fileprivate struct HandoffRun { let runID:String, manifestDigest:String, configIdentity:String, expiresAt:Int, capability:Data }
+    private func compositionHandoff(_ run:HandoffRun, originals:[[String:Any]], sequence:Int, epoch:Int, generation:Int,
+                                    wall:Int, monotonic:Int, challenge:String?, rawKey:Bool, rolePolicyDigest:String,
+                                    programPins retainedPins:[String:String], mutate:(([String:Any]) -> [String:Any])?) throws -> Data {
+        let path = try #require(ProcessInfo.processInfo.environment["BOOTSTRAP_V1_HANDOFF_INPUT"])
+        let data = try Data(contentsOf:URL(fileURLWithPath:path))
+        let envelope = try #require(try JSONSerialization.jsonObject(with:data) as? [String:Any])
+        var payload = try #require(envelope["payload"] as? [String:Any])
+        payload["runId"] = run.runID
+        payload["manifestIdentity"] = run.manifestDigest
+        payload["configIdentity"] = run.configIdentity
+        payload["expiresAt"] = run.expiresAt
+        payload["sequence"] = sequence
+        payload["observedWall"] = wall
+        payload["observedMonotonic"] = monotonic
+        let answer = challenge == issuedChallengeAnswer ? countingChallenge(sequence:sequence) : challenge
+        if let answer { payload["hostChallenge"] = answer } else { payload.removeValue(forKey:"hostChallenge") }
+        var proxy = payload["proxy"] as! [String:Any]
+        proxy["runId"] = run.runID
+        proxy["manifestIdentity"] = run.manifestDigest
+        proxy["configIdentity"] = run.configIdentity
+        proxy["expiresAt"] = run.expiresAt
+        payload["proxy"] = proxy
         var roles = payload["roles"] as! [[String:Any]]
         for index in roles.indices {
-            roles[index]["runId"] = run.binding.runID
+            roles[index]["runId"] = run.runID
             var fds = roles[index]["fds"] as! [[String:Any]]
-            for fdIndex in fds.indices { fds[fdIndex]["runId"] = run.binding.runID }
+            for fdIndex in fds.indices { fds[fdIndex]["runId"] = run.runID }
             roles[index]["fds"] = fds
             var programs = roles[index]["programs"] as! [[String:Any]]
             for programIndex in programs.indices {
@@ -415,11 +426,11 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
         payload["roles"] = roles
         var composition = payload["composition"] as! [String:Any]
         var binding = composition["binding"] as! [String:Any]
-        binding["runId"] = run.binding.runID
-        binding["manifestDigest"] = run.appliance.manifest.digest
-        binding["configIdentity"] = run.binding.configIdentity
+        binding["runId"] = run.runID
+        binding["manifestDigest"] = run.manifestDigest
+        binding["configIdentity"] = run.configIdentity
         binding["rolePolicyDigest"] = rolePolicyDigest
-        binding["expiresAtMs"] = run.binding.expiresAt
+        binding["expiresAtMs"] = run.expiresAt
         binding["epoch"] = epoch
         composition["binding"] = binding
         composition["probeEpochDigest"] = String(repeating:"e",count:64)
@@ -918,13 +929,15 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
         #expect(probe.requested.isEmpty); #expect(lifecycle.starts == 0)
     }
 
+    // Stage 2 Task 14b (scan X32): the native commands never run through execute, and the old five-argument shape is usage.
     @Test func v1_cli_missing_native_prerequisites_has_zero_effects() throws {
         var effects=0
-        let command=try HostDispatch.parse(["bootstrap-check","--manifest","/signed/m","--release","/signed/r"])
+        let command=try HostDispatch.parse(["bootstrap-check","--manifest","/signed/m","--release","/signed/r","--readback","/signed/b"])
+        #expect(command == .bootstrapCheck)
         #expect(throws:VMFailure.unavailable) { _ = try HostDispatch.execute(command) { _,_,_,_,_ in effects += 1; return [] } }
         #expect(effects == 0)
-        let invocation=try #require(try HostDispatch.bootstrapInvocation(["bootstrap-check","--manifest","/signed/m","--release","/signed/r"]))
-        #expect(throws:VMFailure.admissionUnavailable) { _ = try VMHost.bootstrapCheck(invocation:invocation) }
+        #expect(throws:VMFailure.usage) { _ = try HostDispatch.bootstrapInvocation(["bootstrap-check","--manifest","/signed/m","--release","/signed/r"]) }
+        #expect(throws:VMFailure.usage) { _ = try HostDispatch.parse(["bootstrap-check","--manifest","/signed/m","--release","/signed/r"]) }
         #expect(effects == 0)
     }
     @Test func v1_current_role_inventory_is_not_inherited_fd_list() throws {
@@ -1630,17 +1643,25 @@ private func handoff(_ run:RunConfiguration, sequence:Int = 1,
         }
     }
 
+    // Stage 2 Task 14b: the run-only entry stays closed; the CLI's selection (the three absolute inputs, on a Darwin arm64
+    // host) replaces NativeBootstrapComposition.select, and a foreign host is refused before the entitlement probe.
     @Test func native_entry_remains_fail_closed_and_composition_selection_is_bounded() throws {
         let run = try BootstrapRunFixture().run
         #expect(throws:VMFailure.admissionUnavailable) { _ = try VMHost.bootstrapCheck(run:run) }
-        _ = try NativeBootstrapComposition.select(manifestPath:"/signed/manifest.json",releasePath:"/signed/release.json",platform:"darwin",machine:"arm64")
-        #expect(throws:VMFailure.admissionUnavailable) { _ = try NativeBootstrapComposition.select(manifestPath:"",releasePath:"x",platform:"darwin",machine:"arm64") }
-        #expect(throws:VMFailure.admissionUnavailable) { _ = try NativeBootstrapComposition.select(manifestPath:"/signed/m",releasePath:"/signed/r",platform:"linux",machine:"aarch64") }
-        let arguments = ["bootstrap-check","--manifest","/signed/m","--release","/signed/r"]
+        let arguments = ["bootstrap-check","--manifest","/signed/m","--release","/signed/r","--readback","/signed/b"]
         #expect(try HostDispatch.parse(arguments) == .bootstrapCheck)
         let invocation = try #require(try HostDispatch.bootstrapInvocation(arguments))
-        #expect(invocation == BootstrapInvocation(manifest:"/signed/m",release:"/signed/r"))
-        #expect(throws:VMFailure.admissionUnavailable) { _ = try VMHost.bootstrapCheck(invocation:invocation) }
+        #expect(invocation == BootstrapInvocation(manifest:"/signed/m",release:"/signed/r",readback:"/signed/b"))
+        for relative in [["bootstrap-check","--manifest","m","--release","/signed/r","--readback","/signed/b"],
+                         ["bootstrap-check","--manifest","/signed/m","--release","","--readback","/signed/b"]] {
+            #expect(throws:VMFailure.usage) { _ = try HostDispatch.bootstrapInvocation(relative) }
+        }
+        let probes = NativeCallCount()
+        var effects = NativeHostEffects.system
+        effects.platform = { ("Linux","aarch64") }
+        effects.entitlement = { probes.add() }
+        #expect(throws:VMFailure.unavailable) { _ = try VMHost.bootstrapCheck(invocation:invocation,effects:effects) }
+        #expect(probes.value == 0)
     }
 
     @Test func literal_wire_authority_does_not_claim_executable_provenance() throws {
@@ -2355,6 +2376,8 @@ extension BootstrapGateTests {
         let run:RunConfiguration, population:NativeBootstrapPopulationAuthority, readBack:URL
         let guest:ScriptedSerialGuest, port:SerialBootstrapPort, clock:SerialTestClock, rolePolicyDigest:String
         let originals:[[String:Any]]
+        // Stage 2 Task 14b: the composition made before INIT (COMPOSEFIRST, the native CLI's order, ruling S2-R55).
+        var composition:NativeBootstrapComposition? = nil
     }
     // A native run over the native export (NATIVE_SIDECARS_INPUT): the population from the members sidecar and the
     // read-back; INIT built by BootstrapInit.build(run:…) from the run, the host-fixed rolePolicyDigest and epoch, the
@@ -2364,7 +2387,8 @@ extension BootstrapGateTests {
     fileprivate func nativeRun(initial:Int = 1, rawKey:Bool = false,
                                change:((Int,[String:Any]) -> [String:Any])? = nil,
                                handoffRolePolicy:String? = nil, handoffEpoch:Int = 1, handoffGeneration:Int = 1,
-                               onHandoff:((Int) -> Void)? = nil) throws -> NativeRun {
+                               onHandoff:((Int) -> Void)? = nil, composeFirst:Bool = false,
+                               onInit:((RunConfiguration,NativeBootstrapPopulationAuthority) -> Void)? = nil) throws -> NativeRun {
         let n = try NativeApplianceFixture(), appliance = try n.verified(), m = appliance.manifest
         let run = try BootstrapRunFixture(appliance:appliance,durationMs:60000).run
         let members = try ValidatedExecutableMembers.native(manifest:m,records:try n.records(),bytes:try n.readBackBytes())
@@ -2387,11 +2411,14 @@ extension BootstrapGateTests {
         let receiver = Port4050Receiver(); guest.receiver = receiver; guest.start()
         let configuration = try appliance.runConfiguration()
         let port = SerialBootstrapPort(io:guest,clock:clock,receiver:receiver,devices:BootstrapDeviceAttestation(configuration:configuration.configuration))
+        if let onInit { guest.onInit = { onInit(run,population) } }
+        let early = composeFirst ? try NativeVMHost.composeBootstrap(run:run,port:port,population:population,clock:clock,
+                                                                      nonces:BootstrapCountingNonceFake()) : nil
         try port.open(initial:try BootstrapInit.build(run:run,mode:.gate,rolePolicyDigest:rolePolicyDigest,epoch:NativeBootstrapComposition.epoch,
             runtimeIdentity:identity.runtime,inventory:inventory,programPins:population.programPins,
             hostWallMs:identity.buildEpochMs,buildEpochMs:identity.buildEpochMs))
         return NativeRun(run:run,population:population,readBack:readBack,guest:guest,port:port,clock:clock,
-                         rolePolicyDigest:rolePolicyDigest,originals:originals)
+                         rolePolicyDigest:rolePolicyDigest,originals:originals,composition:early)
     }
     fileprivate func compose(_ r:NativeRun) throws -> NativeBootstrapComposition {
         try NativeVMHost.composeBootstrap(run:r.run,port:r.port,population:r.population,clock:r.clock,nonces:BootstrapCountingNonceFake())
@@ -2552,25 +2579,30 @@ extension BootstrapGateTests {
 
     // S2-R52: each recheck point hashes each artifact at most once. The host's full-file hashes of the base, kernel and
     // initramfs, of each read-back program and of the member bytes ("members") are counted in each gap the guest waits
-    // through (contract S7's hash budget):
-    // - INIT to the initial CHALLENGE: composeBootstrap, admission's entry, RunAuthority's and its pre-challenge rechecks:
-    //   4 of each artifact, 3 of each program (RunAuthority's covers the appliance only);
+    // through (contract S7's hash budget). Stage 2 Task 14b (ruling S2-R55): the native CLI composes before INIT, so
+    // composeBootstrap's recheck lies before the INIT gap, as it does here (composeFirst):
+    // - INIT to the initial CHALLENGE: admission's entry, RunAuthority's and its pre-challenge rechecks: 3 of each artifact,
+    //   2 of each program (RunAuthority's covers the appliance only);
     // - the initial HANDOFF to the first current CHALLENGE: admission's after-arrival, final and current-proof rechecks
-    //   and the first check's before-issue recheck: 4 of each;
-    // - between consecutive current CHALLENGEs: one after-arrival and one before-issue recheck: 2 of each.
+    //   and the first check's before-issue recheck: 4 of each (the worst gap);
+    // - between consecutive current CHALLENGEs: one after-arrival and one before-issue recheck: 2 of each;
+    // - one native admission as a whole (compose excluded): 6 of each artifact, 5 of each program.
     @Test func native_rechecks_hash_each_artifact_once_per_point() throws {
         final class Marks: @unchecked Sendable {
             let lock = NSLock(); var counts:(@Sendable () -> [String:Int])?; var at:[Int:[String:Int]] = [:]
         }
         let marks = Marks()
-        let r = try nativeRun(onHandoff:{ sequence in marks.lock.withLock { if let counts = marks.counts { marks.at[sequence] = counts() } } })
+        // The counts as INIT arrives at the guest (Task 14b): the gap's start is INIT's write, wherever the harness composed.
+        let r = try nativeRun(onHandoff:{ sequence in marks.lock.withLock { if let counts = marks.counts { marks.at[sequence] = counts() } } },
+                              composeFirst:true,onInit:{ run,population in
+                                  marks.lock.withLock { marks.at[0] = run.appliance.hashCounts.merging(population.hashCounts) { $1 } } })
         let run = r.run, population = r.population
         let counts:@Sendable () -> [String:Int] = { run.appliance.hashCounts.merging(population.hashCounts) { $1 } }
         marks.lock.withLock { marks.counts = counts }
         let artifacts = ["base","kernel","initramfs"], programs = BootstrapExecutableAuthority.requiredPaths + ["members"]
-        let atInit = counts()
+        let atInit = try #require(marks.lock.withLock { marks.at[0] })
         #expect(Set(atInit.keys) == Set(artifacts + programs))
-        let q = try NativeVMHost.bootstrapCheck(run:r.run,composition:try compose(r))
+        let q = try NativeVMHost.bootstrapCheck(run:r.run,composition:try #require(r.composition))
         let admitted = counts()
         _ = try q.requireBrowserAdmission(); _ = try q.requireBrowserAdmission()
         let at = marks.lock.withLock { marks.at }
@@ -2582,9 +2614,497 @@ extension BootstrapGateTests {
             #expect(g.artifacts == Array(repeating:a,count:3),"\(name)")
             #expect(g.programs == Array(repeating:p,count:8),"\(name)")
         }
-        expectGap(gap(atInit,at[1]),artifacts:4,programs:3,"INIT to the initial CHALLENGE")
+        expectGap(gap(atInit,at[1]),artifacts:3,programs:2,"INIT to the initial CHALLENGE")
         expectGap(gap(at[1],at[2]),artifacts:4,programs:4,"the initial HANDOFF to the first current CHALLENGE")
         expectGap(gap(at[2],at[3]),artifacts:2,programs:2,"between consecutive current CHALLENGEs")
-        expectGap(gap(atInit,admitted),artifacts:7,programs:6,"one native admission")
+        expectGap(gap(atInit,admitted),artifacts:6,programs:5,"one native admission")
+    }
+}
+
+// MARK: - Stage 2 Task 14b (contract S8, S9, S11, S12, S13; scan X21, X32; rulings S2-R42, S2-R44, S2-R48, S2-R49, S2-R50, S2-R51, S2-R55)
+//
+// The native CLI path offline: every VM here is FakeNativeVM behind the VM-factory seam, over the scripted guest. No
+// VZVirtualMachine is created, nothing is signed, and nothing reaches a network. The scripted guest learns the run's
+// capability from INIT, as a real guest does. Every receipt is offline evidence, never gate evidence.
+
+final class NativeCallCount: @unchecked Sendable {
+    private let lock = NSLock(); private var count = 0
+    func add() { lock.withLock { count += 1 } }
+    var value:Int { lock.withLock { count } }
+}
+
+// The VM behind the factory seam: its serial IO is the scripted guest; listen hands the run's receiver to the guest (whose
+// positive control then reaches it); start sends READY. GUESTSTOPS says whether the guest powers off when waited for.
+private final class FakeNativeVM: NativeVirtualMachine, @unchecked Sendable {
+    let guest:ScriptedSerialGuest
+    private let lock = NSLock()
+    private var running = false, _starts = 0, _hostStops = 0, _waits:[Int] = [], _ports:[UInt32] = [], _guestStops = true
+    init(guest:ScriptedSerialGuest) { self.guest = guest }
+    var guestStops:Bool { get { lock.withLock { _guestStops } } set { lock.withLock { _guestStops = newValue } } }
+    var starts:Int { lock.withLock { _starts } }
+    var hostStops:Int { lock.withLock { _hostStops } }
+    var guestWaits:[Int] { lock.withLock { _waits } }
+    var listenedPorts:[UInt32] { lock.withLock { _ports } }
+    func serialIO() throws -> any SerialIO { guest }
+    func listen(receiver:Port4050Receiver, port:UInt32) throws { lock.withLock { _ports.append(port) }; guest.receiver = receiver }
+    func start() throws { lock.withLock { _starts += 1; running = true }; guest.start() }
+    var stopped:Bool { lock.withLock { !running } }
+    func guestStopped(withinMs bound:Int) -> Bool {
+        lock.withLock { _waits.append(bound); if _guestStops { running = false }; return !running }
+    }
+    func hostStop() -> Bool { lock.withLock { _hostStops += 1; running = false }; return true }
+}
+private final class FakeVMFactory: NativeVMFactory, @unchecked Sendable {
+    let vm:FakeNativeVM
+    private let lock = NSLock(); private var _made:[VMRunConfiguration] = []
+    init(_ vm:FakeNativeVM) { self.vm = vm }
+    var made:[VMRunConfiguration] { lock.withLock { _made } }
+    func make(configuration:VMRunConfiguration) throws -> any NativeVirtualMachine { lock.withLock { _made.append(configuration) }; return vm }
+}
+private final class FakeRunSignals: NativeRunSignals, @unchecked Sendable {
+    private let lock = NSLock(); private var handler:(@Sendable (Int32) -> Void)?; private var _installs = 0, _removals = 0
+    var installs:Int { lock.withLock { _installs } }
+    var removals:Int { lock.withLock { _removals } }
+    func install(_ handler:@escaping @Sendable (Int32) -> Void) -> any NativeSignalInstallation {
+        lock.withLock { self.handler = handler; _installs += 1 }
+        return FakeSignalInstallation { [self] in lock.withLock { self.handler = nil; _removals += 1 } }
+    }
+    func fire(_ signal:Int32) { lock.withLock { handler }?(signal) }
+}
+private struct FakeSignalInstallation: NativeSignalInstallation {
+    let onRemove:@Sendable () -> Void
+    func remove() { onRemove() }
+}
+private final class RecordingBrokerSpawner: NativeBrokerSpawner, @unchecked Sendable {
+    private let lock = NSLock(); private var _calls:[Int] = []
+    var calls:[Int] { lock.withLock { _calls } }
+    func spawnBroker(channels:VMChannelSet) throws { lock.withLock { _calls.append(channels.broker.count) } }
+}
+// A guest stop control that keeps the port's TERMINAL as it is when the bounded guest stop begins.
+private final class TerminalAtGuestStop: GuestStopControl, @unchecked Sendable {
+    private let port:SerialBootstrapPort, lock = NSLock(); private var first:SerialTerminal??
+    init(port:SerialBootstrapPort) { self.port = port }
+    var terminalAtFirstWait:SerialTerminal? { lock.withLock { first ?? nil } }
+    func guestStopped(withinMs bound:Int) -> Bool {
+        let terminal = port.terminal
+        lock.withLock { if first == nil { first = .some(terminal) } }
+        return true
+    }
+    func hostStop() -> Bool { true }
+}
+
+// The test run's own TMPDIR (under the evidence root, never a transient system directory): the only place these tests
+// write releases, receipts and records (contract S12 evidence rules).
+private func nativeEvidenceDirectory() throws -> URL {
+    URL(fileURLWithPath:try #require(ProcessInfo.processInfo.environment["TMPDIR"]),isDirectory:true)
+}
+
+// One native CLI run's world (test values only): the native export as the manifest's directory, a read-back copy with a
+// build.json, a synthetic release from a known key in a fresh run directory under the test TMPDIR (the evidence root),
+// the scripted guest behind FakeVMFactory, and recording seams. CONFIGURE adjusts the guest before the run.
+private final class NativeCLIWorld: @unchecked Sendable {
+    static let wallMs = 1764086400000
+    static let commit = String(repeating:"c",count:40), buildRecords = [String(repeating:"a",count:64),String(repeating:"b",count:64)]
+    static let host = GateReceiptHost(osBuild:"26B131",launcherSHA256:String(repeating:"1",count:64),
+                                      launcherCDHash:String(repeating:"2",count:40),entitlements:["com.apple.security.virtualization"])
+    let fixture:NativeApplianceFixture, directory:URL, readBack:URL, release:URL, key:Curve25519.Signing.PrivateKey
+    let clock = SerialTestClock(monotonic:10,wall:NativeCLIWorld.wallMs)
+    let guest:ScriptedSerialGuest, vm:FakeNativeVM, factory:FakeVMFactory
+    let signals = FakeRunSignals(), spawner = RecordingBrokerSpawner(), inertMade = NativeCallCount(), hostReads = NativeCallCount()
+    private let lock = NSLock(); private var _inert:InertBrokerChannels?, _onInert:((InertBrokerChannels) -> Void)?
+    var effects:NativeHostEffects!
+    // The HANDOFF of this sequence is MAC'd with the raw capability (refused at admission).
+    var rawKeySequence:Int?
+    var inert:InertBrokerChannels? { lock.withLock { _inert } }
+    var onInert:((InertBrokerChannels) -> Void)? { get { lock.withLock { _onInert } } set { lock.withLock { _onInert = newValue } } }
+    init() throws {
+        fixture = try NativeApplianceFixture()
+        directory = try nativeEvidenceDirectory().appendingPathComponent("native-run-" + UUID().uuidString)
+        readBack = try fixture.readBack()
+        try SerialJSON.record(["version":.integer(1),"commit":.string(Self.commit),
+                               "buildRecordSHA256s":.array(Self.buildRecords.map { .string($0) })]).canonical()
+            .write(to:readBack.appendingPathComponent("build.json"))
+        key = Curve25519.Signing.PrivateKey()
+        release = try SyntheticRelease.generate(directory:directory,key:key,wallMs:Self.wallMs)
+        guest = ScriptedSerialGuest(clock:clock)
+        vm = FakeNativeVM(guest:guest); factory = FakeVMFactory(vm)
+        let clock = clock, inertMade = inertMade, hostReads = hostReads
+        effects = NativeHostEffects(platform:{ ("Darwin","arm64") },entitlement:{},
+            host:{ hostReads.add(); return NativeCLIWorld.host },factory:factory,clock:clock,nonces:SerialCountingNonces(),
+            signals:signals,brokers:spawner,
+            inertChannels:{ [self] uid in
+                inertMade.add()
+                let set = try InertBrokerChannels.make(uid:uid)
+                let hook = lock.withLock { _inert = set; return _onInert }
+                hook?(set)
+                return set },
+            pause:{ _ in SerialClockPause(clock:clock) })
+    }
+    func arguments(_ command:String) -> [String] {
+        [command,"--manifest",fixture.directory.appendingPathComponent("appliance.json").path,"--release",release.path,
+         "--readback",readBack.path]
+    }
+    var invocation:BootstrapInvocation {
+        BootstrapInvocation(manifest:fixture.directory.appendingPathComponent("appliance.json").path,release:release.path,readback:readBack.path)
+    }
+    var receiptURL:URL { directory.appendingPathComponent("gate-receipt.json") }
+    var measurementURL:URL { directory.appendingPathComponent("measurement-record.json") }
+    func cli(_ command:String = "bootstrap-check") -> HostCLIResult { HostCLI.run(arguments(command),effects:effects) }
+    func written(_ url:URL) -> [String:Any]? {
+        (try? Data(contentsOf:url)).flatMap { try? JSONSerialization.jsonObject(with:$0) as? [String:Any] }
+    }
+    // The INIT the guest received, if any.
+    var initBody:SerialJSON? { guest.hostRecords.first { $0.kind == .hostInit }.flatMap { try? SerialJSON.parseCanonical($0.body) } }
+}
+// The bytes of any file under DIRECTORY that contain NEEDLE (raw), or its lowercase hex.
+private func directoryContains(_ directory:URL, bytes needle:Data) -> Bool {
+    let hex = Data(needle.map { String(format:"%02x",$0) }.joined().utf8)
+    let files = FileManager.default.enumerator(at:directory,includingPropertiesForKeys:nil)?.compactMap { $0 as? URL } ?? []
+    return files.contains { url in (try? Data(contentsOf:url)).map { $0.range(of:needle) != nil || $0.range(of:hex) != nil } ?? false }
+}
+
+extension BootstrapGateTests {
+    // The native CLI world, its scripted guest answering each CHALLENGE with a HANDOFF built from the INIT it received.
+    fileprivate func nativeCLIWorld(_ configure:(ScriptedSerialGuest,NativeCLIWorld) -> Void = { _,_ in }) throws -> NativeCLIWorld {
+        let world = try NativeCLIWorld(), originals = runtimeRows()
+        let guest = world.guest
+        guest.handoff = { [unowned guest, unowned world] challenge,sequence in
+            let body = try SerialJSON.parseCanonical(try #require(guest.hostRecords.first { $0.kind == .hostInit }?.body))
+            let binding = try #require(body["binding"])
+            guard case .object(let pins)? = body["programPins"] else { throw VMFailure.admissionUnavailable }
+            let run = HandoffRun(runID:try #require(binding["runId"]?.stringValue),manifestDigest:try #require(binding["manifestDigest"]?.stringValue),
+                                 configIdentity:try #require(binding["configIdentity"]?.stringValue),
+                                 expiresAt:try #require(binding["expiresAtMs"]?.integerValue),
+                                 capability:serialBytes(try #require(body["capabilityHex"]?.stringValue)))
+            return try self.compositionHandoff(run,originals:originals,sequence:sequence,epoch:1,generation:1,wall:100,monotonic:10,
+                challenge:challenge,rawKey:world.rawKeySequence == sequence,rolePolicyDigest:try #require(binding["rolePolicyDigest"]?.stringValue),
+                programPins:Dictionary(uniqueKeysWithValues:pins.compactMap { key,value in key.string.flatMap { k in value.stringValue.map { (k,$0) } } }),
+                mutate:nil)
+        }
+        configure(guest,world)
+        return world
+    }
+
+    // Brief (scan X21, X32): the entitlement is checked first. The test runner is unentitled, so its own check refuses with
+    // .entitlementMissing; and an injected probe that refuses stops the native start before any VZ object (or anything
+    // else: inputs, host block, inert channels, run configuration, VM) exists.
+    @Test func native_constructor_refuses_without_entitlement_before_any_vz_object() throws {
+        #expect(throws:VMFailure.entitlementMissing) { try VMHost.requireOwnEntitlement() }   // the test runner is unentitled
+        let world = try nativeCLIWorld()
+        world.effects.entitlement = { throw VMFailure.entitlementMissing }
+        #expect(throws:VMFailure.entitlementMissing) { _ = try VMHost.bootstrapCheck(invocation:world.invocation,effects:world.effects) }
+        #expect(world.factory.made.isEmpty && world.vm.starts == 0)
+        #expect(world.inertMade.value == 0 && world.hostReads.value == 0 && world.guest.hostRecords.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath:world.receiptURL.path))   // no identity, no receipt
+        #expect(world.cli().stderr == "entitlementMissing\n")
+        // Control: the same world with the probe passing reaches the factory and the VM.
+        let control = try nativeCLIWorld()
+        _ = control.cli()
+        #expect(control.factory.made.count == 1 && control.vm.starts == 1)
+    }
+
+    // Brief (S2-D9 A): the native start spawns no broker process: the run never asks its spawner for one.
+    @Test func native_start_spawns_no_broker_process() throws {
+        let world = try nativeCLIWorld(), spawner = world.spawner
+        let result = world.cli()
+        #expect(spawner.calls.isEmpty)
+        #expect(world.vm.starts == 1 && world.factory.made.count == 1 && result.status == 0)   // the native start ran
+    }
+
+    // Brief (contract S12; Task 15 concern 1; S2-R48, S2-R49, Q5): a QUALIFIED run prints exactly the verdict and the
+    // receipt's SHA-256 on stdout and exits 0; stderr names the receipt and the verifier it still needs. The receipt's
+    // identity and admission come from their bound sources; the capability appears in no output and no file.
+    @Test func cli_success_prints_verdict_and_receipt_digest_only() throws {
+        let world = try nativeCLIWorld()
+        let result = world.cli(), stdout = result.stdout, exitCode = result.status
+        let receiptBytes = (try? Data(contentsOf:world.receiptURL)) ?? Data()
+        let receiptSHA256 = applianceHash(receiptBytes)
+        #expect(stdout == "BOOTSTRAP_CONFINEMENT_QUALIFIED " + receiptSHA256 + "\n"); #expect(exitCode == 0)
+        #expect(result.stderr.contains("receipt " + world.receiptURL.path + "\n") && result.stderr.contains("appliance/verify_gate_receipt.py"))
+        let receipt = world.written(world.receiptURL), appliance = receipt?["appliance"] as? [String:Any]
+        let manifestBytes = try Data(contentsOf:world.fixture.directory.appendingPathComponent("appliance.json"))
+        #expect(receipt?["verdict"] as? String == "BOOTSTRAP_CONFINEMENT_QUALIFIED" && receipt?["failureCode"] is NSNull)
+        #expect(appliance?["manifestDigest"] as? String == applianceHash(manifestBytes))   // S2-R49: manifest.digest = the file's
+        #expect(appliance?["manifestDigest"] as? String == (try world.fixture.manifest().digest))
+        let coverage = URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("appliance/abi-coverage-v2.json")
+        #expect(appliance?["coverageDigest"] as? String == applianceHash(try Data(contentsOf:coverage)))   // Q5
+        let reference = ((world.fixture.object["policy"] as? [String:Any])?["bootstrapComposition"] as? [String:Any])?["referenceDigest"] as? String
+        #expect(appliance?["eventReferenceDigest"] as? String == reference)   // Q5
+        let outputs = (world.fixture.object["outputs"] as? [[String:Any]]) ?? []
+        for id in ["base","kernel","initramfs"] {
+            #expect(appliance?[id + "SHA256"] as? String == outputs.first { $0["id"] as? String == id }?["sha256"] as? String,"\(id)")
+        }
+        #expect(appliance?["buildRecordSHA256s"] as? [String] == NativeCLIWorld.buildRecords)
+        #expect((receipt?["repository"] as? [String:Any])?["commit"] as? String == NativeCLIWorld.commit)
+        let release = (try? Data(contentsOf:world.release)).flatMap { try? JSONSerialization.jsonObject(with:$0) as? [String:Any] }
+        #expect((receipt?["run"] as? [String:Any])?["runId"] as? String == (release?["candidateRelease"] as? [String:Any])?["runId"] as? String)
+        #expect((receipt?["run"] as? [String:Any])?["hostStartedAtMs"] as? Int == NativeCLIWorld.wallMs)
+        // S2-R48: the admission's digests and lostCount are the adopted HANDOFF's (the scripted guest's "e", "f" and 0).
+        let admission = receipt?["admission"] as? [String:Any]
+        #expect(admission?["probeEpochDigest"] as? String == String(repeating:"e",count:64))
+        #expect(admission?["fixtureInventoryDigest"] as? String == String(repeating:"f",count:64))
+        #expect(admission?["lostCount"] as? Int == 0 && admission?["eventCheckpointSequence"] as? Int == 1)
+        #expect(((receipt?["probes"] as? [String:Any])?["projection"] as? [Any])?.count == 12)
+        // The capability reached the guest in INIT only: not in stdout, stderr, the receipt or any file of the run.
+        let capability = try #require(world.initBody?["capabilityHex"]?.stringValue)
+        #expect(!stdout.contains(capability) && !result.stderr.contains(capability))
+        #expect(!directoryContains(world.directory,bytes:serialBytes(capability)) && !directoryContains(world.readBack,bytes:serialBytes(capability)))
+        #expect(world.initBody?["mode"]?.stringValue == "GATE" && world.vm.listenedPorts == [4050])
+        #expect(world.signals.installs == 1 && world.signals.removals == 1)
+    }
+
+    // Brief (contract S11): measure-boot runs the same start in MEASURE mode and never prints a verdict. Its record (every
+    // item UNAVAILABLE until Task 16) is written beside the release; no CHALLENGE is ever sent and no gate receipt exists.
+    @Test func measure_boot_never_prints_a_verdict() throws {
+        let world = try nativeCLIWorld()
+        let result = world.cli("measure-boot"), measureStdout = result.stdout
+        #expect(!measureStdout.contains("BOOTSTRAP_CONFINEMENT")); #expect(!result.stderr.contains("BOOTSTRAP_CONFINEMENT"))
+        let recordBytes = (try? Data(contentsOf:world.measurementURL)) ?? Data()
+        #expect(measureStdout == "MEASUREMENT_RECORD " + applianceHash(recordBytes) + "\n" && result.status == 0)
+        let record = world.written(world.measurementURL)
+        #expect(record?["kind"] as? String == "MEASUREMENT_RECORD" && record?["mode"] as? String == "MEASURE")
+        #expect((record?["items"] as? [[String:Any]])?.map { $0["status"] as? String } == Array(repeating:"UNAVAILABLE",count:28))
+        #expect(world.initBody?["mode"]?.stringValue == "MEASURE")
+        #expect(world.guest.hostKinds == [.hostInit,.stop])   // no CHALLENGE: no admission path
+        #expect(!FileManager.default.fileExists(atPath:world.receiptURL.path))
+        #expect(world.vm.starts == 1 && world.vm.guestWaits == [PostTerminalStop.boundMs])
+    }
+
+    // Brief: a synthetic release carries synthetic origins only, verifies, and its private key is never on disk.
+    @Test func synthetic_release_has_synthetic_origins_and_no_private_key_on_disk() throws {
+        let key = Curve25519.Signing.PrivateKey(), privateKeyRaw = key.rawRepresentation
+        let directory = try nativeEvidenceDirectory().appendingPathComponent("synthetic-" + UUID().uuidString)
+        let url = try? SyntheticRelease.generate(directory:directory,key:key,wallMs:NativeCLIWorld.wallMs)
+        let release = url.flatMap { try? NativeRelease.read($0) }
+        #expect(release?.origins == ["https://frontend.acceptance.invalid","https://backend.acceptance.invalid"])
+        #expect(!directoryContains(directory,bytes:privateKeyRaw))
+        #expect(release?.publicKey == key.publicKey.rawRepresentation)
+        // It verifies against its own expected release and key at its issue time, within its window, and not after it.
+        let verified = release.flatMap { r in try? ReleaseAuthority(expectedRelease:r.expectedRelease,publicKey:r.publicKey,
+            maxAgeMs:r.maxAgeMs,notBefore:r.notBefore,deadline:r.releaseDeadline) }
+        #expect(verified.map { authority in (try? ReceiptVerifier.verifyRelease(release!.candidateRelease,authority:authority,
+                                                                               atWallTime:NativeCLIWorld.wallMs)) != nil } == true)
+        #expect(release.map { $0.releaseDeadline - NativeCLIWorld.wallMs } == SyntheticRelease.validityMs)
+        // release.json is canonical with exactly its seven keys; a changed signature no longer verifies.
+        let document = url.flatMap { try? JSONSerialization.jsonObject(with:Data(contentsOf:$0)) as? [String:Any] }
+        #expect(Set(document?.keys.map { $0 } ?? []) == ["version","expectedRelease","candidateRelease","publicKey","maxAgeMs","notBefore","releaseDeadline"])
+        // The CLI command writes one into --out, which then exists once.
+        let out = try nativeEvidenceDirectory().appendingPathComponent("synthetic-cli-" + UUID().uuidString)
+        let made = HostCLI.run(["synthetic-release","--out",out.path],effects:.system)
+        #expect(made.status == 0 && made.stdout == "SYNTHETIC_RELEASE " + out.appendingPathComponent("release.json").path + "\n")
+        #expect((try? NativeRelease.read(out.appendingPathComponent("release.json")))?.origins == SyntheticRelease.origins)
+        #expect(HostCLI.run(["synthetic-release","--out",out.path],effects:.system).stderr == "RECEIPT_WRITE_DENIED\n")
+    }
+
+    // Contract S12, Review Focus 4: SIGINT or SIGTERM during the probe epoch stops the VM and writes a FAILED receipt.
+    @Test func sigint_during_probe_epoch_stops_vm_and_writes_failed_receipt() throws {
+        for signal in [SIGINT,SIGTERM] {
+            let world = try nativeCLIWorld { guest,world in
+                guest.mutateRequest = { number,request in if number == 21 { world.signals.fire(signal) }; return request }
+            }
+            let result = world.cli(), effects = world.vm
+            let receipt = world.written(world.receiptURL)
+            #expect(receipt?["verdict"] as? String == "BOOTSTRAP_CONFINEMENT_FAILED","\(signal)")
+            #expect(receipt?["failureCode"] as? String == "CANCELLED","\(signal)")
+            #expect(effects.stopped && effects.hostStops == 1 && effects.guestWaits.isEmpty,"\(signal)")   // no wait for the guest
+            #expect(result.status == 78 && result.stdout.isEmpty && result.stderr.hasPrefix("CANCELLED\n"),"\(signal)")
+            #expect(world.guest.hostKinds.filter { $0 == .challenge }.count == 1,"\(signal)")   // the probe epoch's only
+            #expect(world.guest.hostKinds.filter { $0 == .receiverReply }.count == 20,"\(signal)")   // it ended at request 21
+            #expect(world.signals.removals == 1,"\(signal)")
+        }
+    }
+
+    // S2-R42 (contract S13): the bounded guest stop runs on every terminal path, also where supervise never ran (an
+    // admission failure, a READY timeout), and the FAILED receipt is still written, its code on stderr, exit 78.
+    @Test func admission_failure_runs_the_bounded_guest_stop_and_writes_a_failed_receipt() throws {
+        let cases:[(String,String,(ScriptedSerialGuest,NativeCLIWorld) -> Void,String?)] = [
+            ("initial HANDOFF MAC'd with the raw capability","ADMISSION_UNAVAILABLE",{ _,world in world.rawKeySequence = 1 },"STOPPED"),
+            ("no READY","READY_TIMEOUT",{ guest,_ in guest.readyAfterMs = nil },nil),
+        ]
+        for (name,code,configure,terminal) in cases {
+            let world = try nativeCLIWorld(configure)
+            let result = world.cli()
+            let receipt = world.written(world.receiptURL), supervision = receipt?["supervision"] as? [String:Any]
+            #expect(receipt?["verdict"] as? String == "BOOTSTRAP_CONFINEMENT_FAILED" && receipt?["failureCode"] as? String == code,"\(name)")
+            #expect(world.vm.guestWaits == [PostTerminalStop.boundMs],"\(name)")   // PostTerminalStop.finish ran
+            #expect(supervision?["currentChecks"] as? Int == 0 && supervision?["terminalCode"] as? String == terminal,"\(name)")
+            #expect(result.status == 78 && result.stdout.isEmpty && result.stderr.hasPrefix(code + "\n"),"\(name)")
+            #expect(world.vm.stopped,"\(name)")
+        }
+    }
+
+    // S2-R42 (contract S8): a byte left unread in an inert channel at the run's stop fails the run.
+    @Test func unread_inert_channel_fails_the_run_at_stop() throws {
+        let world = try nativeCLIWorld { _,world in
+            world.onInert = { set in
+                let end = set.pipeDescriptors[1].write
+                _ = Data([0x42]).withUnsafeBytes { Darwin.write(end,$0.baseAddress,1) }
+            }
+        }
+        let result = world.cli()
+        let receipt = world.written(world.receiptURL)
+        #expect(receipt?["verdict"] as? String == "BOOTSTRAP_CONFINEMENT_FAILED" && receipt?["failureCode"] as? String == "INERT_CHANNEL_UNREAD")
+        #expect(world.inert?.unreadAtClose == 1 && world.inert?.retiredPipes == 34)
+        #expect(result.status == 78 && result.stderr.hasPrefix("INERT_CHANNEL_UNREAD\n"))
+        // Everything else held: the supervision completed.
+        #expect((receipt?["supervision"] as? [String:Any])?["verified"] as? Int == 15)
+    }
+
+    // S2-R44 (Task 13 re-review N1): on the drift path the supervisor waits for the port's stop, which another thread's
+    // latch is making, before the bounded guest stop begins: TERMINAL has been read when the guest stop starts.
+    @Test func supervisor_waits_for_the_drift_stop_before_the_bounded_guest_stop() throws {
+        let run = try BootstrapRunFixture(durationMs:60000).run, originals = runtimeRows()
+        let clock = SerialTestClock(monotonic:10,wall:100)
+        let guest = ScriptedSerialGuest(clock:clock) { challenge,sequence in
+            try self.compositionHandoff(run,originals:originals,sequence:sequence,challenge:challenge)
+        }
+        let port = try openedSerialPort(guest)
+        let composition = try OfflineVMHost.composeBootstrapV1(run:run,probe:port,lifecycle:port,
+            population:try BootstrapPopulationFixture(run).authority,
+            eventOwner:try OfflineVMHost.installBootstrapEvents(run:run,rolePolicyDigest:String(repeating:"d",count:64),
+                epoch:1,generation:1,sourceID:String(repeating:"a",count:32),lostCount:0),
+            clock:clock,originalRoleRuntime:originals,rolePolicyDigest:String(repeating:"d",count:64),epoch:1,generation:1,
+            probeEpochDigest:String(repeating:"e",count:64),fixtureInventoryDigest:String(repeating:"f",count:64),
+            proxyRuntimeID:String(repeating:"b",count:32),nonces:BootstrapCountingNonceFake())
+        let q = try OfflineVMHost.bootstrapCheck(run:run,composition:composition)
+        // A delivery after the probe epoch is drift: the drift thread's latch stops the port (STOP, then TERMINAL), and its
+        // TERMINAL read is held, as a slow guest's would be, until 300 ms after it began.
+        let entered = DispatchSemaphore(value:0), release = DispatchSemaphore(value:0)
+        guest.gateNextRead(entered:entered,release:release)
+        try #require(guest.receiver).handle(stream:PayloadStream(Data()))
+        try #require(entered.wait(timeout:.now() + 10) == .success)
+        DispatchQueue.global().asyncAfter(deadline:.now() + .milliseconds(300)) { release.signal() }
+        let stop = TerminalAtGuestStop(port:port)
+        let supervisor = BootstrapSupervisor(port:port,clock:clock,pause:SerialClockPause(clock:clock),guest:stop)
+        #expect(throws:(any Error).self) { _ = try supervisor.supervise(qualification:q) }
+        #expect(stop.terminalAtFirstWait?.code == "STOPPED")   // TERMINAL was read before the guest stop began
+        #expect(supervisor.outcome?.terminal?.code == "STOPPED" && supervisor.outcome?.currentChecks == 0)
+        #expect(port.failure == .receiverForbidden)
+    }
+
+    // S2-R40 (contract S8): the port-4050 accept is attributed synchronously, inside the delegate, and its read runs off
+    // the delegate's queue; an accept outside the positive window is refused there.
+    @Test func port_4050_attributes_in_the_delegate_and_reads_off_its_queue() throws {
+        final class GatedStream: ReceiverStream, @unchecked Sendable {
+            let payload:Data, reading = DispatchSemaphore(value:0), release = DispatchSemaphore(value:0)
+            let key:DispatchSpecificKey<Int>, lock = NSLock(); var onReadQueue:Bool?, closed = 0
+            init(_ payload:Data, key:DispatchSpecificKey<Int>) { self.payload = payload; self.key = key }
+            func read(max:Int, deadline:ContinuousClock.Instant) throws -> Data {
+                lock.withLock { onReadQueue = DispatchQueue.getSpecific(key:key) == 7 }
+                reading.signal(); release.wait()
+                return payload.prefix(max)
+            }
+            func close() { lock.withLock { closed += 1 } }
+        }
+        let key = DispatchSpecificKey<Int>(), readQueue = DispatchQueue(label:"test.port4050.read")
+        readQueue.setSpecific(key:key,value:7)
+        let receiver = Port4050Receiver(), window = try ReceiverWindow(nonce:Data(repeating:3,count:16),positive:true)
+        try receiver.open(window:window)
+        let stream = GatedStream(receiverPayload(window.nonce),key:key)
+        // The delegate returns at once, the accept already counted, while the read waits on the read queue.
+        let accepted = onAnotherThread(within:2) { Port4050Wiring.accept(stream:stream,receiver:receiver,readQueue:readQueue) }
+        #expect(accepted == true)
+        #expect(receiver.acceptsTotal == 1 && receiver.positiveAccepts == 0)
+        #expect(stream.reading.wait(timeout:.now() + 2) == .success)
+        #expect(stream.lock.withLock { stream.onReadQueue } == true)
+        stream.release.signal()
+        #expect((try? receiver.close(window)) == 1)
+        #expect(receiver.positiveAccepts == 1 && receiver.healthy && stream.lock.withLock { stream.closed } == 1)
+        // Outside any window: refused in the delegate, counted outside, closed unread, forbidden.
+        let outside = PayloadStream(receiverPayload(window.nonce))
+        #expect(!Port4050Wiring.accept(stream:outside,receiver:receiver,readQueue:readQueue))
+        #expect(receiver.acceptsOutsideWindows == 1 && outside.closed == 1 && outside.requested.isEmpty && !receiver.healthy)
+    }
+
+    // The VZ connection's stream: reads within the deadline, end of file as empty data, a late read throws, close once.
+    @Test func descriptor_stream_reads_within_its_deadline_and_closes_once() throws {
+        var ends:[Int32] = [-1,-1]
+        try #require(socketpair(AF_UNIX,SOCK_STREAM,0,&ends) == 0)
+        defer { Darwin.close(ends[1]) }
+        let closes = NativeCallCount(), peer = ends[1], own = ends[0]
+        let stream = DescriptorReceiverStream(fileDescriptor:own,close:{ closes.add(); Darwin.close(own) })
+        let payload = Data("BC1".utf8) + Data(repeating:9,count:16)
+        _ = payload.withUnsafeBytes { Darwin.write(peer,$0.baseAddress,$0.count) }
+        #expect((try? stream.read(max:19,deadline:.now + .seconds(2))) == payload)
+        #expect(throws:(any Error).self) { _ = try stream.read(max:19,deadline:.now + .milliseconds(100)) }
+        Darwin.shutdown(peer,SHUT_WR)
+        #expect((try? stream.read(max:19,deadline:.now + .seconds(2))) == Data())
+        stream.close(); stream.close()
+        #expect(closes.value == 1)
+        #expect(throws:(any Error).self) { _ = try stream.read(max:19,deadline:.now + .seconds(1)) }
+    }
+
+    // Contract S12, Review Focus 4: the production signal handlers ignore SIGINT and SIGTERM while installed, deliver each to
+    // the run, and restore the previous actions when removed.
+    @Test func production_signals_reach_the_run_and_are_restored() throws {
+        // A disposition as a number: 0 is SIG_DFL, 1 is SIG_IGN.
+        func action(_ number:Int32) -> Int { var old = sigaction(); sigaction(number,nil,&old); return unsafeBitCast(old.__sigaction_u.__sa_handler,to:Int.self) }
+        final class Seen: @unchecked Sendable { let lock = NSLock(); var numbers:[Int32] = [] }
+        let before = SystemRunSignals.handled.map(action), seen = Seen()
+        let installation = SystemRunSignals().install { number in seen.lock.withLock { seen.numbers.append(number) } }
+        let ignored = SystemRunSignals.handled.allSatisfy { action($0) == unsafeBitCast(SIG_IGN,to:Int.self) }
+        #expect(ignored)
+        if ignored {   // only an ignored signal is safe to send to the test process
+            for number in SystemRunSignals.handled { kill(getpid(),number) }
+            let end = Date(timeIntervalSinceNow:5)
+            while seen.lock.withLock({ seen.numbers.count }) < 2 && Date() < end { Thread.sleep(forTimeInterval:0.01) }
+        }
+        installation.remove()
+        #expect(Set(seen.lock.withLock { seen.numbers }) == Set(SystemRunSignals.handled))
+        #expect(SystemRunSignals.handled.map(action) == before)
+    }
+
+    // Contract S9, S12: the receipt's host block is this process's own: its macOS build, executable digest, code directory
+    // hash and entitlement keys. The test runner is not the signed launcher, so its block is never valid.
+    @Test func host_identity_reads_this_process_signature() throws {
+        let host = try NativeHostIdentity.current()
+        let shaped = GateReceiptHost(osBuild:host.osBuild,launcherSHA256:host.launcherSHA256,launcherCDHash:host.launcherCDHash,
+                                     entitlements:GateReceiptHost.entitlements)
+        #expect(shaped.valid)   // a macOS build, 64 and 40 lowercase hex
+        #expect(host.entitlements != GateReceiptHost.entitlements && !host.valid)
+    }
+
+    // Scan X32: exactly the three absolute inputs for bootstrap-check and measure-boot, and --out for synthetic-release; any
+    // other shape is usage. A failure before the run's identity prints its code and writes nothing.
+    @Test func cli_takes_exactly_its_absolute_inputs() throws {
+        let good = ["--manifest","/m/appliance.json","--release","/r/release.json","--readback","/b"]
+        #expect(try HostDispatch.measureInvocation(["measure-boot"] + good) == BootstrapInvocation(manifest:"/m/appliance.json",
+                                                                                               release:"/r/release.json",readback:"/b"))
+        #expect(try HostDispatch.parse(["measure-boot"] + good) == .measureBoot)
+        #expect(try HostDispatch.syntheticReleaseDirectory(["synthetic-release","--out","/r"]) == "/r")
+        #expect(try HostDispatch.parse(["synthetic-release","--out","/r"]) == .syntheticRelease)
+        #expect(try HostDispatch.bootstrapInvocation(["bootstrap-check"]) == nil && HostDispatch.parse(["bootstrap-check"]) == .bootstrapCheck)
+        let shapes:[[String]] = [
+            ["bootstrap-check"] + good.dropLast(2), ["bootstrap-check"] + good + ["--extra"], ["measure-boot"],
+            ["bootstrap-check","--release","/r","--manifest","/m","--readback","/b"], ["measure-boot"] + good.dropLast() + ["b"],
+            ["synthetic-release"], ["synthetic-release","--out","r"], ["synthetic-release","--out","/r","--force"],
+        ]
+        for shape in shapes {
+            #expect(throws:VMFailure.usage,"\(shape)") { _ = try HostDispatch.parse(shape) }
+            #expect(HostCLI.run(shape,effects:.system) == HostCLIResult(stdout:"",stderr:"usage\n",status:78),"\(shape)")
+        }
+        let world = try nativeCLIWorld()
+        var missing = world.arguments("bootstrap-check"); missing[2] = world.directory.appendingPathComponent("absent.json").path
+        #expect(HostCLI.run(missing,effects:world.effects) == HostCLIResult(stdout:"",stderr:"INVALID_MANIFEST\n",status:78))
+        #expect(world.factory.made.isEmpty && !FileManager.default.fileExists(atPath:world.receiptURL.path))
+        // A release in a transient directory (the per-user system temporary area macOS purges) has nowhere durable for its
+        // receipt: refused before any VM (contract S12 evidence rules).
+        var buffer = [CChar](repeating:0,count:Int(PATH_MAX))
+        let userTemp = confstr(_CS_DARWIN_USER_TEMP_DIR,&buffer,buffer.count) > 0
+            ? String(decoding:buffer.prefix { $0 != 0 }.map { UInt8(bitPattern:$0) },as:UTF8.self) : "/private/var/folders/"
+        let transient = URL(fileURLWithPath:userTemp).appendingPathComponent("native-release-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at:transient,withIntermediateDirectories:true)
+        defer { try? FileManager.default.removeItem(at:transient) }
+        try Data(contentsOf:world.release).write(to:transient.appendingPathComponent("release.json"))
+        var elsewhere = world.arguments("bootstrap-check"); elsewhere[4] = transient.appendingPathComponent("release.json").path
+        #expect(HostCLI.run(elsewhere,effects:world.effects) == HostCLIResult(stdout:"",stderr:"RECEIPT_WRITE_DENIED\n",status:78))
+        #expect(world.factory.made.isEmpty && !FileManager.default.fileExists(atPath:transient.appendingPathComponent("gate-receipt.json").path))
+        // One run per release: a second run with the same release is refused before any VM.
+        _ = world.cli()
+        let again = try nativeCLIWorld()
+        again.effects.factory = world.factory
+        #expect(HostCLI.run(world.arguments("bootstrap-check"),effects:again.effects).stderr == "RECEIPT_WRITE_DENIED\n")
+        #expect(world.factory.made.count == 1)
     }
 }

@@ -310,16 +310,25 @@ struct GateReceipt: Sendable {
     // the tests' own TMPDIR lies under the evidence root.
     static let transientDirectories = ["/private/tmp","/private/var/folders"]
 
-    // Writes the receipt as a new file at URL: an absolute path outside the transient directories, created exclusively
-    // and never through a link, then synced with its directory. A failed write or sync removes the partial file, so the
-    // path stays free and nothing truncated is left behind (review M4).
-    func write(to url:URL) throws {
+    // URL's existing parent directory, resolved, when it may hold a run record: outside the transient directories. Task 14b's
+    // CLI checks this before any VM, so a run always has somewhere to write its receipt.
+    static func durableDirectory(of url:URL) throws -> String {
         guard url.isFileURL, url.path.hasPrefix("/"), !url.lastPathComponent.isEmpty,
               let resolved = realpath(url.deletingLastPathComponent().path,nil) else { throw GateReceiptFailure.write }
         let directory = String(cString:resolved)
         free(resolved)
-        guard !Self.transientDirectories.contains(where:{ directory == $0 || directory.hasPrefix($0 + "/") })
+        guard !transientDirectories.contains(where:{ directory == $0 || directory.hasPrefix($0 + "/") })
               else { throw GateReceiptFailure.write }
+        return directory
+    }
+
+    // Writes the receipt as a new file at URL: an absolute path outside the transient directories, created exclusively
+    // and never through a link, then synced with its directory. A failed write or sync removes the partial file, so the
+    // path stays free and nothing truncated is left behind (review M4).
+    func write(to url:URL) throws { try Self.writeDurable(bytes,to:url) }
+    // The same rule for any run record (Stage 2 Task 14b: the measurement record and the synthetic release use it too).
+    static func writeDurable(_ bytes:Data, to url:URL) throws {
+        let directory = try durableDirectory(of:url)
         let path = directory + "/" + url.lastPathComponent
         let fd = open(path,O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,0o600)
         guard fd >= 0 else { throw GateReceiptFailure.write }

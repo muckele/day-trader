@@ -700,8 +700,27 @@ enum BootstrapHandoff {
             try validateRoleRuntimeV1(retained,originals:retained,generation:1)
             return NativeBootstrapAdoption(expectation:BootstrapCompositionExpectation(rolePolicyDigest:rolePolicyDigest,
                 epoch:epoch,generation:1,probeEpochDigest:probeEpoch,fixtureInventoryDigest:fixture,eventSourceID:source,
-                proxyRuntimeID:proxy,originalRoleRuntime:retained,profile:.networklessV1),lostCount:lostCount)
+                proxyRuntimeID:proxy,originalRoleRuntime:retained,profile:.networklessV1),lostCount:lostCount,
+                projection:projectionRows(payload["probes"]))
         } catch { throw VMFailure.admissionUnavailable }
+    }
+    // Stage 2 Task 14b (ruling S2-R48): the HANDOFF's 12 projection rows as the receipt carries them, or nil when they are
+    // not 12 well-typed rows. Read only; verify(…)'s validateProbes is still the admission's check, and the receipt writer
+    // records the rows only when GateProjectionRow.admitted holds.
+    private static func projectionRows(_ value:Any?) -> [GateProjectionRow]? {
+        guard let rows = value as? [[String:Any]], rows.count == BootstrapProbeID.allCases.count else { return nil }
+        var result:[GateProjectionRow] = []
+        for row in rows {
+            guard let identifier = row["identifier"] as? String, let outcome = row["outcome"] as? String,
+                  let basis = row["receiverBasis"] as? String, let attempted = row["attempted"] as? NSNumber,
+                  CFGetTypeID(attempted) == CFBooleanGetTypeID() else { return nil }
+            let count:Int?
+            if row["ownedReceiverCount"] is NSNull { count = nil }
+            else { guard let number = integer(row["ownedReceiverCount"],0,1) else { return nil }; count = number }
+            result.append(GateProjectionRow(identifier:identifier,attempted:attempted.boolValue,outcome:outcome,
+                                            ownedReceiverCount:count,receiverBasis:basis))
+        }
+        return result
     }
     static func verify(data:Data,expectedRunID:String,manifestIdentity:String,configIdentity:String,expiresAt:Int,capability:Data,executables:BootstrapExecutableAuthority,composition:BootstrapCompositionExpectation? = nil,challenge:BootstrapChallenge?) throws -> AdmissionProof {
         do {
@@ -877,11 +896,14 @@ public final class BootstrapQualification: BootstrapCleanupOwner, @unchecked Sen
     private var unresolvedRoles:[any BootstrapActivationTransaction] = []
     private var unresolvedLifecycles:[any BootstrapOwnedLifecycle] = []
     private var unresolvedQualifications:[any BootstrapCleanupOwner] = []
+    // Stage 2 Task 14b (ruling S2-R48): the admission's own proof, the initial HANDOFF's, as admitted; read-only, no
+    // recheck (the receipt's admission fields come from here; later current checks never change it).
+    let admittedProof:AdmissionProof
     fileprivate init(run:RunConfiguration,authority:RunAuthority,clock:any BrokerClock,probe:any BootstrapProbePort,
          executables:BootstrapExecutableAuthority,proof:AdmissionProof,lastClock:ClockSample,
          composition:(any BootstrapAdmissionComposition)? = nil,cleanupBudget:BootstrapCleanupBudget? = nil) {
         self.run=run; self.authority=authority; self.clock=clock; self.probe=probe
-        self.proof=proof; self.lastClock=lastClock
+        self.proof=proof; self.admittedProof=proof; self.lastClock=lastClock
         self.executables=executables
         self.composition=composition
         self.cleanupBudget=cleanupBudget ?? BootstrapCleanupBudget(clock:clock)
@@ -1276,8 +1298,11 @@ extension BootstrapCompositionV1: BootstrapAdmissionComposition {
 // - a v1 composition never admits natively (scan X26): requireNativeComposition() is composeBootstrap's first check and
 //   the native inventory's second (after the members' origin); the shared requireComposition() is unchanged.
 
-// The adopted expectation and the admitted HANDOFF's checkpoint lostCount (S2-R48: the receipt takes both from here).
-struct NativeBootstrapAdoption: @unchecked Sendable { let expectation:BootstrapCompositionExpectation, lostCount:Int }
+// The adopted expectation and the admitted HANDOFF's checkpoint lostCount (S2-R48: the receipt takes both from here), and
+// (Stage 2 Task 14b) that HANDOFF's 12 projection rows, for the receipt's probes.projection.
+struct NativeBootstrapAdoption: @unchecked Sendable {
+    let expectation:BootstrapCompositionExpectation, lostCount:Int, projection:[GateProjectionRow]?
+}
 
 // The host's record of the guest event owner's checkpoints: one capture at a time, each admitted HANDOFF's checkpoint
 // above the last; stopped at the run's terminal decision (latch). The event owner itself runs in the guest.
@@ -1332,14 +1357,7 @@ final class NativeBootstrapPopulationAuthority: @unchecked Sendable {
 }
 
 final class NativeBootstrapComposition: BootstrapProbePort, @unchecked Sendable {
-    // The CLI's two signed-input locations (moved here unchanged; Task 14b's CLI replaces this selector).
-    struct Selection: Sendable { let manifestPath:String, releasePath:String }
-    static func select(manifestPath:String,releasePath:String,platform:String,machine:String) throws -> Selection {
-        guard platform == "darwin", machine == "arm64", !manifestPath.isEmpty, !releasePath.isEmpty,
-              manifestPath.utf8.count <= 4096, releasePath.utf8.count <= 4096,
-              manifestPath.first == "/", releasePath.first == "/" else { throw VMFailure.admissionUnavailable }
-        return Selection(manifestPath:manifestPath,releasePath:releasePath)
-    }
+    // (Stage 2 Task 14b: the CLI's input selection is HostDispatch.bootstrapInvocation and NativeRunInputs.)
     // The host-fixed epoch (S2-R51 Q3): each run has a fresh runId and capability.
     static let epoch = 1
     // The host-fixed rolePolicyDigest (S2-R51 Q3): the manifest's rolePolicy component SHA-256. INIT and the expectation
@@ -1415,8 +1433,8 @@ extension NativeBootstrapComposition: BootstrapAdmissionComposition {
     }
 }
 
-// Internal native entries; Task 14b's VMHost.bootstrapCheck(invocation:) calls them after starting the VM and opening
-// the port with BootstrapInit.build(run:…).
+// Internal native entries. Task 14b's native run (NativeGateRun, NativeRun.swift) qualifies the population and composes
+// before the VM starts, then opens the port with BootstrapInit.build(run:…) and calls bootstrapCheck (contract S7, S14).
 enum NativeVMHost {
     static func qualifyBootstrapPopulation(run:RunConfiguration,members:ValidatedExecutableMembers,readBack:URL) throws -> NativeBootstrapPopulationAuthority {
         try NativeBootstrapPopulationAuthority.qualify(run:run,members:members,readBack:readBack)
@@ -1455,13 +1473,8 @@ public enum VMHost {
         guard composition.matches(run) else { throw VMFailure.admissionUnavailable }
         throw VMFailure.admissionUnavailable
     }
-    // The CLI may parse only these two explicit signed-input locations. Until a
-    // future signed/native constructor produces RunConfiguration plus the fixed
-    // probe/lifecycle ports above, even a well-formed invocation remains closed.
-    public static func bootstrapCheck(invocation:BootstrapInvocation) throws -> BootstrapQualification {
-        guard invocation.manifest.first == "/", invocation.release.first == "/" else { throw VMFailure.usage }
-        throw VMFailure.admissionUnavailable
-    }
+    // Stage 2 Task 14b: the CLI's native entries, bootstrapCheck(invocation:effects:) and measureBoot(invocation:effects:),
+    // are in NativeRun.swift.
 }
 enum OfflineVMHost {
     static func qualifyBootstrapPopulation(run:RunConfiguration,
@@ -1794,35 +1807,52 @@ public final class VMHandle: @unchecked Sendable {
     public func channelLost() async { abort(.terminal); _ = await stop(deadline:cleanupDeadline()) }
 }
 
-public struct BootstrapInvocation: Equatable, Sendable { public let manifest:String, release:String }
-public enum HostCommand: Equatable, Sendable { case validateAppliance(manifest:String, expected:String, base:String, kernel:String, initramfs:String), bootstrapCheck, qualify, runSynthetic }
+// Stage 2 Task 14b (contract S12; scan X32): the three absolute input locations of bootstrap-check and measure-boot.
+public struct BootstrapInvocation: Equatable, Sendable { public let manifest:String, release:String, readback:String }
+public enum HostCommand: Equatable, Sendable { case validateAppliance(manifest:String, expected:String, base:String, kernel:String, initramfs:String), bootstrapCheck, measureBoot, syntheticRelease, qualify, runSynthetic }
 public enum HostDispatch {
+    // Stage 2 Task 14b (scan X32): `bootstrap-check --manifest <abs> --release <abs> --readback <abs>` exactly. The bare
+    // `bootstrap-check` stays the closed HostCommand.bootstrapCheck; any other bootstrap-check shape (the old five-argument
+    // one included) is usage.
     public static func bootstrapInvocation(_ args:[String]) throws -> BootstrapInvocation? {
-        guard args.first == "bootstrap-check" else { return nil }
-        guard args.count == 5, [args[1],args[3]] == ["--manifest","--release"],
-              !args[2].isEmpty, !args[4].isEmpty else {
-            if args == ["bootstrap-check"] { return nil }
-            throw VMFailure.usage
-        }
-        return BootstrapInvocation(manifest:args[2],release:args[4])
+        guard args.first == "bootstrap-check", args != ["bootstrap-check"] else { return nil }
+        return try invocation(args)
+    }
+    // `measure-boot --manifest <abs> --release <abs> --readback <abs>` exactly (contract S11); any other shape is usage.
+    public static func measureInvocation(_ args:[String]) throws -> BootstrapInvocation? {
+        guard args.first == "measure-boot" else { return nil }
+        return try invocation(args)
+    }
+    // `synthetic-release --out <abs>` exactly; any other shape is usage.
+    public static func syntheticReleaseDirectory(_ args:[String]) throws -> String? {
+        guard args.first == "synthetic-release" else { return nil }
+        guard args.count == 3, args[1] == "--out", absolute(args[2]) else { throw VMFailure.usage }
+        return args[2]
+    }
+    private static func absolute(_ path:String) -> Bool { path.first == "/" && path.utf8.count <= 4096 && !path.utf8.contains(0) }
+    private static func invocation(_ args:[String]) throws -> BootstrapInvocation {
+        guard args.count == 7, [args[1],args[3],args[5]] == ["--manifest","--release","--readback"],
+              absolute(args[2]), absolute(args[4]), absolute(args[6]) else { throw VMFailure.usage }
+        return BootstrapInvocation(manifest:args[2],release:args[4],readback:args[6])
     }
     public static func parse(_ args:[String]) throws -> HostCommand {
         if args == ["bootstrap-check"] { return .bootstrapCheck }
-        if args.count == 5, args[0] == "bootstrap-check",
-           [args[1],args[3]] == ["--manifest","--release"],
-           !args[2].isEmpty, !args[4].isEmpty { return .bootstrapCheck }
+        if args.first == "bootstrap-check" { _ = try invocation(args); return .bootstrapCheck }
+        if args.first == "measure-boot" { _ = try invocation(args); return .measureBoot }
+        if args.first == "synthetic-release" { _ = try syntheticReleaseDirectory(args); return .syntheticRelease }
         if args == ["qualify"] { return .qualify }
         if args == ["run-synthetic"] { return .runSynthetic }
         guard args.count == 11, args[0] == "validate-appliance", [args[1],args[3],args[5],args[7],args[9]] == ["--manifest","--expected-digest","--base","--kernel","--initramfs"], [2,4,6,8,10].allSatisfy({ !args[$0].isEmpty }) else { throw VMFailure.usage }
         return .validateAppliance(manifest:args[2],expected:args[4],base:args[6],kernel:args[8],initramfs:args[10])
     }
+    // The native commands run through HostCLI (their invocations above), never through execute.
     public static func execute(_ command:HostCommand,validate:(String,String,String,String,String) throws -> [ApplianceFailure]) throws -> [ApplianceFailure] {
         switch command {
         case let .validateAppliance(manifest,expected,base,kernel,initramfs):
             let result = try validate(manifest,expected,base,kernel,initramfs)
             // Even an incorrectly permissive injected validator cannot qualify runtime.
             return result + [.signingUnavailable,.qualificationUnavailable].filter { !result.contains($0) }
-        case .bootstrapCheck,.qualify,.runSynthetic: throw VMFailure.unavailable
+        case .bootstrapCheck,.measureBoot,.syntheticRelease,.qualify,.runSynthetic: throw VMFailure.unavailable
         }
     }
 }

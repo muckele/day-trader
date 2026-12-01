@@ -538,26 +538,31 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
       - the inventory from `receiver-catalogue.json`;
       - the native population's seven pins.
 
-      Task 14a's native composition tests make exactly this call (`BootstrapGateTests` `nativeRun`).
-    - **The private serial pipes' ownership** (ruling S2-R53 M2; `VMConfiguration.swift`). For Task 14b:
+      Task 14a's native composition tests make exactly this call (`BootstrapGateTests` `nativeRun`). Task 14b's call site is `NativeRunParts.initial` (`NativeRun.swift`), which both `bootstrap-check` (mode `GATE`) and `measure-boot` (mode `MEASURE`) use, right before `open(initial:)`.
+    - **The private serial pipes' ownership** (ruling S2-R53 M2; `VMConfiguration.swift`; Task 14b, ruling S2-R55):
       - Only `PrivateSerialPipes` closes the four pipe ends, in `close()` or when it is released.
       - VZ's two `FileHandle`s are `closeOnDealloc:false`, and the host ends are lent, never handed over.
-      - The `VMRunConfiguration` that owns the pipes must outlive any VM built from its `configuration`.
+      - The `VMRunConfiguration` that owns the pipes must outlive any VM built from its `configuration`. The production VM (`VZNativeVirtualMachine`) holds it for as long as it exists.
       - The host's serial IO comes from `VMRunConfiguration.serialIO()`, a `PipeSerialIO` that holds the pipes open for as long as it exists. Nothing else closes or wraps the raw ends.
-    - **The host's hash budget per guest wait** (ruling S2-R52). Each recheck point hashes each artifact at most once. No recheck point was removed: admission's points and `resample`'s before-issue and after-arrival points all stay (P15).
-      - **Points per gap.** Counted per guest wait of 10000 ms (above), as `native_rechecks_hash_each_artifact_once_per_point` pins them:
-        - INIT to the initial CHALLENGE: 4 full hashes of each of the base, kernel and initramfs, and 3 of each read-back program and of its member bytes. The points are `composeBootstrap`, admission's entry, `RunAuthority`'s (appliance only) and admission's pre-challenge recheck.
-        - The initial HANDOFF to the first current CHALLENGE: 4 of each. The points are admission's after-arrival, final and current-proof rechecks, then the first check's before-issue recheck.
+      - `serialIO()` is one use: a run configuration gives out one IO, ever, and a second call is a descriptor failure.
+      - While that IO exists, the pipes lend it their host ends, and `close()` refuses: it closes nothing and returns false. The IO returns the loan when it is released, and only then can the pipes close. So the IO's descriptors are never closed under it.
+      - The native run wraps the IO in `CancellableSerialIO` (a signal makes every later call fail as a broken pipe); the wrapper never touches the raw ends.
+    - **The host's hash budget per guest wait** (ruling S2-R52; corrected by ruling S2-R55). Each recheck point hashes each artifact at most once. No recheck point was removed: admission's points and `resample`'s before-issue and after-arrival points all stay (P15).
+      - **Compose before INIT** (Task 14b, ruling S2-R55). The native run calls `composeBootstrap` before the VM starts, and so before INIT; its recheck falls in no guest wait.
+      - **Points per gap.** Counted per guest wait of 10000 ms (above), as `native_rechecks_hash_each_artifact_once_per_point` pins them, from INIT's arrival at the guest:
+        - INIT to the initial CHALLENGE: 3 full hashes of each of the base, kernel and initramfs, and 2 of each read-back program and of its member bytes. The points are admission's entry, `RunAuthority`'s (appliance only) and admission's pre-challenge recheck.
+        - The initial HANDOFF to the first current CHALLENGE: 4 of each. The points are admission's after-arrival, final and current-proof rechecks, then the first check's before-issue recheck. This is the worst gap.
         - Between consecutive current CHALLENGEs: 2 of each, the after-arrival and the next before-issue recheck.
-        - One native admission as a whole is 7 and 6; each current check is 2.
+        - One native admission as a whole is 6 and 5 (the composition's own recheck lies before INIT); each current check is 2.
       - **Size and throughput assumption.**
         - The base is at most 2 GiB and the seven programs at most 0.5 GB, hashed twice per point: once from the file, once in memory.
         - CryptoKit SHA-256 measured 3.0 GB/s in memory on this host (Apple M3 Pro; `$RM_EVIDENCE/task-14a/hash-throughput`). Page-cache reads are assumed to keep at least 1.5 GB/s, read in up to 1 MiB chunks.
-        - The worst gap, the first (about 4 × 2.15 GB + 3 × 2 × 0.5 GB ≈ 11.6 GB), then costs about 3.9 s at the measured rate and about 7.7 s at the assumed floor, under the guest's 10000 ms wait.
-        - Task 14b can shorten that gap by calling `composeBootstrap` before INIT (the port exists before `open`), which leaves 3 points in it.
+        - **The worst gap** is the initial HANDOFF to the first current CHALLENGE: about 4 × 2.15 GB + 4 × 2 × 0.5 GB ≈ 12.6 GB. It costs about 4.2 s at the measured rate and about 8.4 s at the assumed floor. That is under the guest's 10000 ms wait, but above the 8000 ms owner-stop line below.
+        - **So the owner stop is already predicted.** At the assumed floor, a 2 GiB base alone predicts the Phase 3 owner stop. The Phase 3 measurement decides whether it happens.
+        - The INIT gap, with the composition before INIT, is about 3 × 2.15 GB + 2 × 2 × 0.5 GB ≈ 8.5 GB: about 2.8 s measured and about 5.6 s at the floor.
       - **Phase 3 measures it.** Task 21's measurement boots record the host's hash time per gap from the host's own log, beside the measurement record; it is not a receipt field and not one of M01–M28. A gap over 8000 ms is an owner stop: an S2-R6 amendment, for example an identity-only base check between full hashes, never a silently dropped point.
   - **Cost if wrong:** a later framing clash with the Stage 4 credential frame costs one revision (one or two days).
-- **Owning task:** Task 12 (guest side), Task 12b (the PROXY child's admission and the final `proxyPolicy`), Task 13 (host side), Task 14a (the INIT input sidecars; rulings S2-R46, S2-R50, S2-R51).
+- **Owning task:** Task 12 (guest side), Task 12b (the PROXY child's admission and the final `proxyPolicy`), Task 13 (host side), Task 14a (the INIT input sidecars; rulings S2-R46, S2-R50, S2-R51), Task 14b (the INIT call site, the compose order and the serial IO's loan; ruling S2-R55).
 
 ## S8. Port 4050 and the inert broker channels
 
@@ -600,12 +605,22 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
   - **As implemented by Task 14a** (ruling S2-R44, Task 13 re-review N2; `VsockReceiver.swift`). Offline evidence only.
     - **Ownership.** An attribution records the receiver that made it. Another receiver's `read(_:)` refuses it: it reads, counts and closes nothing of it, and turns forbidden itself. A run has one receiver, so a foreign attribution is a wiring fault, and failing closed is right.
     - **Never-read attributions.** At `close`'s 2000 ms timeout, an attribution never handed to a reader is taken back. The receiver closes its stream, and it is no longer in flight. A later read of it does nothing. Reads already under way finish as before and are never counted.
-    - **Still Task 14b's:** the VZ wiring (attribute in the delegate, read off the VZ queue) and the `unreadAtClose == 0` enforcement at stop (S2-R42). N1 (S2-R44) is also 14b's, in `BootstrapSupervisor.swift`.
+    - **Left to Task 14b then:** the VZ wiring (attribute in the delegate, read off the VZ queue) and the `unreadAtClose == 0` enforcement at stop (S2-R42). N1 (S2-R44) is also 14b's, in `BootstrapSupervisor.swift`.
     - **`FIONREAD` is Darwin's, not a Linux value:** `_IOR('f', 127, int)` (`sys/filio.h`) = `0x4004667f`. Swift does not import the macro, so the value is derived from the SDK's `sys/ioccom.h` definitions, and a test reads both headers from the selected Command Line Tools SDK and recomputes it. It does not go through ABI-PIPELINE.
+  - **As implemented by Task 14b** (rulings S2-R40, S2-R42, S2-R50; `NativeHost.swift`, `NativeRun.swift`). Offline evidence only: every VM in the tests is a fake behind the VM-factory seam.
+    - **The listener.** The production VM sets one `VZVirtioSocketListener` on the VM's socket device for the plan's port 4050 before the VM starts. Its delegate (`Port4050Listener`) runs on the VM's private serial queue.
+      - It attributes each accept there, synchronously (`Port4050Wiring.accept`, which calls `accept(stream:)`).
+      - It then queues the read on a separate read queue, never the VM's.
+      - An accept outside the positive window is refused there (the delegate returns NO); the receiver has already counted it, closed it and turned forbidden.
+      - The stream is the connection's descriptor (`DescriptorReceiverStream`): each read polls until its deadline, at most 19 bytes. Closing it closes the connection, once.
+    - **The VZ ordering (S2-R40) stays an inference.** `VZVirtioSocketListener.h` returns the connection decision from the delegate, so the connection is established only after it returns YES. Neither header says when the guest's `connect()` completes relative to that. M27 observes it.
+    - **The inert set enters the channel set as specified above.** The inert set is made first, so the run's own serial pipes land above fd 35. The two VM-side serial ends become `.serialInput` and `.serialOutput` owners whose disposal closes nothing (the pipes are `PrivateSerialPipes'`, S7). `validate()` is unchanged and runs before the VM exists.
+    - **`unreadAtClose == 0` is enforced at the run's stop.** After the VM's stop, the channel set is closed. A non-zero `unreadAtClose` fails the run with the code `INERT_CHANNEL_UNREAD`, unless the run already had its own failure.
+    - **No broker.** The native run holds a broker spawner only so that a spawn would be seen (a test requires none). The production spawner refuses, and nothing calls it. `EgressBroker.swift` is unchanged.
   - **Moved to Stage 4:** the vsock relay and the P40 launcher lane obligations. Stage 4 will need option C's receiver-then-broker switch (carried list).
   - **Measurement:** M27 records the accepts per window.
   - **Cost if wrong:** about two days to replace the receiver in Stage 4.
-- **Owning task:** Task 13 (receiver and inert channels), Task 14 (`setSocketListener(_:forPort:4050)` feeding the receiver; no broker spawn).
+- **Owning task:** Task 13 (receiver and inert channels), Task 14 (`setSocketListener(_:forPort:4050)` feeding the receiver; no broker spawn; done in 14b, with `unreadAtClose` at stop).
 
 ## S9. Signing the host launcher
 
@@ -625,6 +640,11 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
     - the CDHash and SHA-256 are recorded;
     - the manifest binds the signed bytes' SHA-256 and the code directory hash.
   - **Self-check.** The host checks its own entitlement before any VZ object exists, and a missing entitlement throws `.entitlementMissing` (S2-R1, scan X32).
+  - **As implemented by Task 14b.** Offline only: nothing is signed, and the entitlements file is not yet used.
+    - **The file.** `host/virtualization.entitlements` holds exactly that one key with the value true. A test parses it as a property list.
+    - **The self-check.** `VMHost.requireOwnEntitlement()` reads this process's own value with `SecTaskCreateFromSelf` and `SecTaskCopyValueForEntitlement`: missing is `.entitlementMissing`, and anything but the boolean true is `.invalidEntitlement`. The unentitled test runner gets `.entitlementMissing`.
+    - **First in the native start** (scan X21). The native run calls its entitlement probe right after the Darwin arm64 host check, before it reads any input and before any VZ object exists. A test injects a refusing probe and sees no input read, no host block, no inert channel, no run configuration, no VM and no receipt.
+    - **The receipt's host block** (S12) is read from this process's own signature (`SecCodeCopySigningInformation`): the macOS build (`kern.osversion`), the main executable's SHA-256, its code directory hash and its entitlement keys. Any entitlement set other than exactly this one key makes the run's identity invalid, so no receipt can claim it.
   - **Unverified (INFERENCE):**
     - that macOS 27.2 honours the entitlement on an ad-hoc command-line binary;
     - that no provisioning profile is needed;
@@ -634,7 +654,7 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
     The first real start (Task 21; M28) is the test. A refusal there falls back to S2-D10 option B.
   - **Residual:** `R-ADHOC-SIGNATURE`.
   - **Cost if wrong:** an account, possibly spend, and a re-sign.
-- **Owning task:** Task 14 (entitlement file and self-check), Tasks 20 and 24 (STOP A4).
+- **Owning task:** Task 14 (entitlement file and self-check; done in 14b), Tasks 20 and 24 (STOP A4).
 
 ## S10. Node role descriptor profiles and thread pre-initialization
 
@@ -832,7 +852,47 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
       - `write(to:)` creates a new file only (it never replaces one and never follows a link). It refuses a resolved parent under `/private/tmp` or `/private/var/folders`, the system temporary areas macOS clears.
       - It syncs the file, then its directory. A failed write or sync removes the partial file.
       - The tests' own TMPDIR lies under the evidence root, so they are not affected.
-- **Owning task:** Task 14 (CLI and native qualification), Task 15 (receipt and verifier; the `build.json` schema and readers), Task 18 (writes `build.json`), Tasks 25 and 26.
+  - **As implemented by Task 14b** (rulings S2-R48, S2-R49, S2-R50, S2-R51; `HostCLI.swift`, `NativeRun.swift`, `SyntheticRelease.swift`). Offline evidence only: the tests run the CLI over a fake VM and the scripted guest; no receipt they write is gate evidence.
+    - **The commands** (scan X32). `acceptance-host` takes exactly these shapes, each path absolute; any other shape of these commands is `usage`, the old five-argument `bootstrap-check` included:
+      - `bootstrap-check --manifest <abs> --release <abs> --readback <abs>`;
+      - `measure-boot` with the same arguments (S11);
+      - `synthetic-release --out <abs>`.
+
+      The bare `bootstrap-check`, `qualify` and `run-synthetic` stay closed (`UNAVAILABLE`), and `validate-appliance` is unchanged. `main.swift` only prints `HostCLI`'s output and exits with its status.
+    - **The inputs** (S2-R51 Q2). The manifest file must be the host's canonical encoding of the manifest: its SHA-256 is the manifest's digest (S2-R49), else `IDENTITY_MISMATCH`.
+      - The manifest is a COMPLETE v2 native composition, and its directory holds `base`, `kernel`, `initramfs` and the three sidecars (S7).
+      - `--readback` holds `readback.json`, the seven programs and `build.json`.
+      - `--release` is `release.json` (below).
+    - **`release.json`** (S2-R51 Q4) is exactly the canonical `{version:1, expectedRelease, candidateRelease, publicKey, maxAgeMs, notBefore, releaseDeadline}`. The two releases are RELEASE_RECEIPT frames as JSON objects; `publicKey` is the Ed25519 key as 64 lowercase hex. Anything else is `INVALID_SIGNATURE`.
+      - The candidate is verified at the run's start sample, before any VM.
+      - The run's `runId`, `configIdentity` and origins are the verified candidate's.
+      - Its limits (`aggregateTunnelBytes`, `idleTimeoutMs`) and its duration (`runTimeoutMs`) come from the manifest's resources. Its expiry is the start's wall time plus that duration, and its first tunnel sequence is 1.
+      - The capability is 32 bytes from `SecRandomCopyBytes`, minted in memory for each run. It is written only into INIT's body on the serial pipe, never to a file, a log, stdout or stderr. A test reads it from the INIT the guest received and finds it in no output and no file of the run.
+    - **`synthetic-release --out <abs>`** writes a fresh `release.json` there (a durable path, under the receipt's write rule):
+      - synthetic origins only: the `https` scheme with the hosts `frontend.acceptance.invalid` and `backend.acceptance.invalid` (the reserved `.invalid` domain never resolves);
+      - a random `runId` and `configIdentity`;
+      - fixed zero digests, and the schema's only `environment` value;
+      - valid for one hour from its issue time.
+
+      It is signed with an Ed25519 key that exists only in memory; a test finds neither the key's bytes nor their hex anywhere in the directory.
+    - **The run's identity** is fixed before any VM: `build.json`, the host block (S9), the appliance digests, the release's `runId` and the start's wall time.
+      - The appliance digests (S2-R49, Q5) are: `manifestDigest` = `manifest.digest`; the three output digests; `eventReferenceDigest` = the v2 composition record's `referenceDigest`; and `coverageDigest` = the SHA-256 of `appliance/abi-coverage-v2.json`, read through `#filePath`.
+      - A failure up to this point prints its code to stderr, exits 78 and writes nothing, since no receipt could name the run.
+    - **Where the receipt goes.** `gate-receipt.json` in the release's directory, and the measurement record `measurement-record.json` beside it. Two checks run before any VM, each refusing with `RECEIPT_WRITE_DENIED`:
+      - the directory must be durable (the write rule above);
+      - a release directory holds one of each record, so a second run with the same release is refused.
+    - **Every later path writes the receipt**, FAILED included.
+      - **The run's failure code** (S2-R48) is `GateReceipt.runFailureCode(port:error:)` of the port's first failure and the run's error. When the run had none and an inert channel was left unread, it is `INERT_CHANNEL_UNREAD` (S8). A signal makes it `CANCELLED`.
+      - **The admission** (S2-R48) is the qualification's own admitted proof (`admittedProof`, the initial HANDOFF's, never re-sampled), with the adoption's `lostCount`, `probeEpochDigest` and `fixtureInventoryDigest`. The projection is the adopted HANDOFF's 12 rows.
+      - **Where supervise never ran**, the supervision is no checks, the port's TERMINAL after its own stop, and the bounded guest stop (S13).
+    - **What it prints.** QUALIFIED: exactly `BOOTSTRAP_CONFINEMENT_QUALIFIED <receipt-sha256>` on stdout, exit 0. Otherwise: the receipt's `failureCode` on stderr, exit 78.
+      - Either way stderr names the receipt's path and says it is the host's verdict only: `appliance/verify_gate_receipt.py` must accept it before it is gate evidence (Task 15 concern 1).
+      - `measure-boot` prints `MEASUREMENT_RECORD <sha256>` and never a verdict.
+    - **Signals** (Review Focus 4). From the run's start to its receipt, SIGINT and SIGTERM are ignored as process actions and delivered through dispatch sources; the previous actions are restored afterwards. The first one cancels the run:
+      - the serial IO fails at its next call, and a supervision pause returns at once;
+      - the guest is not waited for: the host stops the VM;
+      - the receipt is written FAILED, `CANCELLED`.
+- **Owning task:** Task 14 (CLI and native qualification; 14b: the CLI, receipts on every path, signals), Task 15 (receipt and verifier; the `build.json` schema and readers), Task 18 (writes `build.json`), Tasks 25 and 26.
 
 ## S13. Supervision schedule
 
@@ -862,6 +922,9 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
     - After the fifteenth check the STOP is the host's own terminal decision (`stopSupervised()`, through `latch`). The shared 60 s cleanup end starts there, and every owned lifecycle stops through it.
     - Either way the host then waits at most 10000 ms for the guest to stop, and stops it itself if it does not (S6).
     - **On every terminal path** (S2-R42). The bounded wait (`PostTerminalStop.finish`) must run on every terminal path, not only after supervision. Admission failure is one such path, and there `supervise` never runs. Task 14 owns that wiring.
+      - *As implemented by Task 14b* (`NativeRun.swift`). Where `supervise` never ran (a READY timeout, a refused admission, a failure before it), the native run first makes the port's own stop. That is a no-op when admission's latch already stopped it; otherwise it sends STOP and reads TERMINAL within 60000 ms. Then the run calls `PostTerminalStop.finish` on the VM, and stops the VM from the host if it still runs.
+      - Once the run is cancelled by a signal, the guest is not waited for, and the host stops the VM at once.
+    - **The drift path waits for the port's stop** (S2-R44, Task 13 re-review N1; Task 14b, `BootstrapSupervisor.swift`). After its terminal decision, `supervise` makes the port's own stop with what is left of the shared cleanup allowance, and only for the qualification's own port (M9). If another thread's latch is still inside that stop, waiting for TERMINAL, this waits for it. TERMINAL is therefore read, and the cleanup state settled, before the bounded guest stop begins. `cleanupProven` is read after that wait.
     - **What is counted and checked** (S2-R41):
       - `currentChecks` counts a check only once its CHALLENGE was written (M8). So `verified == currentChecks == 15` means fifteen challenges sent and fifteen answers verified. A check refused before its CHALLENGE is not counted.
       - The supervisor supervises only the qualification's own probe and lifecycle port (M9).
@@ -870,7 +933,7 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
   - **Initial challenge.** It keeps C2's 120000 ms deadline on host monotonic time. An overrun during the probe epoch or role start is a distinct terminal, never widened (CONTRACT C2, R4). M15 measures the probe epoch and `begin()` durations.
   - **Window length** is a plan choice. The owner may lengthen it by changing one constant (`SupervisionSchedule.standard`), with no other code change. A longer window means a longer run and more exposure to the 20-minute run cap (S2-D21 option B).
   - **Effect on the residual:** it narrows `R-INFLIGHT-PRODUCER` (S2); it does not close it.
-- **Owning task:** Task 4 (fenced stop), Task 12 (guest side), Task 13 (host schedule), Task 15 (verdict).
+- **Owning task:** Task 4 (fenced stop), Task 12 (guest side), Task 13 (host schedule), Task 14b (every terminal path; the drift path's wait), Task 15 (verdict).
 
 ## S14. Establishing the seven installed programs
 
@@ -956,6 +1019,14 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
     - **`activateBrowser` (C10-60).** It now has the `composition != nil` guard, so a literal-wire qualification is refused before any capture or preparation and is terminal afterwards.
       - Offline and native composition qualifications still activate.
       - 18 existing activation tests that admitted through the literal-wire path now admit through an offline composition with the same run, lifecycle and clock (`activationQualification`, or the same composition built by hand in one place); their activation path is unchanged. A nineteenth, the observed-values check in `v1_host_challenge_is_one_use_and_host_deadline_bound`, keeps the literal-wire admission and now reads its initial proof, since that path has no current check any more.
+  - **As implemented by Task 14b** (ruling S2-R50; `NativeHost.swift`, `NativeRun.swift`). This is the native VM path that runs this qualification. Offline evidence only: no `VZVirtualMachine` is created or started in any test.
+    - **The VM-factory seam.** The native run makes the run configuration (the read-only base and the private serial pipes, S7), takes its device attestation, and hands that configuration to a `NativeVMFactory`.
+      - The device attestation must show no network device, else the run stops before the VM exists (`DESCRIPTOR`). Only then is every IP receiver row answered `NO_NETWORK_DEVICE`.
+      - The production factory validates the configuration and creates the `VZVirtualMachine` on its own private serial queue. Start, the port-4050 listener and the host stop all run on that queue; creation and `validate()` need the entitlement, which was checked first (S9).
+      - The tests inject a fake VM over the scripted guest.
+    - **The native order** (S7): the population is qualified and the composition made before the VM starts; INIT follows READY, then admission and supervision.
+    - **The admitted proof.** `BootstrapQualification.admittedProof` is the admission's own proof, kept read-only, so the receipt's admission fields need no extra recheck (S2-R48).
+    - **The hash budget** is S7's; the composition before INIT is what keeps the INIT gap at three base hashes.
   - **Cost if wrong:** about 4–5 days for S2-D20 option A (a repository ext4 reader), if the owner wants Mac-side independence.
 - **Owning task:** Task 14a (constructors, sidecar readers, native composition, guard; ruling S2-R50), Task 14b (the native VM path and the CLI), Task 18 (read-back and sidecar writers' callers), Tasks 19 and 24 (constructions).
 
@@ -1026,11 +1097,13 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
 | S2-R46 | Task 13 concern 1. INIT's 94 catalogue rows and helper-sample digests reach the host in a `finalize` sidecar, `receiver-catalogue.json`, written by Task 18 and read by Task 14a; one shared vector binds both. Its rows carry `ReceiverCatalogueEntry`'s fields `{probeId, operationId, helperSample}`, the host deriving shape and endpoint. The host binds `manifestDigest`. The manifest carries no helper-sample identity, so the sample digests rest on the guest's re-check of INIT, which fails closed. | S7 |
 | S2-R47 | Task 15 review minors, done in its fix round.<br>• **M1:** the verifier reports the first refusal found.<br>• **M2:** an unrepresentable count is written as zero, and the receipt is FAILED.<br>• **M3:** `hostEndedAtMs` is optional and `null` when unknown.<br>• **M4:** never `/private/tmp`, and no partial receipt is left.<br>• **M5:** an admission proof binds to the run's `runId` and manifest digest (`ADMISSION_MISMATCH`).<br>• **M7:** the exact vector names.<br>• **M8:** a comment.<br>• **M9:** a lazily loaded catalogue (`CATALOGUE_UNAVAILABLE`).<br>• **Task 18 binding:** `repository.commit` equals the manifest's `provenance.sourceRevision`.<br>• **Deferred:** M6, and M10 (to Task 16). | S12 |
 | S2-R48 | Task 15 review routes.<br>• **Task 14:** passes `runFailure: runFailureCode(port:error:)` on every path; takes the admission's `lostCount`, `probeEpochDigest` and `fixtureInventoryDigest` from the admitted HANDOFF and the S2-R2 adoption; keeps the `GATE_RECEIPT_EXCHANGE`/`GATE_RECEIPT_INPUT` unset line in every later script copy.<br>• **Task 18:** writes `build.json` and the `--artifacts` names as S12 defines them, and keeps the v2 manifest within the verifier's 64 KiB bound. | S12 |
+| S2-R49 | Task 15 re-review route to Task 14 (14b). The receipt's `appliance.manifestDigest` is `manifest.digest`, the host's canonical re-encoding: Task 15's `make` refuses an admission proof of another manifest identity (`ADMISSION_MISMATCH`), and the verifier hashes the manifest file's bytes, so the manifest file must be byte-canonical (Task 18 writes it so). Task 14b's CLI refuses a manifest file whose SHA-256 is not that digest (`IDENTITY_MISMATCH`) before any VM. | S12 |
 | S2-R50 | Task 14 is split: 14a (the native members and inventory, the three sidecar readers and their vectors, the native composition, the run configuration, the `activateBrowser` guard and N2) and then 14b (the entitlement, the native VM start and stop, port 4050's VZ wiring, the CLI, receipts and signals), each with its own review. The plan's 6-day estimate plus the carries was too large for one reviewable diff, and the halves share no new code path. | S7, S8, S14 |
 | S2-R51 | The CLI inputs. Q1: `runtime-identity.json` `{version:1, manifestDigest, libcPath, libcSHA256, buildEpochMs}` is `finalize`'s build record for these fields, and INIT's `imageSHA256` is the manifest's base output. Q2: the artifacts and the three sidecars sit in the manifest's directory (`finalize --out`, the verifier's `--artifacts`), and `build.json` is read from `--readback`. Q3: `rolePolicyDigest` is the manifest's `rolePolicy` component SHA-256, and `epoch` is 1. Q4: `release.json` is canonical `{version:1, expectedRelease, candidateRelease, publicKey, maxAgeMs, notBefore, releaseDeadline}`, and the capability is minted in memory per run (Task 14b). Q5: `coverageDigest` is the SHA-256 of `appliance/abi-coverage-v2.json`, and `eventReferenceDigest` is the manifest's `bootstrapComposition.referenceDigest` (Task 14b). | S7, S12, S14 |
 | S2-R52 | Task 14a review I1. Each recheck point hashes each artifact (base, kernel, initramfs, each read-back program) at most once. The back-to-back duplicates are removed, never a recheck point: admission's points and `resample`'s before-issue and after-arrival points stay (P15). S7 records the hash budget per guest-wait gap, the size and throughput assumption, and a Phase 3 measurement against the 10000 ms waits, a gap over 8000 ms being an S2-R6 amendment. A counting test pins the per-gap counts. | S7, S14 |
 | S2-R53 | Task 14a review minors, done in fix round 1. M1: the adoption is committed only when admission completes. M2: the descriptor ownership of `PrivateSerialPipes` and `VMRunConfiguration`, with `serialIO()` holding the pipes. M3: one authenticated-payload helper for adoption and `verify`. M4: one lowercase-hex helper. M5: the catalogue rows have one derivation, checked by an independent expectation (the guest's `ReceiverInventoryPolicy`); the `tests/guest` dependency is recorded. M6: test diagnosability. | S7, S14 |
 | S2-R54 | Task 14a review M10. Every later `broad.sh` or `swift-one.sh` copy runs the `test_native_sidecars_export` producer and unsets `NATIVE_SIDECARS_EXCHANGE`/`NATIVE_SIDECARS_INPUT` with the GATE_RECEIPT pair; the canonical copies are in `$RM_EVIDENCE/task-14a/`. This extends the plan's producer list. | S7 |
+| S2-R55 | Task 14a re-review routes to Task 14b. N1: S7's hash budget names the worst gap, the initial HANDOFF to the first current CHALLENGE (about 12.6 GB, about 4.2 s measured and 8.4 s at the assumed floor), which at the floor already predicts the Phase 3 owner stop; the native run composes before INIT, so the INIT gap holds 3 base hashes, and the counting test measures from INIT's arrival. No recheck point is removed (P15). N2: `serialIO()` is one use, and the private pipes refuse to close while its IO exists. The remaining `#require(try? …)` in the run-configuration test is a plain `try`. | S7, S14 |
 
 ## Scope and no-weakening
 
