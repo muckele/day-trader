@@ -277,7 +277,6 @@ class Bootstrap:
         self.confinement_module = self.topology._CONFINEMENT
         self.probes = self.topology._PROBES
         self.fixtures_module = _load('_acceptance_bootstrap_probe_fixtures', _PROBE_FIXTURES)
-        self.measure = _load('_acceptance_bootstrap_measure', _MEASURE)
         self.clock = _GuestClock(calls)
         self.transport = self.composition = self.kernel = self.preset_wall_ms = self.build_epoch_ms = None
         self.ports, self.pinned = (), ()
@@ -536,11 +535,12 @@ class Bootstrap:
 
     # --- MEASURE ----------------------------------------------------------------------------------------------------
     def _measure(self):
-        """MEASURE (contract S11; rulings S2-R59, S2-R60): the fixed items over this bootstrap's port, the measurement
-        port and topology's own module instance, with the wall clock read before it was set (M01). Nothing here holds the
-        capability (INIT's was dropped) or composes, so no HANDOFF can be sent; TERMINAL follows with MEASURED."""
-        m = self.measure
-        m.main(self.transport, m.MeasurePorts(self.calls, m.LinuxMeasureCalls(self.calls), self.topology,
+        """MEASURE (contract S11; rulings S2-R59, S2-R60, S2-R63 m5): the fixed items over this bootstrap's serial records
+        module, its port, the measurement port and topology's own module instance, with the wall clock read before it
+        was set (M01). measure.py is loaded here only, so a GATE run never imports it. Nothing here holds the capability
+        (INIT's was dropped) or composes, so no HANDOFF can be sent; TERMINAL follows with MEASURED."""
+        m = _load('_acceptance_bootstrap_measure', _MEASURE)
+        m.main(self.transport, m.MeasurePorts(frames, self.calls, m.LinuxMeasureCalls(self.calls), self.topology,
                                               self.preset_wall_ms, self.build_epoch_ms))
         return 'MEASURED'
 

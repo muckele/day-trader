@@ -17,18 +17,16 @@ Appendix A) and sends one MEASUREMENT record per item on the bootstrap's RecordT
   observations (ruling S2-R60 Q6).
 - Task 16a's items read /proc through the bootstrap port (LinuxBootstrapCalls.read_file: O_RDONLY, O_CLOEXEC,
   O_NOFOLLOW, bounded) and take two short native steps through the measurement port (LinuxMeasureCalls). Each procfs
-  text format is cited where it is parsed (ABI ruling R13).
+  text format is an R13 format, cited where it is parsed to the linux-6.8 archive lines the independent transcription
+  gave (ruling S2-R62; contract S11). M03, M16 and M19 carry charset-filtered kernel tokens, never paths.
 
-No process is forked here and no Linux value is spelled: the native steps use Python's own os and select names.
+No process is forked here and no Linux value is spelled: the native steps use Python's own os and select names. The
+serial records module is the bootstrap's own, handed in through the ports.
 """
 from dataclasses import dataclass
 import hashlib
-import importlib.util
-import pathlib
 import re
-import sys
 
-_HERE = pathlib.Path(__file__).resolve()
 _PROTOCOL_VERSION = 1
 _SAFE_INTEGER = 9007199254740991
 _SMALL_FILE_LIMIT = 65536
@@ -64,33 +62,10 @@ _KEY = re.compile('[A-Za-z][A-Za-z0-9_]{0,63}')
 _KIND = re.compile('[A-Za-z_][A-Za-z0-9_]{0,63}')
 _TOKEN = re.compile('[A-Za-z0-9_.:+-]{1,256}')
 _DECIMAL = re.compile('0|[1-9][0-9]{0,19}')
-_HEX16 = re.compile('[0-9a-f]{16}')
+_CAPABILITY_HEX = re.compile('[0-9a-f]{16,}')
 _DEVICE = re.compile('(0|[1-9][0-9]{0,9}):(0|[1-9][0-9]{0,9})')
 _FIELD_NAME = re.compile('([a-z_]+):')
 _SEAL_TOKEN = object()
-
-
-def _load(name, target):
-    """The module at TARGET under NAME, loaded once; a module already registered under NAME must be that file (the
-    bootstrap entry's own rule, so both hold the same serial records module)."""
-    target = pathlib.Path(target).resolve()
-    module = sys.modules.get(name)
-    if module is not None:
-        if pathlib.Path(module.__file__).resolve() != target:
-            raise ImportError('fixed dependency identity mismatch')
-        return module
-    spec = importlib.util.spec_from_file_location(name, target)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    try:
-        spec.loader.exec_module(module)
-    except BaseException:
-        sys.modules.pop(name, None)
-        raise
-    return module
-
-
-frames = _load('_acceptance_bootstrap_serial_frames', _HERE.with_name('serial_frames.py'))
 
 
 class MeasureError(Exception):
@@ -113,10 +88,16 @@ class MeasureSeal:
 
 @dataclass(frozen=True)
 class MeasurePorts:
-    """What the bootstrap hands the measurement (contract S11): its own port CALLS (read_file), the measurement port
-    PROBE (LinuxMeasureCalls natively), TOPOLOGY, topology's own module instance (its confinement module and its /proc
-    parsers), the guest wall clock before INIT set it (scan X16) and the build epoch. No field may hold bytes, so no
-    capability or key can be handed in; the two clock values are plain integers."""
+    """What the bootstrap hands the measurement (contract S11): FRAMES, its own serial records module (the transport's);
+    its own port CALLS (read_file); the measurement port PROBE (LinuxMeasureCalls natively); TOPOLOGY, topology's own
+    module instance (its confinement module and its /proc parsers); the guest wall clock before INIT set it (scan X16);
+    and the build epoch.
+
+    The guard here is a type check only: it refuses a bytes-like value in place of a port and a clock value that is not
+    a plain integer. It does not prove that no port object carries a key. That the mode holds no capability or admission
+    key rests on the bootstrap dropping INIT's capability before anything else, and on this module naming no key
+    derivation, composition or admission call (abi_coverage_test MEASURE_FORBIDDEN_CALLS)."""
+    frames: object
     calls: object
     probe: object
     topology: object
@@ -125,7 +106,7 @@ class MeasurePorts:
 
     def __post_init__(self):
         if (any(isinstance(value, (bytes, bytearray, memoryview))
-                for value in (self.calls, self.probe, self.topology))
+                for value in (self.frames, self.calls, self.probe, self.topology))
                 or any(type(value) is not int or not -_SAFE_INTEGER <= value <= _SAFE_INTEGER
                        for value in (self.preset_wall_ms, self.build_epoch_ms))):
             raise MeasureError('MEASURE_DENIED')
@@ -211,16 +192,20 @@ def _decimal(text):
     return int(text)
 
 
-def _number_file(data):
-    """One unsigned decimal, optionally newline-terminated: the "%u" of /proc/self/loginuid and sessionid
-    (fs/proc/base.c proc_loginuid_read, proc_sessionid_read) and the "%d\\n" of /proc/sys/kernel/pid_max
-    (kernel/sysctl.c proc_dointvec)."""
+def _number_file(data, newline):
+    """One unsigned decimal, exactly as its producer prints it: with no newline, the "%u" of /proc/self/loginuid and
+    sessionid (linux-6.8 fs/proc/base.c:1259, :1325, scnprintf with no newline); with one trailing newline, the "%s%lu"
+    then '\\n' of /proc/sys/kernel/pid_max (kernel/sysctl.c:405 proc_put_long, :532-533 proc_put_char; a negative
+    value's '-' is refused here)."""
     text = data.decode('ascii')
-    return _decimal(text[:-1] if text.endswith('\n') else text)
+    if text.endswith('\n') is not newline:
+        raise MeasureError('DECIMAL_DENIED')
+    return _decimal(text[:-1] if newline else text)
 
 
 def _status_fields(data, names):
-    """Each of NAMES from /proc/self/status, exactly once ("Key:\\tvalue" lines, fs/proc/array.c proc_pid_status)."""
+    """Each of NAMES from /proc/self/status, exactly once: "Key:\\tvalue" lines (linux-6.8 fs/proc/array.c: the Cap*
+    lines render_cap_t :303-309 via task_cap :326-330; Seccomp and Seccomp_filters seq_put_decimal_ull :337, :339-340)."""
     found = {}
     for line in data.decode('ascii').splitlines():
         key, separator, value = line.partition(':')
@@ -234,8 +219,12 @@ def _status_fields(data, names):
 
 
 def _mount_rows(data):
-    """/proc/self/mountinfo in mount order (fs/proc_namespace.c:135-188 show_mountinfo): mount id, parent id,
-    major:minor, root, mount point, mount options, optional fields, '-', filesystem type, source, superblock options."""
+    """/proc/self/mountinfo in mount order (linux-6.8 fs/proc_namespace.c:135-191 show_mountinfo; :143-155 the first
+    fields, :158-169 the optional fields, :172 the separator " - ", :173-187 type, source and superblock options). The
+    whitespace-split fields before the separator are mount id 0, parent id 1, major:minor 2, root 3, mount point 4,
+    per-mount options 5 (one token: " ro|rw" with each option comma-joined, :155-156) and the optional fields from 6;
+    after it, the type, the source and the superblock options (one token: " ro|rw", then comma-joined options, :182-187).
+    Root and mount point are escaped (no raw space, :151), so the first " - " is the separator."""
     rows = []
     for line in data.decode('ascii').splitlines():
         left, separator, right = line.partition(' - ')
@@ -250,14 +239,20 @@ def _mount_rows(data):
     return rows
 
 
+def _option(text):
+    """One superblock option as a kernel token: KEY=VALUE is written KEY:VALUE (the record has no '='), except that an
+    option whose key is pid, ppid or tid is refused (UNREPRESENTABLE), so no pid ever leaves in an option."""
+    key, separator, _ = text.partition('=')
+    return _UNREPRESENTABLE if separator and key in _FORBIDDEN_KEYS else _token(text.replace('=', ':'))
+
+
 def _mount_value(row, stacked):
-    """One mount row as literals and integers: never its paths (only whether its root is '/'); a superblock option's '='
-    is written ':' (the record has no '=')."""
+    """One mount row as charset-filtered kernel tokens and integers: never its paths (only whether its root is '/')."""
     return {'mountId': row['id'], 'parentId': row['parent'], 'major': row['major'], 'minor': row['minor'],
             'rootIsSlash': row['root'] == '/', 'fstype': _token(row['fstype']),
             'mountOptions': [_token(option) for option in row['options']],
             'propagation': [_token(field) for field in row['optional']],
-            'superOptions': [_token(option.replace('=', ':')) for option in row['super']], 'stacked': stacked}
+            'superOptions': [_option(option) for option in row['super']], 'stacked': stacked}
 
 
 def _failure(error):
@@ -277,14 +272,16 @@ def _m01(ports, seal):
 
 
 def _m02(ports, seal):
-    """M02: the bootstrap's own Seccomp mode and Seccomp_filters count (decimal, fs/proc/array.c:335-340)."""
+    """M02: the bootstrap's own Seccomp mode and Seccomp_filters count (plain decimal, linux-6.8 fs/proc/array.c:337,
+    :339-340)."""
     fields = _status_fields(ports.calls.read_file(_STATUS, _SMALL_FILE_LIMIT), [name for _, name in _SECCOMP_FIELDS])
     return {key: _decimal(fields[name]) for key, name in _SECCOMP_FIELDS}
 
 
 def _m03(ports, seal):
     """M03: mountinfo for '/', its parent, /dev, /run and the crash tmpfs: each mount point's top (last) row with the
-    count of rows stacked there, or null; the root's parent row when this namespace lists it, else null."""
+    count of rows stacked at its mount point, or null; the root's parent row (with the count stacked at the parent's
+    own mount point) when this namespace lists it, else null."""
     rows = _mount_rows(ports.calls.read_file(_MOUNTINFO, _SMALL_FILE_LIMIT))
     value = {'rows': len(rows)}
     for key, point in _MOUNT_POINTS:
@@ -292,25 +289,28 @@ def _m03(ports, seal):
         value[key] = _mount_value(at[-1], len(at)) if at else None
     root = [row for row in rows if row['point'] == '/']
     parents = [row for row in rows if root and row['id'] == root[-1]['parent']]
-    value['rootParent'] = _mount_value(parents[-1], len(parents)) if parents else None
+    value['rootParent'] = (_mount_value(parents[-1], len([row for row in rows if row['point'] == parents[-1]['point']]))
+                           if parents else None)
     return value
 
 
 def _m04(ports, seal):
-    """M04: /proc/sys/kernel/pid_max."""
-    return {'pidMax': _number_file(ports.calls.read_file(_PID_MAX, _SMALL_FILE_LIMIT))}
+    """M04: /proc/sys/kernel/pid_max, one decimal and a newline."""
+    return {'pidMax': _number_file(ports.calls.read_file(_PID_MAX, _SMALL_FILE_LIMIT), True)}
 
 
 def _m05(ports, seal):
-    """M05: the bootstrap's loginuid and sessionid (4294967295 when unset)."""
-    return {'loginuid': _number_file(ports.calls.read_file(_LOGINUID, _SMALL_FILE_LIMIT)),
-            'sessionid': _number_file(ports.calls.read_file(_SESSIONID, _SMALL_FILE_LIMIT))}
+    """M05: the bootstrap's loginuid and sessionid, each reported as read (one "%u", no newline). The value an unset
+    loginuid prints is not part of this item's format and is not assumed here."""
+    return {'loginuid': _number_file(ports.calls.read_file(_LOGINUID, _SMALL_FILE_LIMIT), False),
+            'sessionid': _number_file(ports.calls.read_file(_SESSIONID, _SMALL_FILE_LIMIT), False)}
 
 
 def _m16(ports, seal):
-    """M16: the epoll fdinfo tfd: format (fs/eventpoll.c ep_show_fdinfo) the PROXY bracket relies on: the tfd: line
-    count, the first line's field names, whether confinement's own fdinfo parser accepts the text and finds exactly the
-    watched descriptor, and whether the link is topology's epoll link."""
+    """M16: the epoll fdinfo tfd: format the PROXY bracket relies on (linux-6.8 fs/eventpoll.c:913-918 "tfd: %8d events:
+    %8x data: %16llx  pos:%lli ino:%lx sdev:%x\\n", one line per watched descriptor): the tfd: line count, the first
+    line's field names, whether confinement's own fdinfo parser accepts the text and finds exactly the watched
+    descriptor, and whether the link is topology's epoll link."""
     descriptor, target, info, link = ports.probe.epoll_fdinfo()
     lines = [line for line in info.decode('ascii').splitlines() if line.startswith('tfd:')]
     try:
@@ -349,12 +349,14 @@ def _m19(ports, seal):
 
 
 def _m23(ports, seal):
-    """M23: the bootstrap's capability sets ("%016llx" each, fs/proc/array.c render_cap_t)."""
+    """M23: the bootstrap's capability sets. Each is seq_put_hex_ll(m, NULL, val, 16) (linux-6.8 fs/proc/array.c:307):
+    at least 16 lowercase hex digits, zero-padded, no 0x prefix (fs/seq_file.c:749-781). This parser takes 16 or more
+    such digits and refuses a value above 2**53 - 1 (the record's integer bound)."""
     fields = _status_fields(ports.calls.read_file(_STATUS, _SMALL_FILE_LIMIT),
                             [name for _, name in _CAPABILITY_FIELDS])
     value = {}
     for key, name in _CAPABILITY_FIELDS:
-        if _HEX16.fullmatch(fields[name]) is None or int(fields[name], 16) > _SAFE_INTEGER:
+        if _CAPABILITY_HEX.fullmatch(fields[name]) is None or int(fields[name], 16) > _SAFE_INTEGER:
             raise MeasureError('CAPABILITY_DENIED')
         value[key] = int(fields[name], 16)
     return value
@@ -392,7 +394,8 @@ def _observe(item, ports, seal):
 def main(transport, ports):
     """The measurement run: M01..M28 in order, one MEASUREMENT record each; returns 0 once all 28 are sent. A transport
     failure ends it (its code becomes the bootstrap's TERMINAL code)."""
-    if type(ports) is not MeasurePorts or type(transport) is not frames.RecordTransport:
+    frames = ports.frames if type(ports) is MeasurePorts else None
+    if frames is None or type(transport) is not frames.RecordTransport:
         raise MeasureError('MEASURE_DENIED')
     seal = MeasureSeal(_SEAL_TOKEN)
     for item_id in _ITEM_IDS:

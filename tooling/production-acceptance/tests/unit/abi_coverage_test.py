@@ -1689,9 +1689,10 @@ SERIAL_FRAMES_BODY_INTS = {
 }
 
 # Stage 2 Task 16a (contract S11; scan X1; rulings S2-R59, S2-R60): guest/measure.py, the fixed measurement mode. It
-# spells no Linux value: it makes no syscall, its native steps use Python's own os and select names, and its procfs
-# reads parse text formats cited where they are parsed (ABI ruling R13). Every module-level name is exactly one entry of
-# these tables.
+# spells no Linux value: it makes no syscall, and its native steps use Python's own os and select names. Its procfs reads
+# parse R13 text formats, cited where parsed to the linux-6.8 lines an independent transcription gave (ruling S2-R62;
+# contract S11's R13 rows); no numeric define is among them. The serial records module is handed in (S2-R63 m9). Every
+# module-level name is exactly one entry of these tables.
 MEASURE_POLICY_LITERALS = {
     '_PROTOCOL_VERSION': (1, 'contract S7 and S11: every MEASUREMENT record body carries version 1'),
     '_SAFE_INTEGER': (9007199254740991, 'JSON safe-integer bound (2**53 - 1) of the serial records and the record v1 rule'),
@@ -1706,7 +1707,6 @@ MEASURE_POLICY_LITERALS = {
     '_DEPTH_LIMIT': (4, 'contract S11 record v1 rule: values nest at most 4 deep (MeasurementItem twin)'),
 }
 MEASURE_STRUCTURAL = {
-    '_HERE': 'pathlib.Path(__file__).resolve()',
     '_ITEM_IDS': '(' + ', '.join("'M%02d'" % n for n in range(1, 29)) + ')',
     '_STATUS': "'/proc/self/status'",
     '_MOUNTINFO': "'/proc/self/mountinfo'",
@@ -1730,15 +1730,14 @@ MEASURE_STRUCTURAL = {
     '_KIND': "re.compile('[A-Za-z_][A-Za-z0-9_]{0,63}')",
     '_TOKEN': "re.compile('[A-Za-z0-9_.:+-]{1,256}')",
     '_DECIMAL': "re.compile('0|[1-9][0-9]{0,19}')",
-    '_HEX16': "re.compile('[0-9a-f]{16}')",
+    '_CAPABILITY_HEX': "re.compile('[0-9a-f]{16,}')",
     '_DEVICE': "re.compile('(0|[1-9][0-9]{0,9}):(0|[1-9][0-9]{0,9})')",
     '_FIELD_NAME': "re.compile('([a-z_]+):')",
     '_SEAL_TOKEN': 'object()',
-    'frames': "_load('_acceptance_bootstrap_serial_frames', _HERE.with_name('serial_frames.py'))",
     '_ITEMS': ("{'M01': _m01, 'M02': _m02, 'M03': _m03, 'M04': _m04, 'M05': _m05, 'M16': _m16, 'M17': _m17, "
                "'M19': _m19, 'M23': _m23, 'M26': _m26}"),
 }
-MEASURE_IMPORTS = ('dataclass', 'hashlib', 'importlib.util', 'pathlib', 're', 'sys')
+MEASURE_IMPORTS = ('dataclass', 'hashlib', 're')
 MEASURE_FUNCTION_IMPORTS = {'LinuxMeasureCalls.__init__': ('os', 'select'), '_m26': ('zlib',)}
 # Every port call (ports.calls, self._calls, ports.probe) and native step (os_api, select_api) of each function, in
 # source order, with its arguments unparsed: which /proc text each item reads under which bound, and the two native
@@ -1766,15 +1765,15 @@ MEASURE_PORT_CALLS = {
 MEASURE_BODY_INTS = {
     'sanitized': [0, 1, 1],                     # the top level is depth 0; one level deeper per list or object
     '_number_file': [1],                        # the text without its trailing newline
-    # fs/proc_namespace.c:135-188 show_mountinfo field positions: major:minor at 2; at least six fields before the
-    # separator and exactly three after it; id 0, parent 1, the device's two groups, root 3, point 4, options 5, the
-    # optional fields from 6; then the type 0 and the superblock options 2 after ' - '.
+    # linux-6.8 fs/proc_namespace.c:135-191 show_mountinfo field positions (S2-R62): major:minor at 2; at least six
+    # fields before the separator and exactly three after it; id 0, parent 1, the device's two groups, root 3, point 4,
+    # options 5, the optional fields from 6; then the type 0 and the superblock options 2 after ' - ' (:172).
     '_mount_rows': [2, 6, 3, 0, 1, 1, 2, 3, 4, 5, 6, 0, 2],
     '_failure': [0],                            # an errno is >= 0
-    '_m03': [1, 1, 1],                          # the top (last) row of a mount point, of '/', of the root's parent
+    '_m03': [1, 1, 1, 1],                       # the top (last) row at a mount point, at '/', and the root's parent (twice)
     '_m16': [1, 0],                             # fdinfo_facts' (flags, targets) second half; the first tfd: line
     '_m17': [1, 1],                             # the directory and the reserved number are each listed once
-    '_m23': [16, 16],                           # "%016llx" capability sets are hexadecimal (fs/proc/array.c render_cap_t)
+    '_m23': [16, 16],                           # seq_put_hex_ll(.., 16) capability sets are hex (fs/proc/array.c:307)
     'main': [0],                                # returns 0 once all 28 records are sent
 }
 # The measurement forks, execs and spawns nothing, makes no syscall or ioctl, derives no key and never composes or

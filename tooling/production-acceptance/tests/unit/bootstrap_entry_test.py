@@ -731,6 +731,22 @@ class BootstrapEntryTests(unittest.TestCase):
         self.assertLess(names.index('wall_ms'), names.index('clock_settime'))
         self.assertEqual(entry.preset_wall_ms, 0)
 
+    def test_gate_path_never_loads_the_measurement_module(self):
+        """Task 16a S2-R63 m5: measure.py is loaded only by the MEASURE dispatch, so a GATE run, from READY to its
+        TERMINAL, never imports it; a MEASURE run does."""
+        loaded, original = [], e._load
+        def load(name, target):
+            loaded.append(name)
+            return original(name, target)
+        with mock.patch.object(e, '_load', load):
+            run = self.gate_run()
+        self.assertEqual(run.terminal['code'], 'STOPPED')
+        self.assertNotIn('_acceptance_bootstrap_measure', loaded)
+        loaded.clear()
+        with native_kernel(), mock.patch.object(e, '_load', load):
+            e.Bootstrap(Calls(Host(init_with(mode='MEASURE')))).run()
+        self.assertEqual(loaded.count('_acceptance_bootstrap_measure'), 1)
+
     # --- 10. the composition record (scan X38; Task 3 carry m1) -------------------------------------------------------
     def test_v2_record_carrying_the_v1_digest_refused_before_selection(self):
         selected = []
