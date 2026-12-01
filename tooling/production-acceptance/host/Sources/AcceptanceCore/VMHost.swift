@@ -1564,7 +1564,9 @@ fileprivate func admitComposition(run:RunConfiguration,composition:any Bootstrap
         try owner.beginLifecycleAcquisition(composition.lifecycle)
         let lifecycleHandle:any BootstrapOwnedLifecycle
         do {
-            lifecycleHandle=try composition.lifecycle.begin(handoff:handoff,onDrift:{ owner.topologyDrifted() })
+            // Stage 2 Task 14b fix round 2 (S2-R57): the qualification holds the lifecycle (the serial port) and the port
+            // keeps this drift callback, so the callback holds the qualification weakly; the run holds it while it lasts.
+            lifecycleHandle=try composition.lifecycle.begin(handoff:handoff,onDrift:{ [weak owner] in owner?.topologyDrifted() })
         } catch {
             owner.lifecycleAcquisitionFailed(composition.lifecycle)
             throw error
@@ -1629,7 +1631,7 @@ extension OfflineVMHost {
             let owner = BootstrapQualification(run:run,authority:authority,clock:clock,
                 probe:probe,executables:executables,proof:proof,lastClock:after)
             qualification=owner
-            let lifecycleHandle = try lifecycle.begin(handoff:handoff,onDrift:{ owner.topologyDrifted() })
+            let lifecycleHandle = try lifecycle.begin(handoff:handoff,onDrift:{ [weak owner] in owner?.topologyDrifted() })   // S2-R57
             try owner.installLifecycle(lifecycleHandle)
             let final = try clock.sample(); _ = try authority.check(final); try run.appliance.recheck()
             let postRecheck = try clock.sample(); _ = try authority.check(postRecheck)

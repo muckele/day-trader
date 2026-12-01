@@ -2648,7 +2648,19 @@ private final class FakeNativeVM: NativeVirtualMachine, @unchecked Sendable {
     var listenedPorts:[UInt32] { lock.withLock { _ports } }
     // Called as the bounded guest stop begins waiting (fix round 1: a signal during that wait).
     var onGuestWait:(@Sendable () -> Void)?
-    func serialIO() throws -> any SerialIO { guest }
+    // Fix round 2 (S2-R57): when set, serialIO() hands out what this makes instead of the guest, and keeps only a weak
+    // reference to it, so a test can see whether anything still holds the IO after the run.
+    var serialIOSource:(@Sendable () throws -> any SerialIO)?
+    private weak var _issued:AnyObject?
+    private var _issues = 0
+    var issued:AnyObject? { lock.withLock { _issued } }
+    var issues:Int { lock.withLock { _issues } }
+    func serialIO() throws -> any SerialIO {
+        guard let serialIOSource else { return guest }
+        let io = try serialIOSource()
+        lock.withLock { _issued = io as AnyObject; _issues += 1 }
+        return io
+    }
     func listen(receiver:Port4050Receiver, port:UInt32) throws { lock.withLock { _ports.append(port) }; guest.receiver = receiver }
     func start() throws { lock.withLock { _starts += 1; running = true }; guest.start() }
     var stopped:Bool { lock.withLock { !running } }
@@ -2741,7 +2753,9 @@ private final class NativeCLIWorld: @unchecked Sendable {
         effects = NativeHostEffects(platform:{ ("Darwin","arm64") },entitlement:{},
             host:{ hostReads.add(); return NativeCLIWorld.host },factory:factory,clock:clock,nonces:SerialCountingNonces(),
             signals:signals,brokers:spawner,
-            inertChannels:{ [self] uid in
+            // S2-R57 (m10(c)): weak, so this closure (kept in the world's own effects) never keeps the world alive.
+            inertChannels:{ [weak self] uid in
+                guard let self else { throw VMFailure.unavailable }
                 inertMade.add()
                 let set = try InertBrokerChannels.make(uid:uid)
                 let hook = lock.withLock { _inert = set; return _onInert }
@@ -2917,7 +2931,8 @@ extension BootstrapGateTests {
     @Test func sigint_during_probe_epoch_stops_vm_and_writes_failed_receipt() throws {
         for signal in [SIGINT,SIGTERM,SIGHUP] {   // S2-R56 m8: SIGHUP exactly as SIGTERM
             let world = try nativeCLIWorld { guest,world in
-                guest.mutateRequest = { number,request in if number == 21 { world.signals.fire(signal) }; return request }
+                let signals = world.signals   // S2-R57: the world's own closures never hold the world
+                guest.mutateRequest = { number,request in if number == 21 { signals.fire(signal) }; return request }
             }
             let result = world.cli(), effects = world.vm
             let receipt = world.written(world.receiptURL)
@@ -3216,7 +3231,7 @@ extension BootstrapGateTests {
         let base = Base()
         let world = try nativeCLIWorld { guest,world in
             let factory = world.factory
-            let hashes = { factory.made.first?.appliance.hashCounts["base"] }
+            let hashes = { [weak factory] in factory?.made.first?.appliance.hashCounts["base"] }   // the guest never holds its factory
             guest.onInit = { let value = hashes(); base.lock.withLock { base.atInit = value } }
             guest.mutateRequest = { number,request in
                 if number == 1 { let value = hashes(); base.lock.withLock { base.atChallenge = value } }   // at the initial CHALLENGE
@@ -3263,7 +3278,7 @@ extension BootstrapGateTests {
     @Test func measure_boot_without_a_terminal_exits_78_with_the_run_code() throws {
         let cases:[(String,String,(ScriptedSerialGuest,NativeCLIWorld) -> Void)] = [
             ("no READY","READY_TIMEOUT",{ guest,_ in guest.readyAfterMs = nil }),
-            ("a signal at INIT","CANCELLED",{ guest,world in guest.onInit = { world.signals.fire(SIGTERM) } }),
+            ("a signal at INIT","CANCELLED",{ guest,world in let signals = world.signals; guest.onInit = { signals.fire(SIGTERM) } }),
         ]
         for (name,code,configure) in cases {
             let world = try nativeCLIWorld(configure)
@@ -3279,10 +3294,11 @@ extension BootstrapGateTests {
     // failed before it.
     @Test func a_failure_recorded_before_the_signal_keeps_its_code() throws {
         let world = try nativeCLIWorld { guest,world in
+            let signals = world.signals
             guest.mutateRequest = { [unowned guest] number,request in
                 if number == 21 {
                     guest.receiver?.handle(stream:PayloadStream(Data()))   // outside any window: RECEIVER_FORBIDDEN
-                    world.signals.fire(SIGTERM)
+                    signals.fire(SIGTERM)
                 }
                 return request
             }
@@ -3295,7 +3311,8 @@ extension BootstrapGateTests {
         // during the bounded guest stop that follows) also keeps its code.
         let refused = try nativeCLIWorld { _,world in
             world.rawKeySequence = 1
-            world.vm.onGuestWait = { [unowned world] in world.signals.fire(SIGTERM) }
+            let signals = world.signals
+            world.vm.onGuestWait = { signals.fire(SIGTERM) }
         }
         let refusedResult = refused.cli()
         #expect(refused.written(refused.receiptURL)?["failureCode"] as? String == "ADMISSION_UNAVAILABLE")
@@ -3304,7 +3321,10 @@ extension BootstrapGateTests {
 
     // m8(a): a signal during supervision cancels the run there: FAILED CANCELLED, no wait for the guest, fewer than 15 checks.
     @Test func cancel_during_supervision_ends_the_run_cancelled() throws {
-        let world = try nativeCLIWorld { guest,world in guest.afterHandoff = { sequence in if sequence == 3 { world.signals.fire(SIGINT) } } }
+        let world = try nativeCLIWorld { guest,world in
+            let signals = world.signals
+            guest.afterHandoff = { sequence in if sequence == 3 { signals.fire(SIGINT) } }
+        }
         let clock = world.clock
         world.effects.pause = { CancellationClockPause(clock:clock,cancellation:$0) }
         let result = world.cli()
@@ -3312,5 +3332,67 @@ extension BootstrapGateTests {
         #expect(receipt?["verdict"] as? String == "BOOTSTRAP_CONFINEMENT_FAILED" && receipt?["failureCode"] as? String == "CANCELLED")
         #expect((supervision?["currentChecks"] as? Int).map { $0 >= 1 && $0 < 15 } == true)
         #expect(world.vm.hostStops == 1 && world.vm.guestWaits.isEmpty && result.status == 78)
+    }
+}
+
+// MARK: - Stage 2 Task 14b fix round 2 (ruling S2-R57)
+
+// The scripted guest's serial IO, holding the run configuration's own host IO (and with it the private pipes' loan) for as
+// long as it exists: the loan comes back only once nothing holds this IO.
+private final class LoanHoldingSerialIO: SerialIO, @unchecked Sendable {
+    private let guest:ScriptedSerialGuest, loan:any SerialIO
+    init(guest:ScriptedSerialGuest, loan:any SerialIO) { self.guest = guest; self.loan = loan }
+    func wait(writable:Bool, timeoutMs:Int) throws -> Bool { try guest.wait(writable:writable,timeoutMs:timeoutMs) }
+    func read(max:Int) throws -> Data { try guest.read(max:max) }
+    func write(_ data:Data) throws -> Int { try guest.write(data) }
+}
+
+extension BootstrapGateTests {
+    // S2-R57 (m10(c)): a native CLI world is released when its test lets go of it (nothing the world owns holds it), and its
+    // release removes its run directory and its read-back copy. Here the world's guest fires a signal from a closure, as
+    // several CLI tests do.
+    @Test func a_native_cli_world_is_released_and_removes_its_directories() throws {
+        weak var released:NativeCLIWorld?
+        var paths:[String] = [], ran = false
+        do {
+            let world = try nativeCLIWorld { guest,world in
+                let signals = world.signals
+                guest.afterHandoff = { sequence in if sequence == 3 { signals.fire(SIGINT) } }
+            }
+            ran = world.cli().status == 78 && FileManager.default.fileExists(atPath:world.receiptURL.path)
+            paths = [world.directory.path,world.readBack.path]
+            released = world
+        }
+        #expect(ran)
+        #expect(released == nil)
+        #expect(paths.count == 2 && paths.allSatisfy { !FileManager.default.fileExists(atPath:$0) })
+    }
+
+    // S2-R57 (contract S7): once a run ends nothing holds its port, so the IO the port read through is released and the run
+    // configuration's pipes have their loan back: close() closes them. On a PASSED gate run (its port began the admitted
+    // lifecycle), a cancelled one (its cancellation read the port's failure) and a measurement run.
+    @Test func the_port_and_its_serial_io_are_released_after_a_run() throws {
+        let cases:[(String,String,Int32,(ScriptedSerialGuest,NativeCLIWorld) -> Void)] = [
+            ("passed","bootstrap-check",0,{ _,_ in }),
+            ("cancelled in supervision","bootstrap-check",78,{ guest,world in
+                let signals = world.signals
+                guest.afterHandoff = { sequence in if sequence == 3 { signals.fire(SIGINT) } } }),
+            ("measurement","measure-boot",0,{ _,_ in }),
+        ]
+        for (name,command,status,configure) in cases {
+            let world = try nativeCLIWorld { guest,world in
+                configure(guest,world)
+                let factory = world.factory
+                world.vm.serialIOSource = { [unowned guest, weak factory] in
+                    guard let configuration = factory?.made.last else { throw VMFailure.descriptor }
+                    return LoanHoldingSerialIO(guest:guest,loan:try configuration.serialIO())
+                }
+            }
+            let result = world.cli(command)
+            let configuration = try #require(world.factory.made.first,"\(name)")
+            #expect(result.status == status && world.vm.issues == 1,"\(name)")
+            #expect(world.vm.issued == nil,"\(name)")   // the port, its CancellableSerialIO and this IO are gone
+            #expect(configuration.serial.close(),"\(name)")   // so the loan is back, and the pipes close
+        }
     }
 }

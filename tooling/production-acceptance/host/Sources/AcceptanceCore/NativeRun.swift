@@ -112,8 +112,10 @@ final class NativeRunParts: @unchecked Sendable {
         let made = SerialBootstrapPort(io:CancellableSerialIO(try machine.serialIO(),cancellation:cancellation),clock:effects.clock,
                                        receiver:receiver,devices:devices)
         port = made
-        // S2-R56 m4: a signal keeps a failure the port had already recorded.
-        cancellation.observeFailure { made.failure?.rawValue }
+        // S2-R56 m4: a signal keeps a failure the port had already recorded. S2-R57: the port is held weakly here, since the
+        // port holds its CancellableSerialIO, which holds this cancellation; once the run lets go of the port it is released,
+        // and its serial IO with it (contract S7: the IO then returns the pipes' loan).
+        cancellation.observeFailure { [weak made] in made?.failure?.rawValue }
     }
     // The run's failure code (S2-R48, S2-R56 m4): without a signal, the port's first failure, else the run's error. After a
     // signal, a failure recorded before it keeps its code (the port's at that instant, else an error caught before it);
