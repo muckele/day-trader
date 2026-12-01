@@ -660,6 +660,25 @@ enum BootstrapHandoff {
             }
         }
     }
+    // Stage 2 Task 14a fix round 1 (ruling S2-R53 M3): the one envelope and MAC check of a handoff, shared by verify and
+    // adoptNativeExpectation. DATA must be at most maxBytes and exactly the canonical {mac, payload, version:VERSION}; the
+    // MAC is HMAC-SHA256 under the capability's topology-admission key (C3) over the canonical payload, prefixed with the
+    // composition domain for version 2. Returns the payload; any failure is admissionUnavailable.
+    private static func authenticatedPayload(data:Data,capability:Data,version:Int) throws -> [String:Any] {
+        guard data.count <= maxBytes, capability.count == 32, version == 1 || version == 2 else { throw VMFailure.admissionUnavailable }
+        let envelope = try object(try JSONSerialization.jsonObject(with:data,options:[]))
+        guard Set(envelope.keys) == ["mac","payload","version"], integer(envelope["version"]) == version,
+              try canonical(envelope) == data else { throw VMFailure.admissionUnavailable }
+        let payload = try object(envelope["payload"]), supplied = try string(envelope["mac"])
+        guard hex(supplied,count:64), let suppliedData = Data(hexString:supplied) else { throw VMFailure.admissionUnavailable }
+        var signed = Data()
+        if version == 2 { signed.append(Data("acceptance:bootstrap-composition:v1\0".utf8)) }
+        signed.append(try canonical(payload))
+        let key = try ChannelKeys.derive(capability:capability,label:ChannelKeys.topologyAdmission)  // C3
+        guard equalMAC(suppliedData,Data(HMAC<SHA256>.authenticationCode(for:signed,using:SymmetricKey(data:key))))
+              else { throw VMFailure.admissionUnavailable }
+        return payload
+    }
     // Stage 2 Task 14a (contract S14; ruling S2-R2, scan X2): the native composition's expectation, adopted from its
     // initial HANDOFF, only after the envelope is canonical, version 2, and its MAC verifies under the run's
     // topology-admission key. Taken from the HANDOFF: probeEpochDigest, fixtureInventoryDigest, proxyRuntimeId,
@@ -668,17 +687,8 @@ enum BootstrapHandoff {
     // NETWORKLESS_V1. Nothing else is adopted, and the caller then verifies the same HANDOFF in full against it.
     static func adoptNativeExpectation(data:Data,capability:Data,rolePolicyDigest:String,epoch:Int) throws -> NativeBootstrapAdoption {
         do {
-            guard data.count <= maxBytes, capability.count == 32, hex(rolePolicyDigest,count:64),
-                  epoch >= 1, epoch <= 9007199254740991 else { throw VMFailure.admissionUnavailable }
-            let envelope = try object(try JSONSerialization.jsonObject(with:data,options:[]))
-            guard Set(envelope.keys) == ["mac","payload","version"], integer(envelope["version"]) == 2,
-                  try canonical(envelope) == data else { throw VMFailure.admissionUnavailable }
-            let payload = try object(envelope["payload"]), supplied = try string(envelope["mac"])
-            guard hex(supplied,count:64), let suppliedData = Data(hexString:supplied) else { throw VMFailure.admissionUnavailable }
-            let key = try ChannelKeys.derive(capability:capability,label:ChannelKeys.topologyAdmission)  // C3
-            let signed = Data("acceptance:bootstrap-composition:v1\0".utf8) + (try canonical(payload))
-            guard equalMAC(suppliedData,Data(HMAC<SHA256>.authenticationCode(for:signed,using:SymmetricKey(data:key))))
-                  else { throw VMFailure.admissionUnavailable }
+            guard hex(rolePolicyDigest,count:64), epoch >= 1, epoch <= 9007199254740991 else { throw VMFailure.admissionUnavailable }
+            let payload = try authenticatedPayload(data:data,capability:capability,version:2)
             let composition = try object(payload["composition"]), checkpoint = try object(composition["eventCheckpoint"])
             let probeEpoch = try string(composition["probeEpochDigest"]), fixture = try string(composition["fixtureInventoryDigest"])
             let proxy = try string(composition["proxyRuntimeId"]), source = try string(checkpoint["sourceIdentity"])
@@ -697,12 +707,7 @@ enum BootstrapHandoff {
         do {
             guard executables.manifestIdentity == nil || executables.manifestIdentity == manifestIdentity else { throw VMFailure.admissionUnavailable }
             let programPins = executables.pins
-            guard data.count <= maxBytes, capability.count == 32 else { throw VMFailure.admissionUnavailable }
-            let raw = try JSONSerialization.jsonObject(with:data,options:[]), envelope = try object(raw)
-            let wireVersion = composition == nil ? 1:2
-            guard Set(envelope.keys) == ["mac","payload","version"], integer(envelope["version"]) == wireVersion,
-                  try canonical(envelope) == data else { throw VMFailure.admissionUnavailable }
-            let payload = try object(envelope["payload"]), supplied = try string(envelope["mac"])
+            let payload = try authenticatedPayload(data:data,capability:capability,version:composition == nil ? 1:2)
             var payloadKeys:Set<String> = ["configIdentity","devices","expiresAt","manifestIdentity","observedMonotonic","observedWall","probes","proxy","roles","runId","sequence"]
             if composition != nil { payloadKeys.formUnion(["composition","hostChallenge"]) }
             guard Set(payload.keys) == payloadKeys else { throw VMFailure.admissionUnavailable }
@@ -714,13 +719,7 @@ enum BootstrapHandoff {
                       Array(answered.utf8) == Array(challenge.value.utf8) else { throw VMFailure.admissionUnavailable }
                 hostChallenge = answered
             } else if challenge != nil { throw VMFailure.admissionUnavailable }
-            guard hex(supplied,count:64), let suppliedData = Data(hexString:supplied) else { throw VMFailure.admissionUnavailable }
-            var bytes = Data()
-            if composition != nil { bytes.append(Data("acceptance:bootstrap-composition:v1\0".utf8)) }
-            bytes.append(try canonical(payload))
-            let key = try ChannelKeys.derive(capability:capability,label:ChannelKeys.topologyAdmission)  // C3
-            let calculated = Data(HMAC<SHA256>.authenticationCode(for:bytes,using:SymmetricKey(data:key)))
-            guard equalMAC(suppliedData,calculated), try string(payload["runId"]) == expectedRunID,
+            guard try string(payload["runId"]) == expectedRunID,
                   try string(payload["manifestIdentity"]) == manifestIdentity,
                   try string(payload["configIdentity"]) == configIdentity,
                   integer(payload["expiresAt"],1) == expiresAt,
@@ -844,8 +843,12 @@ fileprivate protocol BootstrapAdmissionComposition: BootstrapProbePort, AnyObjec
     func initialExpectation(handoff:Data) throws -> BootstrapCompositionExpectation
     // The expectation every later current check requires equality with.
     func currentExpectation() throws -> BootstrapCompositionExpectation
+    // Rechecks the run's artifacts, the appliance's base, kernel and initramfs included, each hashed once (S2-R52).
     func recheck(_ candidate:RunConfiguration) throws
     func acceptEvent(_ proof:AdmissionProof) throws
+    // Called once, just before admission returns its qualification (S2-R53 M1): nothing about the admission is
+    // committed before then.
+    func admissionCompleted() throws
 }
 
 public final class BootstrapQualification: BootstrapCleanupOwner, @unchecked Sendable {
@@ -993,13 +996,19 @@ public final class BootstrapQualification: BootstrapCleanupOwner, @unchecked Sen
             guard !failed, busy == token, generation == admittedGeneration else { throw VMFailure.terminal }
         }
     }
+    // Stage 2 Task 14a fix round 1 (ruling S2-R52): one recheck point. A composition's own recheck covers the appliance
+    // (base, kernel and initramfs), so the appliance is rechecked on its own only without a composition; each artifact
+    // is hashed once per point. The points themselves stay where they were.
+    private func recheckRun() throws {
+        if let composition { try composition.recheck(run) } else { try run.appliance.recheck() }
+    }
     private func resample(token:UUID,generation admittedGeneration:Int) throws -> AdmissionProof {
-        _ = try checkedSample(); try run.appliance.recheck(); try composition?.recheck(run)
+        _ = try checkedSample(); try recheckRun()
         // C2: a fresh one-use current challenge, issued at this host sample.
         let issued = try checkedSample()
         let challenge = try composition?.challenges.issue(kind:.current,at:issued)
         let data = try probe.capture(ids:BootstrapProbeID.allCases,challenge:challenge)
-        let after = try checkedSample(); try run.appliance.recheck(); try composition?.recheck(run)
+        let after = try checkedSample(); try recheckRun()
         let final = try checkedSample()
         let current = try BootstrapHandoff.verify(data:data,expectedRunID:run.binding.runID,
             manifestIdentity:run.appliance.manifest.digest,configIdentity:run.binding.configIdentity,
@@ -1061,7 +1070,7 @@ public final class BootstrapQualification: BootstrapCleanupOwner, @unchecked Sen
             // literal-wire qualification is refused before any capture or preparation, and is terminal afterwards.
             guard composition != nil else { throw VMFailure.admissionUnavailable }
             let current = try resample(token:reservation.0,generation:reservation.1)
-            try run.appliance.recheck(); try composition?.recheck(run); _ = try checkedSample()
+            try recheckRun(); _ = try checkedSample()
             let original=activation.cleanup
             try beginPreparation(original,reservation.0,reservation.1)
             let transaction = try activation.prepareBrowser(proof:current)
@@ -1070,10 +1079,10 @@ public final class BootstrapQualification: BootstrapCleanupOwner, @unchecked Sen
             try assertCurrent(reservation.0,reservation.1)
             try transaction.activate(authorize:{ [weak self] in
                 guard let self else { throw VMFailure.terminal }
-                try self.run.appliance.recheck(); try self.composition?.recheck(self.run); _ = try self.checkedSample()
+                try self.recheckRun(); _ = try self.checkedSample()
                 try self.assertCurrent(reservation.0,reservation.1)
             })
-            try run.appliance.recheck(); try composition?.recheck(run); _ = try checkedSample()
+            try recheckRun(); _ = try checkedSample()
             try lock.withLock {
                 guard !failed, busy == reservation.0, generation == reservation.1 else { throw VMFailure.terminal }
                 busy=nil
@@ -1247,6 +1256,7 @@ extension BootstrapCompositionV1: BootstrapAdmissionComposition {
     fileprivate func claimAdmission() -> Bool { claimOffline() }
     fileprivate func initialExpectation(handoff:Data) throws -> BootstrapCompositionExpectation { expectation }
     fileprivate func currentExpectation() throws -> BootstrapCompositionExpectation { expectation }
+    fileprivate func admissionCompleted() throws {}
 }
 
 // MARK: - Stage 2 Task 14a: the native host qualification (contract S14; scan X2, X26; rulings S2-R2, S2-R50, S2-R51)
@@ -1258,7 +1268,7 @@ extension BootstrapCompositionV1: BootstrapAdmissionComposition {
 //   proxyRuntimeId, the event source id and the original role rows, and the host has no prior source for them. They are
 //   taken from the first HANDOFF only after its MAC verifies under the run's topology-admission key (trust on first use;
 //   the guest bootstrap is trusted, AMEND:23-29, and the MAC is keyed by the host capability), then that HANDOFF is
-//   verified in full against them, and only an admitted HANDOFF commits them. Every later current check requires
+//   verified in full against them, and only a completed admission commits them (S2-R53 M1). Every later current check requires
 //   equality (BootstrapHandoff.verify against currentExpectation()).
 // - rolePolicyDigest and epoch are the host's (S2-R51 Q3): the manifest's rolePolicy component SHA-256 and 1. The guest
 //   only carries rolePolicyDigest as an asserted identity it shares with the proxy (proxy.py), never recomputing it;
@@ -1299,6 +1309,8 @@ final class NativeBootstrapEventCheckpoints: BootstrapOwnedLifecycle, @unchecked
 final class NativeBootstrapPopulationAuthority: @unchecked Sendable {
     // The seven program pins INIT carries (contract S7, S14); read-only.
     var programPins:[String:String] { executables.pins }
+    // Stage 2 Task 14a fix round 1 (S2-R52): the inventory's hash counts (InstalledExecutableInventory.hashCounts).
+    var hashCounts:[String:Int] { inventory.hashCounts }
     fileprivate let executables:BootstrapExecutableAuthority
     private let run:RunConfiguration, inventory:InstalledExecutableInventory, channelOwners:[ObjectIdentifier]
     private init(run:RunConfiguration,inventory:InstalledExecutableInventory,executables:BootstrapExecutableAuthority) {
@@ -1333,8 +1345,7 @@ final class NativeBootstrapComposition: BootstrapProbePort, @unchecked Sendable 
     // The host-fixed rolePolicyDigest (S2-R51 Q3): the manifest's rolePolicy component SHA-256. INIT and the expectation
     // both take it from here.
     static func rolePolicyDigest(for manifest:ApplianceManifest) throws -> String {
-        guard let digest = manifest.componentSHA256("rolePolicy"), digest.utf8.count == 64,
-              digest.utf8.allSatisfy({ (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }) else { throw VMFailure.admissionUnavailable }
+        guard let digest = manifest.componentSHA256("rolePolicy"), NativeSidecar.hex64(digest) else { throw VMFailure.admissionUnavailable }
         return digest
     }
     let rolePolicyDigest:String
@@ -1343,7 +1354,7 @@ final class NativeBootstrapComposition: BootstrapProbePort, @unchecked Sendable 
     private let run:RunConfiguration, population:NativeBootstrapPopulationAuthority, channelOwners:[ObjectIdentifier]
     private let lock = NSLock()
     private var claimed = false, candidate:NativeBootstrapAdoption?, admitted:NativeBootstrapAdoption?
-    // The adoption, once the initial HANDOFF was admitted; nil before (read-only).
+    // The adoption, once admission completed (S2-R53 M1); nil before, and after a failed admission (read-only).
     var adoption:NativeBootstrapAdoption? { lock.withLock { admitted } }
     fileprivate init(run:RunConfiguration,port:SerialBootstrapPort,population:NativeBootstrapPopulationAuthority,
                      clock:any BrokerClock,nonces:any BootstrapNonceSource) throws {
@@ -1382,15 +1393,23 @@ extension NativeBootstrapComposition: BootstrapAdmissionComposition {
         guard candidate.appliance === run.appliance, sameRunBinding(candidate.binding,run.binding), candidate.capability == run.capability,
               (candidate.channels.broker + candidate.channels.console).map(ObjectIdentifier.init) == channelOwners,
               events.active else { throw VMFailure.admissionUnavailable }
-        try run.appliance.manifest.requireNativeComposition(); try run.appliance.recheck()
+        // The population's recheck (the inventory's pins) hashes the base, kernel and initramfs once each, with each
+        // read-back program and the member bytes (S2-R52): no separate appliance recheck here.
+        try run.appliance.manifest.requireNativeComposition()
         try population.recheck(candidate)
     }
-    // Each admitted HANDOFF's checkpoint; the initial one (sequence 1) also commits the adoption it was verified against.
+    // Each admitted HANDOFF's checkpoint. Before admission completes, only the initial HANDOFF (sequence 1), verified
+    // against the candidate adoption, is accepted.
     fileprivate func acceptEvent(_ proof:AdmissionProof) throws {
         try events.finishCapture(checkpoint:proof.eventCheckpointSequence)
         try lock.withLock {
-            guard admitted == nil else { return }
-            guard let candidate, proof.sequence == 1 else { throw VMFailure.admissionUnavailable }
+            guard admitted != nil || (candidate != nil && proof.sequence == 1) else { throw VMFailure.admissionUnavailable }
+        }
+    }
+    // S2-R53 M1: the adoption is committed here, when admission returns its qualification, and never before.
+    fileprivate func admissionCompleted() throws {
+        try lock.withLock {
+            guard admitted == nil, let candidate else { throw VMFailure.admissionUnavailable }
             admitted = candidate; self.candidate = nil
         }
     }
@@ -1405,7 +1424,7 @@ enum NativeVMHost {
     static func composeBootstrap(run:RunConfiguration,port:SerialBootstrapPort,population:NativeBootstrapPopulationAuthority,
         clock:any BrokerClock,nonces:any BootstrapNonceSource = SystemBootstrapNonceSource()) throws -> NativeBootstrapComposition {
         try run.appliance.manifest.requireNativeComposition()   // scan X26, Task 2 m1: first, on the native path
-        try run.appliance.recheck(); try population.recheck(run)
+        try population.recheck(run)   // covers the appliance's artifacts too (S2-R52)
         return try NativeBootstrapComposition(run:run,port:port,population:population,clock:clock,nonces:nonces)
     }
     static func bootstrapCheck(run:RunConfiguration,composition:NativeBootstrapComposition) throws -> BootstrapQualification {
@@ -1542,7 +1561,9 @@ fileprivate func admitComposition(run:RunConfiguration,composition:any Bootstrap
         let postRecheck=try clock.sample(); _=try authority.check(postRecheck)
         guard final.wall >= after.wall, final.monotonic >= after.monotonic,
               postRecheck.wall >= final.wall, postRecheck.monotonic >= final.monotonic else { throw VMFailure.clock }
-        _=try owner.currentProofWithoutActivation(); return owner
+        _=try owner.currentProofWithoutActivation()
+        try composition.admissionCompleted()   // S2-R53 M1: the last step; nothing is committed before it
+        return owner
     } catch let error as VMFailure {
         if let qualification { qualification.latch() } else { acquisition?.latch() }
         if let qualification, qualification.cleanupUncertain { throw BootstrapCleanupFailure(cleanup:qualification) }

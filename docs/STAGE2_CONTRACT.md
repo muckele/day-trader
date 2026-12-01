@@ -522,6 +522,11 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
       - Per the carry, the field names follow `ReceiverCatalogueEntry`. The shape and endpoint fields are therefore not in the sidecar. `ReceiverInventory.build` derives them on the host (the `receiver_shape` rule and the NETWORKLESS_V1 endpoints), and the SERIAL_FRAMES INIT vector binds that rule to the guest. The writer spells no endpoint.
       - `sampleDigests` maps exactly the 16 helper samples to their artifacts' SHA-256; never 64 zeros.
       - The host binds `manifestDigest`, then builds INIT's `receiverInventory` with `ReceiverInventory.build(catalogue:sampleDigests:)`.
+      - **One derivation, and its source** (ruling S2-R53 M5).
+        - The writer's rows come from one function, `assemble.receiver_catalogue_rows(probe)`: the probe catalogue's `PROBES` order, and each operation's `HELPER_SAMPLES` id (its name after the role prefix) or `None`.
+        - The RECEIVER_ROWS vector carries the 12 projection rows, not catalogue rows, so it has no catalogue derivation to share. The source S2-R46 names is the probe catalogue that `tests/guest/probe_fixtures.py`'s `ReceiverInventoryPolicy` checks INIT against.
+        - `appliance_test.py` checks the writer's rows with that policy itself: an INIT inventory built from the sidecar is accepted, and one with a moved helper sample is refused. Its expectation does not restate the writer's rule.
+        - **The `tests/guest` dependency stays.** `assemble.py` loads `tests/guest/confinement_probe.py` by path, under its own module name, and reads only `PROBES` and `HELPER_SAMPLES`. That module's body only binds constants, classes and functions. Its one load of guest code, `_confinement()`, runs only inside functions the writer never calls, so no `guest/` module is loaded. `appliance_test.py` checks this in a fresh interpreter.
       - **The S2-R46 note.** The manifest carries no helper-sample identity: none of its base or payload component ids (the schema's identity ids) names a sample. So the sample digests are bound to no manifest identity. They rest on the guest's re-check of INIT (`ReceiverInventoryPolicy`, and `pin_sample`'s hash at use, scan X7). A wrong sidecar fails closed and cannot give a false pass.
     - **`runtime-identity.json`** (S2-R51 Q1) is `{version:1, manifestDigest, libcPath, libcSHA256, buildEpochMs}`. It is "finalize's build record" for these fields (above).
       - The host binds `manifestDigest`.
@@ -534,6 +539,23 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
       - the native population's seven pins.
 
       Task 14a's native composition tests make exactly this call (`BootstrapGateTests` `nativeRun`).
+    - **The private serial pipes' ownership** (ruling S2-R53 M2; `VMConfiguration.swift`). For Task 14b:
+      - Only `PrivateSerialPipes` closes the four pipe ends, in `close()` or when it is released.
+      - VZ's two `FileHandle`s are `closeOnDealloc:false`, and the host ends are lent, never handed over.
+      - The `VMRunConfiguration` that owns the pipes must outlive any VM built from its `configuration`.
+      - The host's serial IO comes from `VMRunConfiguration.serialIO()`, a `PipeSerialIO` that holds the pipes open for as long as it exists. Nothing else closes or wraps the raw ends.
+    - **The host's hash budget per guest wait** (ruling S2-R52). Each recheck point hashes each artifact at most once. No recheck point was removed: admission's points and `resample`'s before-issue and after-arrival points all stay (P15).
+      - **Points per gap.** Counted per guest wait of 10000 ms (above), as `native_rechecks_hash_each_artifact_once_per_point` pins them:
+        - INIT to the initial CHALLENGE: 4 full hashes of each of the base, kernel and initramfs, and 3 of each read-back program and of its member bytes. The points are `composeBootstrap`, admission's entry, `RunAuthority`'s (appliance only) and admission's pre-challenge recheck.
+        - The initial HANDOFF to the first current CHALLENGE: 4 of each. The points are admission's after-arrival, final and current-proof rechecks, then the first check's before-issue recheck.
+        - Between consecutive current CHALLENGEs: 2 of each, the after-arrival and the next before-issue recheck.
+        - One native admission as a whole is 7 and 6; each current check is 2.
+      - **Size and throughput assumption.**
+        - The base is at most 2 GiB and the seven programs at most 0.5 GB, hashed twice per point: once from the file, once in memory.
+        - CryptoKit SHA-256 measured 3.0 GB/s in memory on this host (Apple M3 Pro; `$RM_EVIDENCE/task-14a/hash-throughput`). Page-cache reads are assumed to keep at least 1.5 GB/s, read in up to 1 MiB chunks.
+        - The worst gap, the first (about 4 × 2.15 GB + 3 × 2 × 0.5 GB ≈ 11.6 GB), then costs about 3.9 s at the measured rate and about 7.7 s at the assumed floor, under the guest's 10000 ms wait.
+        - Task 14b can shorten that gap by calling `composeBootstrap` before INIT (the port exists before `open`), which leaves 3 points in it.
+      - **Phase 3 measures it.** Task 21's measurement boots record the host's hash time per gap from the host's own log, beside the measurement record; it is not a receipt field and not one of M01–M28. A gap over 8000 ms is an owner stop: an S2-R6 amendment, for example an identity-only base check between full hashes, never a silently dropped point.
   - **Cost if wrong:** a later framing clash with the Stage 4 credential frame costs one revision (one or two days).
 - **Owning task:** Task 12 (guest side), Task 12b (the PROXY child's admission and the final `proxyPolicy`), Task 13 (host side), Task 14a (the INIT input sidecars; rulings S2-R46, S2-R50, S2-R51).
 
@@ -921,10 +943,10 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
     - **The native composition (S2-R2).** `NativeVMHost.qualifyBootstrapPopulation`, `composeBootstrap` and `bootstrapCheck` admit through the offline composition's own admission (`admitComposition`, the same `BootstrapQualification` and `BootstrapHandoff.verify`), over the serial port as probe and lifecycle.
       - **Population.** The native population authority wraps `InstalledExecutableInventory.native`. Its pins are the qualified `BootstrapExecutableAuthority`'s, and every recheck re-runs the inventory's pins.
       - **Adoption.**
-        - The expectation is adopted from the initial HANDOFF only after its envelope is canonical, version 2, and MAC-verified under the run's topology-admission key.
+        - The expectation is adopted from the initial HANDOFF only after its envelope is canonical, version 2, and MAC-verified under the run's topology-admission key. One helper, `BootstrapHandoff.authenticatedPayload`, makes that envelope and MAC check for both adoption and `verify` (ruling S2-R53 M3).
         - What is adopted: `probeEpochDigest`, `fixtureInventoryDigest`, `proxyRuntimeId`, `eventCheckpoint.sourceIdentity` (and `lostCount`), and the original `roleRuntime`. The role rows are kept as a canonical copy that passes `validateRoleRuntimeV1` against itself.
         - The same HANDOFF is then verified in full against that expectation.
-        - The adoption is committed only when that HANDOFF is admitted (sequence 1). A refused HANDOFF adopts nothing, and `NativeBootstrapComposition.adoption` stays nil.
+        - The adoption is committed only when admission completes, as its last step before returning the qualification (`admissionCompleted`; ruling S2-R53 M1). A refused HANDOFF, or an admission that fails later (for example after the lifecycle began), adopts nothing, and `NativeBootstrapComposition.adoption` stays nil. S2-R48's receipt fields read it as the admitted HANDOFF's.
         - Every later current check requires equality with the adopted values.
       - **Host-fixed values** (S2-R51 Q3):
         - `rolePolicyDigest` is the manifest's `rolePolicy` component SHA-256 (`NativeBootstrapComposition.rolePolicyDigest(for:)`), the value INIT carries. The guest only carries it as an identity the bootstrap and the proxy both assert (`proxy.py` compares it with the binding), and never recomputes it.
@@ -1006,6 +1028,9 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
 | S2-R48 | Task 15 review routes.<br>• **Task 14:** passes `runFailure: runFailureCode(port:error:)` on every path; takes the admission's `lostCount`, `probeEpochDigest` and `fixtureInventoryDigest` from the admitted HANDOFF and the S2-R2 adoption; keeps the `GATE_RECEIPT_EXCHANGE`/`GATE_RECEIPT_INPUT` unset line in every later script copy.<br>• **Task 18:** writes `build.json` and the `--artifacts` names as S12 defines them, and keeps the v2 manifest within the verifier's 64 KiB bound. | S12 |
 | S2-R50 | Task 14 is split: 14a (the native members and inventory, the three sidecar readers and their vectors, the native composition, the run configuration, the `activateBrowser` guard and N2) and then 14b (the entitlement, the native VM start and stop, port 4050's VZ wiring, the CLI, receipts and signals), each with its own review. The plan's 6-day estimate plus the carries was too large for one reviewable diff, and the halves share no new code path. | S7, S8, S14 |
 | S2-R51 | The CLI inputs. Q1: `runtime-identity.json` `{version:1, manifestDigest, libcPath, libcSHA256, buildEpochMs}` is `finalize`'s build record for these fields, and INIT's `imageSHA256` is the manifest's base output. Q2: the artifacts and the three sidecars sit in the manifest's directory (`finalize --out`, the verifier's `--artifacts`), and `build.json` is read from `--readback`. Q3: `rolePolicyDigest` is the manifest's `rolePolicy` component SHA-256, and `epoch` is 1. Q4: `release.json` is canonical `{version:1, expectedRelease, candidateRelease, publicKey, maxAgeMs, notBefore, releaseDeadline}`, and the capability is minted in memory per run (Task 14b). Q5: `coverageDigest` is the SHA-256 of `appliance/abi-coverage-v2.json`, and `eventReferenceDigest` is the manifest's `bootstrapComposition.referenceDigest` (Task 14b). | S7, S12, S14 |
+| S2-R52 | Task 14a review I1. Each recheck point hashes each artifact (base, kernel, initramfs, each read-back program) at most once. The back-to-back duplicates are removed, never a recheck point: admission's points and `resample`'s before-issue and after-arrival points stay (P15). S7 records the hash budget per guest-wait gap, the size and throughput assumption, and a Phase 3 measurement against the 10000 ms waits, a gap over 8000 ms being an S2-R6 amendment. A counting test pins the per-gap counts. | S7, S14 |
+| S2-R53 | Task 14a review minors, done in fix round 1. M1: the adoption is committed only when admission completes. M2: the descriptor ownership of `PrivateSerialPipes` and `VMRunConfiguration`, with `serialIO()` holding the pipes. M3: one authenticated-payload helper for adoption and `verify`. M4: one lowercase-hex helper. M5: the catalogue rows have one derivation, checked by an independent expectation (the guest's `ReceiverInventoryPolicy`); the `tests/guest` dependency is recorded. M6: test diagnosability. | S7, S14 |
+| S2-R54 | Task 14a review M10. Every later `broad.sh` or `swift-one.sh` copy runs the `test_native_sidecars_export` producer and unsets `NATIVE_SIDECARS_EXCHANGE`/`NATIVE_SIDECARS_INPUT` with the GATE_RECEIPT pair; the canonical copies are in `$RM_EVIDENCE/task-14a/`. This extends the plan's producer list. | S7 |
 
 ## Scope and no-weakening
 

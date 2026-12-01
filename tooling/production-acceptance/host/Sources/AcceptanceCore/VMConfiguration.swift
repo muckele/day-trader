@@ -145,6 +145,9 @@ private final class RetainedArtifact: @unchecked Sendable {
     private var fd:Int32 = -1
     private let lock = NSLock()
     private var original = stat()
+    // Stage 2 Task 14a fix round 1 (ruling S2-R52): the full-file hashes made of this artifact so far, an observation only.
+    private var _hashes = 0
+    var hashes:Int { lock.withLock { _hashes } }
     init(url:URL,hash:String,size:Int) throws {
         self.url = url; self.hash = hash; self.size = size
         guard url.isFileURL else { throw ApplianceFailure.artifactMismatch }
@@ -159,9 +162,10 @@ private final class RetainedArtifact: @unchecked Sendable {
         s.st_dev == original.st_dev && s.st_ino == original.st_ino && s.st_size == original.st_size && s.st_mode == original.st_mode && s.st_uid == original.st_uid && s.st_gid == original.st_gid && s.st_nlink == 1 && s.st_mtimespec.tv_sec == original.st_mtimespec.tv_sec && s.st_mtimespec.tv_nsec == original.st_mtimespec.tv_nsec && s.st_ctimespec.tv_sec == original.st_ctimespec.tv_sec && s.st_ctimespec.tv_nsec == original.st_ctimespec.tv_nsec
     }
     private func consume(capture:Bool) throws -> Data {
+        _hashes += 1   // under the lock, as every caller holds it
         var observed = stat(), path = stat()
         guard fstat(fd,&observed) == 0, same(observed), lstat(url.path,&path) == 0, same(path) else { throw ApplianceFailure.inputChanged }
-        var hasher = SHA256(), result = Data(), offset = 0, buffer = [UInt8](repeating:0,count:65536)
+        var hasher = SHA256(), result = Data(), offset = 0, buffer = [UInt8](repeating:0,count:max(1,min(size,1048576)))   // up to 1 MiB reads (S2-R52)
         while offset < size {
             let count = buffer.withUnsafeMutableBytes { pread(fd,$0.baseAddress!,min($0.count,size-offset),off_t(offset)) }
             guard count > 0 else { throw ApplianceFailure.inputChanged }
@@ -172,8 +176,13 @@ private final class RetainedArtifact: @unchecked Sendable {
         return result
     }
     func check() throws { try lock.withLock { _ = try consume(capture:false) } }
-    func checkSafe() throws {
+    // The mode the artifact was retained with has no other-write, group-write, set-id or sticky bit; check() then requires
+    // the current mode to be that same mode. No hash here (Stage 2 Task 14a fix round 1, S2-R52).
+    func requireSafeMode() throws {
         guard original.st_mode & 0o7022 == 0 else { throw ApplianceFailure.artifactMismatch }
+    }
+    func checkSafe() throws {
+        try requireSafeMode()
         try check()
     }
     func bytes() throws -> Data {
@@ -188,8 +197,11 @@ public final class ArtifactVerifiedAppliance: @unchecked Sendable {
     private let artifacts:[String:RetainedArtifact]
     fileprivate init(manifest:ApplianceManifest,artifacts:[String:RetainedArtifact]) { self.manifest = manifest; self.artifacts = artifacts }
     public func recheck() throws { for id in artifacts.keys.sorted() { try artifacts[id]!.check() } }
-    fileprivate func recheckPopulationBase() throws { try recheck(); try artifacts["base"]!.checkSafe() }
+    // The appliance recheck plus the base's safe mode, hashing the base once (S2-R52; it was hashed twice).
+    fileprivate func recheckPopulationBase() throws { try artifacts["base"]!.requireSafeMode(); try recheck() }
     public func artifactBytes(_ id:String) throws -> Data { guard let artifact = artifacts[id] else { throw ApplianceFailure.artifactMismatch }; return try artifact.bytes() }
+    // Stage 2 Task 14a fix round 1 (S2-R52): full-file hashes made of each artifact so far (base, kernel, initramfs).
+    var hashCounts:[String:Int] { artifacts.mapValues(\.hashes) }
     // Fixed policy projection: a complete plan, but deliberately incomplete VZ object
     // until a future admitted adapter supplies read-only base and private serial handles.
     public var plan: VMConfigurationPlan { VMConfigurationPlan(manifest:manifest) }
@@ -263,6 +275,11 @@ public final class ArtifactVerifiedAppliance: @unchecked Sendable {
 // never supplied by a caller. The VM reads the guest's input from GUEST INPUT's read end and writes the guest's output to
 // GUEST OUTPUT's write end; the host keeps the other two ends (PipeSerialIO's guestOutputRead and guestInputWrite). Every
 // end is close-on-exec, so no child of the launcher inherits one. Each end's FIFO identity is recorded at creation.
+// Ownership (Stage 2 Task 14a fix round 1, ruling S2-R53 M2; contract S7): only PrivateSerialPipes closes these four
+// descriptors, in close() or when it is released. VZ's two FileHandles are made closeOnDealloc:false, and the host's two
+// raw ends are lent, never handed over: nothing else may close them. The VMRunConfiguration that owns these pipes must
+// therefore outlive the VM built from its configuration; a host IO over the host ends comes from serialIO(), which holds
+// the pipes open for as long as the IO exists.
 public final class PrivateSerialPipes: @unchecked Sendable {
     let vmRead:FileHandle, vmWrite:FileHandle
     let hostGuestOutputRead:Int32, hostGuestInputWrite:Int32
@@ -303,13 +320,29 @@ public final class PrivateSerialPipes: @unchecked Sendable {
     }
 }
 
-// The configuration a run starts from: the VZ configuration and the private serial pipes it is attached to.
+// The configuration a run starts from: the VZ configuration and the private serial pipes it is attached to. It owns the
+// pipes (PrivateSerialPipes above): keep it alive for as long as a VM built from `configuration` runs.
 public final class VMRunConfiguration: @unchecked Sendable {
     public let configuration:VZVirtualMachineConfiguration
     let serial:PrivateSerialPipes
     fileprivate init(configuration:VZVirtualMachineConfiguration, serial:PrivateSerialPipes) {
         self.configuration = configuration; self.serial = serial
     }
+    // The host's serial IO over the guest-output read end and the guest-input write end (Task 13's PipeSerialIO, which
+    // makes both non-blocking and never closes them). The IO holds the pipes, so they stay open while it exists.
+    func serialIO() throws -> any SerialIO { try OwnedPipeSerialIO(pipes:serial) }
+}
+// PipeSerialIO plus a strong reference to the pipes it reads and writes (ruling S2-R53 M2).
+private final class OwnedPipeSerialIO: SerialIO, @unchecked Sendable {
+    private let pipes:PrivateSerialPipes, io:PipeSerialIO
+    init(pipes:PrivateSerialPipes) throws {
+        guard pipes.intact else { throw VMFailure.descriptor }
+        self.pipes = pipes
+        io = try PipeSerialIO(guestOutputRead:pipes.hostGuestOutputRead,guestInputWrite:pipes.hostGuestInputWrite)
+    }
+    func wait(writable:Bool, timeoutMs:Int) throws -> Bool { try io.wait(writable:writable,timeoutMs:timeoutMs) }
+    func read(max:Int) throws -> Data { try io.read(max:max) }
+    func write(_ data:Data) throws -> Int { try io.write(data) }
 }
 public struct VMConfigurationPlan: Sendable, Equatable {
     public let manifestDigest:String, cpuCount:Int, memoryBytes:UInt64
@@ -375,7 +408,11 @@ final class ValidatedExecutableMembers: @unchecked Sendable {
         }
         return ValidatedExecutableMembers(manifest:manifest,records:records,snapshots:bytes,origin:.offline(origin))
     }
+    // Stage 2 Task 14a fix round 1 (S2-R52): how many times the member bytes were re-hashed, an observation only.
+    private let countLock = NSLock(); private var _rechecks = 0
+    var recheckCount:Int { countLock.withLock { _rechecks } }
     fileprivate func recheck() throws {
+        countLock.withLock { _rechecks += 1 }
         for row in records {
             guard let data=snapshots[row.installedPath], data.count == row.sizeBytes,
                   applianceHash(data) == row.memberSHA256 else { throw ApplianceFailure.inputChanged }
@@ -406,7 +443,8 @@ final class InstalledExecutableInventory: @unchecked Sendable {
     //   with its member's SHA-256 and size;
     // - each file retained as a RetainedArtifact whose bytes hash to its member record, safe (no write or set-id bit) and
     //   single-linked (artifactMismatch).
-    // The members and the base are rechecked before and after, as pins(manifest:) does on every call.
+    // Each artifact is hashed once here (S2-R52): the members and the base, then each read-back file as it is retained.
+    // pins(manifest:), which BootstrapExecutableAuthority.qualify calls next, rechecks all of them again.
     static func native(members:ValidatedExecutableMembers,appliance:ArtifactVerifiedAppliance,readBack:URL) throws -> InstalledExecutableInventory {
         guard case .native(let origin) = members.origin else { throw ApplianceFailure.qualificationUnavailable }
         let manifest = appliance.manifest
@@ -422,19 +460,20 @@ final class InstalledExecutableInventory: @unchecked Sendable {
                   else { throw ApplianceFailure.artifactMismatch }
             let owner = try RetainedArtifact(url:readBack.appendingPathComponent(NativeSidecar.readBackName(row.installedPath)),
                                              hash:row.memberSHA256,size:row.sizeBytes)
-            try owner.checkSafe(); installed[row.installedPath] = owner
+            try owner.requireSafeMode(); installed[row.installedPath] = owner   // retaining it hashed it
         }
-        try members.recheck(); try appliance.recheckPopulationBase()
-        for owner in installed.values { try owner.checkSafe() }
         return InstalledExecutableInventory(members:members,appliance:appliance,installed:installed)
     }
+    // Stage 2 Task 14a fix round 1 (S2-R52): full-file hashes of each read-back program so far (by installed path), and
+    // the member-bytes re-hashes ("members"). An observation only.
+    var hashCounts:[String:Int] { installed.mapValues(\.hashes).merging(["members":members.recheckCount]) { $1 } }
     // compA M-5: executed by the Task 14a tests (contract S14) through native(members:appliance:readBack:).
+    // One recheck point (S2-R52): each read-back program, the member bytes, the base, kernel and initramfs hashed once.
     func pins(manifest:ApplianceManifest) throws -> [String:String] {
         try manifest.requireComposition()
         try manifest.requireNativeComposition()
         guard manifest.digest == appliance.manifest.digest, manifest.digest == members.manifestDigest,
               (manifest.document["provenance"] as! [String:Any])["assemblyMode"] as? String == "NATIVE_ARM64_LINUX" else { throw ApplianceFailure.identityMismatch }
-        try members.recheck(); try appliance.recheckPopulationBase()
         guard Set(installed.keys) == Set(members.records.map(\.installedPath)) else { throw ApplianceFailure.artifactMismatch }
         for row in members.records {
             guard let owner=installed[row.installedPath], owner.hash == row.memberSHA256, owner.size == row.sizeBytes else { throw ApplianceFailure.artifactMismatch }

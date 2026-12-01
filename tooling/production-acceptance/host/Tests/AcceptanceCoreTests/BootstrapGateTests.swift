@@ -2363,7 +2363,8 @@ extension BootstrapGateTests {
     // payload at a sequence). The port's device attestation is the run configuration's.
     fileprivate func nativeRun(initial:Int = 1, rawKey:Bool = false,
                                change:((Int,[String:Any]) -> [String:Any])? = nil,
-                               handoffRolePolicy:String? = nil, handoffEpoch:Int = 1, handoffGeneration:Int = 1) throws -> NativeRun {
+                               handoffRolePolicy:String? = nil, handoffEpoch:Int = 1, handoffGeneration:Int = 1,
+                               onHandoff:((Int) -> Void)? = nil) throws -> NativeRun {
         let n = try NativeApplianceFixture(), appliance = try n.verified(), m = appliance.manifest
         let run = try BootstrapRunFixture(appliance:appliance,durationMs:60000).run
         let members = try ValidatedExecutableMembers.native(manifest:m,records:try n.records(),bytes:try n.readBackBytes())
@@ -2377,7 +2378,8 @@ extension BootstrapGateTests {
         let rows = try #require(try n.document("executable-members.json")["members"] as? [[String:Any]])
         let pins = Dictionary(uniqueKeysWithValues:rows.map { ($0["installedPath"] as! String,$0["memberSHA256"] as! String) })
         let guest = ScriptedSerialGuest(clock:clock) { challenge,sequence in
-            try self.compositionHandoff(run,originals:originals,sequence:sequence,epoch:sequence == initial ? handoffEpoch:1,
+            onHandoff?(sequence)
+            return try self.compositionHandoff(run,originals:originals,sequence:sequence,epoch:sequence == initial ? handoffEpoch:1,
                 generation:sequence == initial ? handoffGeneration:1,challenge:challenge,rawKey:rawKey && sequence == initial,
                 rolePolicyDigest:sequence == initial ? (handoffRolePolicy ?? rolePolicyDigest):rolePolicyDigest,programPins:pins,
                 mutate:change.map { edit in { edit(sequence,$0) } })
@@ -2407,8 +2409,8 @@ extension BootstrapGateTests {
         #expect(port.preparations == 0 && port.handle.calls == 0 && probe.requested.count == 1)
         #expect(throws:VMFailure.terminal) { _ = try qualificationWithoutComposition.currentProofWithoutActivation() }
         // A qualification from the native constructor activates (its composition answers the current challenge).
-        let r = try #require(try? nativeRun())
-        let q = try #require(try? NativeVMHost.bootstrapCheck(run:r.run,composition:try compose(r)))
+        let r = try nativeRun()
+        let q = try NativeVMHost.bootstrapCheck(run:r.run,composition:try compose(r))
         let native = BootstrapActivationFake()
         #expect(throws:Never.self) { try q.activateBrowser(native) }
         #expect(native.preparations == 1 && native.handle.calls == 1)
@@ -2417,13 +2419,13 @@ extension BootstrapGateTests {
     // X2 / S2-R2: the native composition adopts the guest-minted expectations from the first MAC-verified HANDOFF, with
     // the host-fixed rolePolicyDigest (the manifest's rolePolicy component) and epoch 1, and then supervises 15 checks.
     @Test func native_composition_adopts_the_first_handoff_and_supervises_15_checks() throws {
-        let r = try #require(try? nativeRun())
+        let r = try nativeRun()
         let n = try NativeApplianceFixture()
         let component = try #require((n.object["components"] as? [[String:Any]])?.first { $0["id"] as? String == "rolePolicy" }?["sha256"] as? String)
         #expect(r.rolePolicyDigest == component && NativeBootstrapComposition.epoch == 1)
-        let composition = try #require(try? compose(r))
+        let composition = try compose(r)
         #expect(composition.adoption == nil)   // nothing is adopted before the first HANDOFF is verified
-        let q = try #require(try? NativeVMHost.bootstrapCheck(run:r.run,composition:composition))
+        let q = try NativeVMHost.bootstrapCheck(run:r.run,composition:composition)
         let adopted = composition.adoption?.expectation
         #expect(adopted?.probeEpochDigest == String(repeating:"e",count:64) && adopted?.fixtureInventoryDigest == String(repeating:"f",count:64))
         #expect(adopted?.proxyRuntimeID == String(repeating:"b",count:32) && adopted?.eventSourceID == String(repeating:"a",count:32))
@@ -2447,8 +2449,8 @@ extension BootstrapGateTests {
         func setting(_ path:[Any], _ value:Any) -> (Int,[String:Any]) -> [String:Any] {
             { sequence,payload in sequence == 2 ? (try! jsonSetting(payload,at:path,to:value)) as! [String:Any] : payload }
         }
-        let control = try #require(try? nativeRun())
-        let admitted = try #require(try? NativeVMHost.bootstrapCheck(run:control.run,composition:try compose(control)))
+        let control = try nativeRun()
+        let admitted = try NativeVMHost.bootstrapCheck(run:control.run,composition:try compose(control))
         #expect(throws:Never.self) { _ = try admitted.requireBrowserAdmission() }
         let changes:[(String,(Int,[String:Any]) -> [String:Any])] = [
             ("probeEpochDigest",setting(["composition","probeEpochDigest"],String(repeating:"1",count:64))),
@@ -2467,14 +2469,14 @@ extension BootstrapGateTests {
                                          at:["composition","eventCheckpoint","binding","epoch"],to:2)) as! [String:Any] }),
         ]
         for (name,change) in changes {
-            let r = try #require(try? nativeRun(change:change),"\(name)")
-            let q = try #require(try? NativeVMHost.bootstrapCheck(run:r.run,composition:try compose(r)),"\(name)")
+            let r = try nativeRun(change:change)
+            let q = try NativeVMHost.bootstrapCheck(run:r.run,composition:try compose(r))
             #expect(throws:VMFailure.admissionUnavailable,"\(name)") { _ = try q.requireBrowserAdmission() }
             #expect(r.guest.hostKinds.filter { $0 == .stop }.count == 1,"\(name)")   // the refused check is terminal
         }
         // A read-back program that changes after admission fails the next check.
-        let drift = try #require(try? nativeRun())
-        let q = try #require(try? NativeVMHost.bootstrapCheck(run:drift.run,composition:try compose(drift)))
+        let drift = try nativeRun()
+        let q = try NativeVMHost.bootstrapCheck(run:drift.run,composition:try compose(drift))
         var bytes = try Data(contentsOf:drift.readBack.appendingPathComponent("python3")); bytes[0] ^= 1
         try bytes.write(to:drift.readBack.appendingPathComponent("python3"))
         #expect(throws:VMFailure.admissionUnavailable) { _ = try q.requireBrowserAdmission() }
@@ -2483,8 +2485,8 @@ extension BootstrapGateTests {
     // X2 / S2-R2: adoption needs a MAC-verified HANDOFF, and the host-fixed values (rolePolicyDigest, epoch 1,
     // generation 1) are never adopted.
     @Test func native_admission_adopts_nothing_unauthenticated_and_fixes_host_values() throws {
-        let control = try #require(try? nativeRun())
-        let admitted = try #require(try? compose(control))
+        let control = try nativeRun()
+        let admitted = try compose(control)
         #expect(throws:Never.self) { _ = try NativeVMHost.bootstrapCheck(run:control.run,composition:admitted) }
         #expect(admitted.adoption != nil)
         let refused:[(String,() throws -> NativeRun)] = [
@@ -2494,8 +2496,8 @@ extension BootstrapGateTests {
             ("generation 2",{ try self.nativeRun(handoffGeneration:2) }),
         ]
         for (name,make) in refused {
-            let r = try #require(try? make(),"\(name)")
-            let composition = try #require(try? compose(r),"\(name)")
+            let r = try make()
+            let composition = try compose(r)
             #expect(throws:VMFailure.admissionUnavailable,"\(name)") { _ = try NativeVMHost.bootstrapCheck(run:r.run,composition:composition) }
             #expect(composition.adoption == nil,"\(name)")
             #expect(throws:VMFailure.admissionUnavailable,"\(name) once") { _ = try NativeVMHost.bootstrapCheck(run:r.run,composition:composition) }
@@ -2516,7 +2518,7 @@ extension BootstrapGateTests {
     // the shared requireComposition() still admits it for the offline paths.
     @Test func native_composition_refuses_a_v1_composition() throws {
         let n = try NativeApplianceFixture()
-        let r = try #require(try? nativeRun())
+        let r = try nativeRun()
         let v1 = try n.verified(try n.v1Composition())
         let v1Run = try BootstrapRunFixture(appliance:v1,durationMs:60000).run
         #expect(throws:Never.self) { try v1.manifest.requireComposition() }
@@ -2527,5 +2529,62 @@ extension BootstrapGateTests {
             _ = try NativeVMHost.qualifyBootstrapPopulation(run:v1Run,members:members,readBack:try n.readBack()) }
         // Control: the v2 run composes with the same port and population.
         #expect(throws:Never.self) { _ = try NativeVMHost.composeBootstrap(run:r.run,port:r.port,population:r.population,clock:r.clock) }
+    }
+}
+
+// MARK: - Stage 2 Task 14a fix round 1 (rulings S2-R52, S2-R53 M1)
+extension BootstrapGateTests {
+    // S2-R53 M1: the adoption is committed only when admission completes. Here the initial HANDOFF is MAC-verified,
+    // verified in full and its checkpoint accepted, the port's lifecycle begins, and then a later step fails (the
+    // composition's clock fails at admission's third sample, `final`): admission fails and nothing is adopted.
+    @Test func native_adoption_is_committed_only_when_admission_completes() throws {
+        let r = try nativeRun()
+        let composition = try NativeVMHost.composeBootstrap(run:r.run,port:r.port,population:r.population,
+            clock:FailingAfterClock(base:r.clock,samples:2),nonces:BootstrapCountingNonceFake())
+        #expect(throws:(any Error).self) { _ = try NativeVMHost.bootstrapCheck(run:r.run,composition:composition) }
+        #expect(r.port.events.contains { $0.direction == .guest && $0.kind == .handoff })   // it got that far
+        #expect(composition.adoption == nil)
+        // Control: a completed admission commits it.
+        let admitted = try nativeRun(), completed = try compose(admitted)
+        _ = try NativeVMHost.bootstrapCheck(run:admitted.run,composition:completed)
+        #expect(completed.adoption != nil)
+    }
+
+    // S2-R52: each recheck point hashes each artifact at most once. The host's full-file hashes of the base, kernel and
+    // initramfs, of each read-back program and of the member bytes ("members") are counted in each gap the guest waits
+    // through (contract S7's hash budget):
+    // - INIT to the initial CHALLENGE: composeBootstrap, admission's entry, RunAuthority's and its pre-challenge rechecks:
+    //   4 of each artifact, 3 of each program (RunAuthority's covers the appliance only);
+    // - the initial HANDOFF to the first current CHALLENGE: admission's after-arrival, final and current-proof rechecks
+    //   and the first check's before-issue recheck: 4 of each;
+    // - between consecutive current CHALLENGEs: one after-arrival and one before-issue recheck: 2 of each.
+    @Test func native_rechecks_hash_each_artifact_once_per_point() throws {
+        final class Marks: @unchecked Sendable {
+            let lock = NSLock(); var counts:(@Sendable () -> [String:Int])?; var at:[Int:[String:Int]] = [:]
+        }
+        let marks = Marks()
+        let r = try nativeRun(onHandoff:{ sequence in marks.lock.withLock { if let counts = marks.counts { marks.at[sequence] = counts() } } })
+        let run = r.run, population = r.population
+        let counts:@Sendable () -> [String:Int] = { run.appliance.hashCounts.merging(population.hashCounts) { $1 } }
+        marks.lock.withLock { marks.counts = counts }
+        let artifacts = ["base","kernel","initramfs"], programs = BootstrapExecutableAuthority.requiredPaths + ["members"]
+        let atInit = counts()
+        #expect(Set(atInit.keys) == Set(artifacts + programs))
+        let q = try NativeVMHost.bootstrapCheck(run:r.run,composition:try compose(r))
+        let admitted = counts()
+        _ = try q.requireBrowserAdmission(); _ = try q.requireBrowserAdmission()
+        let at = marks.lock.withLock { marks.at }
+        func gap(_ from:[String:Int]?, _ to:[String:Int]?) -> (artifacts:[Int],programs:[Int]) {
+            let delta = { (key:String) in (to?[key] ?? -1000) - (from?[key] ?? 0) }
+            return (artifacts.map(delta),programs.map(delta))
+        }
+        func expectGap(_ g:(artifacts:[Int],programs:[Int]), artifacts a:Int, programs p:Int, _ name:String) {
+            #expect(g.artifacts == Array(repeating:a,count:3),"\(name)")
+            #expect(g.programs == Array(repeating:p,count:8),"\(name)")
+        }
+        expectGap(gap(atInit,at[1]),artifacts:4,programs:3,"INIT to the initial CHALLENGE")
+        expectGap(gap(at[1],at[2]),artifacts:4,programs:4,"the initial HANDOFF to the first current CHALLENGE")
+        expectGap(gap(at[2],at[3]),artifacts:2,programs:2,"between consecutive current CHALLENGEs")
+        expectGap(gap(atInit,admitted),artifacts:7,programs:6,"one native admission")
     }
 }

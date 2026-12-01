@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 import tarfile
@@ -376,6 +377,29 @@ class ApplianceTests(unittest.TestCase):
         spec=importlib.util.spec_from_file_location('_appliance_test_probe_catalogue',ROOT/'tests/guest/confinement_probe.py')
         module=importlib.util.module_from_spec(spec); sys.modules[spec.name]=module; spec.loader.exec_module(module)
         return module
+    def guest_receiver_policy(self, catalogue, samples, manifest_digest):
+        """The guest's own receiver inventory rule over CATALOGUE (Task 14a fix round 1, ruling S2-R53 M5): an independent
+        expectation. tests/guest/probe_fixtures.py ReceiverInventoryPolicy accepts INIT's receiverInventory only when its
+        rows are the probe catalogue's (probeId, operationId) in order and each helper operation, and only such an
+        operation, carries its sample's digest, one per sample, all 16. The INIT rows are built here from CATALOGUE and
+        SAMPLES with the probe module's own receiver_shape and NETWORKLESS_V1 endpoints; '2' is the VSOCK row's endpoint,
+        the host CID (contract S7). Raises ProbeFailure (RECEIVER_INVENTORY_DENIED) otherwise."""
+        spec=importlib.util.spec_from_file_location('_appliance_test_probe_fixtures',ROOT/'tests/guest/probe_fixtures.py')
+        pf=importlib.util.module_from_spec(spec); sys.modules[spec.name]=pf; spec.loader.exec_module(pf)
+        p=pf.p
+        binding=p._confinement().CompositionBinding.from_record({'version':1,'runId':'1'*32,'manifestDigest':manifest_digest,
+            'configIdentity':'a'*64,'rolePolicyDigest':'c'*64,'epoch':1,'expiresAtMs':1})
+        rows=[]
+        for row in catalogue:
+            family,transport,port=p.receiver_shape(row['operationId'])
+            rows.append({'probeId':row['probeId'],'operationId':row['operationId'],'family':family,'transport':transport,
+                         'port':port,'numericEndpoint':p.NETWORKLESS_V1_ENDPOINTS.get(family,'2'),
+                         'sampleDigest':'0'*64 if row['helperSample'] is None else samples[row['helperSample']]})
+        return pf,pf.ReceiverInventoryPolicy({'version':1,'profile':p.RECEIVER_PROFILE,'rows':rows},binding)
+    def guest_accepts(self, catalogue, samples, manifest_digest):
+        """guest_receiver_policy's policy, or a test failure (never an error) when the guest refuses the catalogue."""
+        try: return self.guest_receiver_policy(catalogue,samples,manifest_digest)[1]
+        except Exception as error: self.fail('the guest refused the catalogue rows: %r' % (error,))
     SAMPLE_DIGEST=staticmethod(lambda sample: sha(('synthetic helper sample '+sample).encode()))
     LIBC=('/usr/lib/aarch64-linux-gnu/libc.so.6',sha(b'synthetic libc'),1764000000000)
 
@@ -390,15 +414,22 @@ class ApplianceTests(unittest.TestCase):
         self.assertEqual(json.loads(raw or b'{}'),{'version':1,'manifestDigest':digest,'inputsDigest':native['inputsDigest'],
                                                   'baseIdentity':native['outputs'][0],'members':members.rows})
         self.assertEqual([(r['componentId'],r['memberPath'],r['installedPath']) for r in members.rows],list(a.EXECUTABLE_MAPPING))
-        # receiver-catalogue.json (S2-R46): the 94 catalogue rows {probeId, operationId, helperSample} in the probe
-        # catalogue's order (PROBES, then each case's operations) and each helper sample's digest, exactly the 16.
+        # receiver-catalogue.json (S2-R46): the 94 catalogue rows {probeId, operationId, helperSample} and each helper
+        # sample's digest, exactly the 16. The expectation is the guest's own rule (guest_receiver_policy), not the
+        # writer's derivation restated (S2-R53 M5).
         p=self.probe_catalogue()
         samples={sample:self.SAMPLE_DIGEST(sample) for sample in sorted(set(p.HELPER_SAMPLES.values()))}
         catalogue=a.receiver_catalogue_sidecar(native,samples)
-        expected=[{'probeId':name,'operationId':operation,'helperSample':p.HELPER_SAMPLES.get(operation.partition('.')[2])}
-                  for name,case in p.PROBES.items() for operation in case.operations]
-        self.assertEqual((len(expected),len(samples)),(94,16))
-        self.assertEqual(catalogue,wire({'version':1,'manifestDigest':digest,'catalogue':expected,'sampleDigests':samples}))
+        written=json.loads(catalogue)
+        self.assertEqual(catalogue,wire(written))
+        self.assertEqual(set(written),{'version','manifestDigest','catalogue','sampleDigests'})
+        self.assertEqual((written['version'],written['manifestDigest'],written['sampleDigests']),(1,digest,samples))
+        self.assertEqual((len(written['catalogue']),len(samples)),(94,16))
+        self.assertTrue(all(set(row)=={'probeId','operationId','helperSample'} for row in written['catalogue']))
+        policy=self.guest_accepts(written['catalogue'],samples,digest)
+        self.assertEqual([(row.probeId,row.operationId) for row in policy.rows],
+                         [(row['probeId'],row['operationId']) for row in written['catalogue']])
+        self.assertEqual(dict(policy.sample_digests),samples)
         # runtime-identity.json (S2-R51 Q1): finalize's build record for the libc pin and the build epoch.
         identity=a.runtime_identity_sidecar(native,*self.LIBC)
         self.assertEqual(identity,wire({'version':1,'manifestDigest':digest,'libcPath':self.LIBC[0],'libcSHA256':self.LIBC[1],
@@ -428,6 +459,34 @@ class ApplianceTests(unittest.TestCase):
         put(readback/a.READBACK_RECORD,record)
         self.assertEqual(len(list(out.iterdir())),8); self.assertEqual(len(list(readback.iterdir())),8)
 
+    def test_receiver_catalogue_rows_are_one_derivation_the_guest_policy_accepts(self):
+        """S2-R53 M5: the writer's catalogue is one function, assemble.receiver_catalogue_rows, which the guest's own
+        ReceiverInventoryPolicy accepts and which refuses a moved helper sample; and the writer loads the probe catalogue
+        by path without loading any guest/ module (confinement_probe.py's body binds only constants, classes and
+        functions; its guest load, _confinement(), runs only inside functions the writer never calls)."""
+        _,_,native,_=self.native_assembly()
+        # In a fresh interpreter (this one may already hold guest modules): loading the catalogue adds no guest/ module.
+        probe=subprocess.run([sys.executable,'-I','-B','-c',
+            'import importlib.util,sys,pathlib\n'
+            'root=pathlib.Path(sys.argv[1]); guest=str((root/"guest").resolve())+"/"\n'
+            'spec=importlib.util.spec_from_file_location("appliance_assembly",root/"appliance/assemble.py")\n'
+            'a=importlib.util.module_from_spec(spec); sys.modules[spec.name]=a; spec.loader.exec_module(a)\n'
+            'held=lambda: sorted(n for n,m in list(sys.modules.items()) if str(getattr(m,"__file__",None) or "").startswith(guest))\n'
+            'before=held(); a._probe_catalogue(); print(before==held(), sum(len(c.operations) for c in a._probe_catalogue().PROBES.values()))',
+            str(ROOT)],capture_output=True,text=True,timeout=60)
+        self.assertEqual((probe.returncode,probe.stdout.split()),(0,['True','94']),probe.stderr)
+        p=self.probe_catalogue()
+        samples={sample:self.SAMPLE_DIGEST(sample) for sample in set(p.HELPER_SAMPLES.values())}
+        written=json.loads(a.receiver_catalogue_sidecar(native,samples))
+        rows=a.receiver_catalogue_rows(p)
+        self.assertEqual(len(rows),94)
+        self.assertEqual(written['catalogue'],rows)
+        policy=self.guest_accepts(rows,samples,a.manifest_digest(native))
+        self.assertEqual(len(policy.rows),94)
+        helper=next(index for index,row in enumerate(rows) if row['helperSample'] is not None)
+        moved=[dict(row) for row in rows]; moved[helper]['helperSample']=None
+        pf,_=self.guest_receiver_policy(rows,samples,a.manifest_digest(native))
+        with self.assertRaises(pf.ProbeFailure): self.guest_receiver_policy(moved,samples,a.manifest_digest(native))
     def test_native_sidecar_writers_refuse_synthetic_v1_and_foreign_inputs(self):
         checked,synthetic,native,_=self.native_assembly()
         members=a.derive_executable_members(checked)

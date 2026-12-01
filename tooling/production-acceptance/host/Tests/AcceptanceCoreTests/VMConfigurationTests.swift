@@ -856,11 +856,10 @@ extension VMConfigurationTests {
     // the row's.
     @Test func native_members_reject_row_not_matching_manifest_component() throws {
         let n = try NativeApplianceFixture(), m = try n.manifest(), records = try n.records(), bytes = try n.readBackBytes()
-        #expect(records.count == 7)
+        try #require(records.count == 7)
         #expect(throws:Never.self) { _ = try ValidatedExecutableMembers.native(manifest:m,records:records,bytes:bytes) }
         func row(_ index:Int, componentID:String? = nil, artifact:String? = nil, member:String? = nil, memberSHA256:String? = nil,
                  size:Int? = nil, installed:String? = nil) -> [ExecutableMemberRecord] {
-            guard records.indices.contains(index) else { return records }
             var rows = records; let r = rows[index]
             rows[index] = ExecutableMemberRecord(componentID:componentID ?? r.componentID,artifactSHA256:artifact ?? r.artifactSHA256,
                 memberPath:member ?? r.memberPath,memberSHA256:memberSHA256 ?? r.memberSHA256,sizeBytes:size ?? r.sizeBytes,
@@ -868,9 +867,10 @@ extension VMConfigurationTests {
             return rows
         }
         let zero = String(repeating:"0",count:64), other = Data("another program\n".utf8)
-        let chromium = records.firstIndex { $0.componentID == "chromium" } ?? 1, worker = records.firstIndex { $0.componentID == "browserWorker" } ?? 0
-        var swapped = records; if swapped.count > 2 { swapped.swapAt(0,2) }
-        var otherBytes = bytes; otherBytes[records.indices.contains(worker) ? records[worker].installedPath:""] = other
+        let chromium = try #require(records.firstIndex { $0.componentID == "chromium" })
+        let worker = try #require(records.firstIndex { $0.componentID == "browserWorker" })
+        var swapped = records; swapped.swapAt(0,2)
+        var otherBytes = bytes; otherBytes[records[worker].installedPath] = other
         let cases:[(String,[ExecutableMemberRecord],[String:Data])] = [
             ("archive artifact",row(chromium,artifact:zero),bytes),
             ("direct artifact",row(worker,artifact:zero),bytes),
@@ -880,7 +880,7 @@ extension VMConfigurationTests {
             ("order",swapped,bytes),
             ("missing row",Array(records.dropLast()),bytes),
             ("direct member not its artifact",row(worker,memberSHA256:applianceHash(other),size:other.count),otherBytes),
-            ("size",row(chromium,size:(records.indices.contains(chromium) ? records[chromium].sizeBytes:0) + 1),bytes),
+            ("size",row(chromium,size:records[chromium].sizeBytes + 1),bytes),
             ("bytes",records,otherBytes),
             ("extra bytes",records,bytes.merging(["/opt/acceptance/guest/extra":other]) { $1 }),
         ]
@@ -957,8 +957,8 @@ extension VMConfigurationTests {
         }
         #expect(throws:Never.self) { try decode(document) }
         #expect(throws:ApplianceFailure.identityMismatch) { try decode(nativeChanged(document) { $0["manifestDigest"] = String(repeating:"0",count:64) }) }
-        let positive = catalogue.firstIndex { $0["operationId"] as? String == ReceiverInventory.positiveOperation } ?? 0
-        let helper = catalogue.firstIndex { $0["helperSample"] is String } ?? 0
+        let positive = try #require(catalogue.firstIndex { $0["operationId"] as? String == ReceiverInventory.positiveOperation })
+        let helper = try #require(catalogue.firstIndex { $0["helperSample"] is String })
         let malformed:[(String,(inout [String:Any]) -> Void)] = [
             ("version",{ $0["version"] = 2 }), ("extra key",{ $0["extra"] = 0 }),
             ("93 rows",{ $0["catalogue"] = Array(catalogue.dropLast()) }),
@@ -1040,5 +1040,36 @@ extension VMConfigurationTests {
         for (name,change) in malformed {
             #expect(throws:ApplianceFailure.invalidManifest,"\(name)") { _ = try NativeSidecar.readBackRecord(try nativeCanonical(nativeChanged(document,change))) }
         }
+    }
+}
+
+// MARK: - Stage 2 Task 14a fix round 1 (ruling S2-R53 M2): the private pipes' ownership
+extension VMConfigurationTests {
+    // Only PrivateSerialPipes closes the four ends. serialIO() is the host's end of the run's pipes, and it holds them
+    // open: here it outlives the VMRunConfiguration it came from and still carries bytes both ways. Before each raw
+    // write or read the end is checked to still be the same FIFO, so a closed (and reused) descriptor is never touched.
+    @Test func run_configuration_serial_io_keeps_the_private_pipes_open() throws {
+        let a = try NativeApplianceFixture().verified()
+        func identity(_ fd:Int32) -> String? {
+            var facts = stat()
+            guard fstat(fd,&facts) == 0, facts.st_mode & S_IFMT == S_IFIFO else { return nil }
+            return "\(facts.st_dev):\(facts.st_ino)"
+        }
+        let made = try { () throws -> (io:any SerialIO, output:Int32, outputID:String?, input:Int32, inputID:String?) in
+            let run = try a.runConfiguration()
+            let output = run.serial.vmWrite.fileDescriptor, input = run.serial.vmRead.fileDescriptor
+            return (try run.serialIO(),output,identity(output),input,identity(input))
+        }()
+        // The run configuration is gone; the IO keeps its pipes.
+        #expect(made.outputID != nil && identity(made.output) == made.outputID)
+        #expect(made.inputID != nil && identity(made.input) == made.inputID)
+        guard identity(made.output) == made.outputID, identity(made.input) == made.inputID else { return }
+        let guestOutput = Data("guest".utf8)
+        #expect(guestOutput.withUnsafeBytes { Darwin.write(made.output,$0.baseAddress,$0.count) } == guestOutput.count)
+        #expect((try? made.io.wait(writable:false,timeoutMs:1000)) == true)
+        #expect((try? made.io.read(max:16)) == guestOutput)
+        #expect((try? made.io.write(Data("host".utf8))) == 4)
+        var buffer = [UInt8](repeating:0,count:8)
+        #expect(Darwin.read(made.input,&buffer,8) == 4 && Data(buffer[0..<4]) == Data("host".utf8))
     }
 }

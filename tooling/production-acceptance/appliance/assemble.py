@@ -642,7 +642,9 @@ def executable_members_sidecar(members, manifest) -> bytes:
 
 def _probe_catalogue():
     """tests/guest/confinement_probe.py, loaded by path under its own module name (as the gate verifier loads it). Only
-    PROBES and HELPER_SAMPLES are read; the module body only binds constants, classes and functions."""
+    PROBES and HELPER_SAMPLES are read. The module body only binds constants, classes and functions; its one load of
+    guest code, _confinement(), runs only inside functions this module never calls, so no guest/ module is loaded
+    (appliance_test checks it in a fresh interpreter)."""
     name='_appliance_receiver_catalogue'
     if name not in sys.modules:
         spec=importlib.util.spec_from_file_location(name,_PROBE_CATALOGUE)
@@ -651,6 +653,15 @@ def _probe_catalogue():
         except BaseException:
             sys.modules.pop(name,None); raise
     return sys.modules[name]
+
+
+def receiver_catalogue_rows(probe):
+    """The one derivation of the catalogue rows (Stage 2 Task 14a fix round 1, ruling S2-R53 M5): PROBE's 94 operations
+    in catalogue order (PROBES, then each case's operations), each {probeId, operationId, helperSample}, helperSample the
+    HELPER_SAMPLES id of the operation's name after its role prefix, or None. tests/guest/probe_fixtures.py's
+    ReceiverInventoryPolicy, the guest's own check of INIT, accepts exactly this rule; appliance_test checks it there."""
+    return [{'probeId':name,'operationId':operation,'helperSample':probe.HELPER_SAMPLES.get(operation.partition('.')[2])}
+            for name,case in probe.PROBES.items() for operation in case.operations]
 
 
 def receiver_catalogue_sidecar(manifest, sample_digests) -> bytes:
@@ -664,9 +675,7 @@ def receiver_catalogue_sidecar(manifest, sample_digests) -> bytes:
     if (type(sample_digests) is not dict or set(sample_digests)!=samples
             or any(type(value) is not str or not _HEX64.fullmatch(value) or value==_NO_SAMPLE_DIGEST
                    for value in sample_digests.values())): _fail('ARTIFACT_MISMATCH')
-    rows=[{'probeId':name,'operationId':operation,'helperSample':probe.HELPER_SAMPLES.get(operation.partition('.')[2])}
-          for name,case in probe.PROBES.items() for operation in case.operations]
-    return _sidecar({'version':1,'manifestDigest':manifest_digest(manifest),'catalogue':rows,
+    return _sidecar({'version':1,'manifestDigest':manifest_digest(manifest),'catalogue':receiver_catalogue_rows(probe),
                      'sampleDigests':dict(sample_digests)})
 
 

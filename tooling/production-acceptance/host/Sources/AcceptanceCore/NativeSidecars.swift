@@ -132,7 +132,8 @@ enum NativeSidecar {
         guard data.count <= maxBytes else { throw ApplianceFailure.invalidManifest }
         do { return try SerialJSON.parseCanonical(data) } catch { throw ApplianceFailure.invalidManifest }
     }
-    private static func hex64(_ value:String) -> Bool {
+    // 64 lowercase hex digits. Internal: the native composition reuses it (S2-R53 M4).
+    static func hex64(_ value:String) -> Bool {
         value.utf8.count == 64 && value.utf8.allSatisfy { (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }
     }
     private static func name(_ value:String) -> Bool {
