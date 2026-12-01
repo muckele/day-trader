@@ -373,6 +373,9 @@ struct NativeHostEffects: Sendable {
     // Task 16a (S2-R61): wraps each timed hashing step of measure-boot (COMPOSE, then each point of the gate's per-gap
     // recheck sequence by name). Production runs the step as is; tests use it to make a step take time or to watch it.
     var measurementHashStep:@Sendable (String, () throws -> Void) throws -> Void = { _, step in try step() }
+    // Task 16a fix round 2 (S2-R64): the recheck sequence's budget, host uptime ms from its start; the log's join waits at
+    // most until then. Tests shorten it.
+    var measurementRecheckBudgetMs:Int = NativeMeasureRechecks.budgetMs
     static let system = NativeHostEffects(
         platform:{ NativeHostEffects.uname() },
         entitlement:{ try VMHost.requireOwnEntitlement() },

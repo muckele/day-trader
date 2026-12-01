@@ -224,7 +224,8 @@ def _mount_rows(data):
     whitespace-split fields before the separator are mount id 0, parent id 1, major:minor 2, root 3, mount point 4,
     per-mount options 5 (one token: " ro|rw" with each option comma-joined, :155-156) and the optional fields from 6;
     after it, the type, the source and the superblock options (one token: " ro|rw", then comma-joined options, :182-187).
-    Root and mount point are escaped (no raw space, :151), so the first " - " is the separator."""
+    The root comes from the filesystem's show_path (:145; its escaping is not transcribed) and the mount point from
+    seq_path_root, which escapes " \\t\\n\\\\" (:151); with no raw space in either, the first " - " is the separator."""
     rows = []
     for line in data.decode('ascii').splitlines():
         left, separator, right = line.partition(' - ')

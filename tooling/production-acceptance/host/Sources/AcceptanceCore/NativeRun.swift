@@ -183,8 +183,8 @@ final class NativeGuestStop: GuestStopControl, @unchecked Sendable {
 struct NativeGateResult: Sendable { let receipt:GateReceipt, url:URL }
 // A measurement run's record, the guest's TERMINAL if one was read, and the run's own failure code when the measurement did
 // not complete (S2-R56 m3; Task 16a): the CLI then exits 78 with it. The host log lies beside the record (S2-R61). The
-// note's counts (S2-R63 m4): the failed rechecks of those run, how the VM stopped and the inert channels' unread bytes; they
-// never change the exit status.
+// note's counts (S2-R63 m4): the failed rechecks among those logged, how the VM stopped and the inert channels' unread
+// bytes; they never change the exit status.
 struct NativeMeasureResult: Sendable {
     let record:MeasurementRecord, url:URL, hostLog:URL, terminal:SerialTerminal?, runFailure:String?
     let failedRechecks:Int, rechecks:Int, stopReason:String, inertUnread:Int
@@ -245,23 +245,31 @@ struct NativeMeasureRun: Sendable {
 // S2-R61 (contract S7): the gate's per-gap recheck sequence (MeasurementHostLog.schedule), run once on its own host thread,
 // never the serial reader's, so no record read (and in Task 16b no RECEIVER reply) ever waits on hashing. Each point goes
 // through the measurement hash step and is timed on the host monotonic clock; a failed point is kept with its fixed kind
-// and the next point runs; vmRunning is read as the point finishes. A cancelled run starts no further point. The thread
-// reaches the composition (and so the run's port) and the VM only through this owner, which lets go of both before the
-// sequence is reported ended: nothing keeps the port after the run (contract S7, S2-R57).
+// and the next point runs; vmRunning is read as the point finishes. The thread reaches the composition (and so the run's
+// port) and the VM only through this owner, which lets go of both once the sequence ends: nothing keeps the port after
+// the run (contract S7, S2-R57).
+// S2-R64: the run never waits for the sequence before its stop path. It joins the sequence only to write the log, and
+// only until the sequence's budget (host uptime from its start) has passed. A cancelled run, or a sequence whose join has
+// closed, starts no further point; a point still running when the join closes is logged FAILED RECHECK_UNFINISHED.
 final class NativeMeasureRechecks: @unchecked Sendable {
-    private let lock = NSLock(), done = DispatchSemaphore(value:0)
-    private var results:[MeasurementHostLog.Result] = []
+    // The sequence's provisional budget: about three times the nine points at S7's assumed floor (about 19 s). Phase 3
+    // measures it.
+    static let budgetMs = 60000
+    static let unfinishedKind = "RECHECK_UNFINISHED"
+    private let lock = NSLock(), done = DispatchSemaphore(value:0), deadline:DispatchTime
+    private var results:[MeasurementHostLog.Result] = [], running:MeasurementHostLog.Point?, closed = false
     private var composition:NativeBootstrapComposition?, machine:(any NativeVirtualMachine)?
-    private init(composition:NativeBootstrapComposition, machine:(any NativeVirtualMachine)?) {
+    private init(composition:NativeBootstrapComposition, machine:(any NativeVirtualMachine)?, budgetMs:Int) {
         self.composition = composition; self.machine = machine
+        deadline = .now() + .milliseconds(max(0,budgetMs))
     }
     static func start(composition:NativeBootstrapComposition, machine:(any NativeVirtualMachine)?, clock:any BrokerClock,
                       step:@escaping @Sendable (String, () throws -> Void) throws -> Void,
-                      cancellation:NativeRunCancellation) -> NativeMeasureRechecks {
-        let owner = NativeMeasureRechecks(composition:composition,machine:machine)
+                      cancellation:NativeRunCancellation, budgetMs:Int = NativeMeasureRechecks.budgetMs) -> NativeMeasureRechecks {
+        let owner = NativeMeasureRechecks(composition:composition,machine:machine,budgetMs:budgetMs)
         let thread = Thread {
             for point in MeasurementHostLog.schedule where !cancellation.cancelled {
-                guard let composition = owner.lock.withLock({ owner.composition }) else { break }
+                guard let composition = owner.begin(point) else { break }
                 let begin = try? clock.sample().monotonic
                 var kind:String?
                 do {
@@ -270,19 +278,42 @@ final class NativeMeasureRechecks: @unchecked Sendable {
                     }
                 } catch { kind = MeasurementHostLog.failureKind(error) }
                 let end = try? clock.sample().monotonic
-                let ms = begin.flatMap { from in end.map { $0 - from } }
-                let running = owner.lock.withLock { owner.machine.map { !$0.stopped } ?? false }
-                owner.lock.withLock { owner.results.append(MeasurementHostLog.Result(point:point,ms:ms,failureKind:kind,vmRunning:running)) }
+                owner.end(point,ms:begin.flatMap { from in end.map { $0 - from } },failureKind:kind)
             }
-            owner.lock.withLock { owner.composition = nil; owner.machine = nil }
+            owner.lock.withLock { owner.composition = nil; owner.machine = nil; owner.running = nil }
             owner.done.signal()
         }
         thread.name = "acceptance.measure.rechecks"
         thread.start()
         return owner
     }
-    // The points that ran, once the sequence has ended.
-    func wait() -> [MeasurementHostLog.Result] { done.wait(); return lock.withLock { results } }
+    // The next point's composition, unless the join has closed.
+    private func begin(_ point:MeasurementHostLog.Point) -> NativeBootstrapComposition? {
+        lock.withLock {
+            guard !closed, let composition else { return nil }
+            running = point
+            return composition
+        }
+    }
+    private func end(_ point:MeasurementHostLog.Point, ms:Int?, failureKind:String?) {
+        lock.withLock {
+            guard !closed else { return }
+            results.append(MeasurementHostLog.Result(point:point,ms:ms,failureKind:failureKind,vmRunning:machine.map { !$0.stopped } ?? false))
+            running = nil
+        }
+    }
+    // The points for the log (S2-R64): once the sequence has ended or its budget has passed, whichever is first. The join
+    // then closes, so a point still running is logged FAILED RECHECK_UNFINISHED (no time; vmRunning as of now) and no
+    // further point starts or is kept.
+    func join() -> [MeasurementHostLog.Result] {
+        _ = done.wait(timeout:deadline)
+        return lock.withLock {
+            closed = true
+            guard let running else { return results }
+            return results + [MeasurementHostLog.Result(point:running,ms:nil,failureKind:Self.unfinishedKind,
+                                                         vmRunning:machine.map { !$0.stopped } ?? false)]
+        }
+    }
 }
 
 extension NativeGateRun {
@@ -296,8 +327,9 @@ extension NativeGateRun {
     // A measurement run: the gate's start in MEASURE mode. The composition comes before INIT, as the gate's does, timed
     // through the measurement hash step (COMPOSE), and is never admitted. Once INIT is written the gate's per-gap recheck
     // sequence runs on its own thread (S2-R61) while this thread reads the 28 records and the guest's TERMINAL by the
-    // phase's deadline. The sequence ends before the port's own stop (a no-op once TERMINAL was read), the bounded guest
-    // stop and the VM's host stop, so its vmRunning flags see the VM as the guest left it.
+    // phase's deadline. Once the phase ends (or the run is cancelled) the stop path starts at once, whatever the sequence
+    // is doing (S2-R64): the port's own stop (a no-op once TERMINAL was read), the bounded guest stop and the VM's host stop.
+    // The sequence goes on meanwhile, and its vmRunning flags show the stop; it is joined, bounded, only for the log.
     static func measure(_ start:Start, effects:NativeHostEffects, cancellation:NativeRunCancellation) -> NativeMeasureRun {
         let parts = NativeRunParts(cancellation:cancellation), clock = effects.clock
         var error:(any Error)?, errorBeforeCancel = false, composeMs:Int?, rechecks:NativeMeasureRechecks?
@@ -317,16 +349,17 @@ extension NativeGateRun {
             let end = measurementDeadline(initSample:sample,expiresAt:start.bootstrap.binding.expiresAt,
                                           runTimeoutMs:start.bootstrap.binding.manifest.durationMs)
             rechecks = NativeMeasureRechecks.start(composition:composition,machine:parts.machine,clock:clock,
-                                                   step:effects.measurementHashStep,cancellation:cancellation)
+                                                   step:effects.measurementHashStep,cancellation:cancellation,
+                                                   budgetMs:effects.measurementRecheckBudgetMs)
             var ended = false
             for id in MeasurementItem.ids where !ended {
                 if try port.readMeasurement(id,until:end) == nil { ended = true }
             }
             if !ended { _ = try port.readMeasurement(nil,until:end) }
         } catch let failure { error = failure; errorBeforeCancel = !cancellation.cancelled }
-        let results = rechecks?.wait() ?? []
         let guestStop = unsupervised(parts,error:error).guestStop
         let inertUnread = parts.finish()
+        let results = rechecks?.join() ?? []
         let port = parts.port, terminal = port?.terminal
         // S2-R56 m3, tightened by Task 16a (adopted by S2-R61): a code unless the measurement completed (all 28 records, then
         // a MEASURED TERMINAL, with no failure): the run's own code first; else a guest TERMINAL's other code; else

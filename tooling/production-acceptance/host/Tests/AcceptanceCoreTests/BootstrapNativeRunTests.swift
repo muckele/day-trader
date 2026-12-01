@@ -1142,9 +1142,15 @@ extension BootstrapGateTests {
     // per-gap recheck sequence once while the VM runs: the INIT gap's three points (one appliance-only), the worst gap's
     // four and one between-CHALLENGE gap's two. measurement-host-log.json names the run and the record, each point's ms,
     // FAILED kind and vmRunning, and each gap's total. A failed recheck is only logged (exit 0), and the stderr note counts
-    // it (S2-R63 m1, m4).
+    // it (S2-R63 m1, m4). Since S2-R64 the stop path runs beside the sequence, so each world here orders the two: the
+    // guest wait is held until a named point has begun, and (first world) the last point until the VM has stopped.
     @Test func measure_boot_logs_the_gates_per_gap_recheck_sequence() throws {
-        let world = try nativeCLIWorld()
+        let last = "BETWEEN_CURRENT_CHALLENGES/BEFORE_ISSUE"
+        let world = try nativeCLIWorld { _,world in
+            let names = NativeStepNames(), vm = world.vm
+            world.hashStep = { name in names.add(name); if name == last { _ = heldUntil { vm.stopped } } }
+            vm.onGuestWait = { _ = heldUntil { names.value.contains(last) } }
+        }
         let result = world.cli("measure-boot")
         #expect(result.status == 0)
         #expect(result.stderr.contains("measurement host: rechecks failed 0 of 9, stop POWERED_OFF, inert unread 0\n"))
@@ -1165,13 +1171,15 @@ extension BootstrapGateTests {
                                    ["AFTER_ARRIVAL/FULL","BEFORE_ISSUE/FULL"]])
         let points = gaps.flatMap { ($0["points"] as? [[String:Any]]) ?? [] }
         #expect(points.count == 9 && points.allSatisfy { $0["status"] as? String == "OBSERVED" && $0["failureKind"] is NSNull
-                                                         && $0["ms"] as? Int == 25 && $0["vmRunning"] as? Bool == true })
+                                                         && $0["ms"] as? Int == 25 })
+        #expect(points.map { $0["vmRunning"] as? Bool } == Array(repeating:true,count:8) + [false])
         // A read-back program changed in place when INIT arrives: every full point fails with its kind, the appliance-only
         // point still holds, and the measurement goes on to exit 0. The VM stopped by the host during FINAL shows in the
-        // points from FINAL on.
+        // points from FINAL on (the guest wait is held until FINAL has begun).
         let failing = try nativeCLIWorld { guest,world in
-            let readBack = world.readBack, vm = world.vm
-            world.hashStep = { name in if name.hasSuffix("/FINAL") { _ = vm.hostStop() } }
+            let readBack = world.readBack, vm = world.vm, names = NativeStepNames()
+            world.hashStep = { name in names.add(name); if name.hasSuffix("/FINAL") { _ = vm.hostStop() } }
+            vm.onGuestWait = { _ = heldUntil { names.value.contains { $0.hasSuffix("/FINAL") } } }
             guest.onInit = {
                 let files = FileManager.default
                 guard let name = try? files.contentsOfDirectory(atPath:readBack.path).sorted().first(where:{ !$0.hasSuffix(".json") })
@@ -1255,4 +1263,120 @@ extension BootstrapGateTests {
         #expect(!FileManager.default.fileExists(atPath:world.directory.appendingPathComponent("measurement-host-log.json").path))
         #expect((try? Data(contentsOf:world.measurementURL)) == Data("taken".utf8))
     }
+
+    // MARK: Task 16a fix round 2 (ruling S2-R64): the stop path never waits for the recheck sequence
+
+    // The log's gaps and their points, as written.
+    fileprivate func measurementLogGaps(_ world:NativeCLIWorld) -> [[String:Any]] {
+        (world.written(world.directory.appendingPathComponent("measurement-host-log.json"))?["gaps"] as? [[String:Any]]) ?? []
+    }
+
+    // N1: once the phase ends, the post-TERMINAL guest wait starts at once. The first point is held (real time, at most
+    // 5 s) until that wait has begun; it begins while the point is still held, and the run completes.
+    @Test func measure_boot_post_terminal_guest_wait_is_not_delayed_by_a_slow_recheck() throws {
+        let held = NativeCallCount(), waitBegan = NativeCallCount()
+        let world = try nativeCLIWorld { _,world in
+            let vm = world.vm
+            world.hashStep = { name in
+                guard name == "INIT_TO_INITIAL_CHALLENGE/ADMISSION_ENTRY" else { return }
+                held.add()
+                if heldUntil({ !vm.guestWaits.isEmpty }) { waitBegan.add() }
+            }
+        }
+        let result = world.cli("measure-boot")
+        #expect(held.value == 1)
+        #expect(waitBegan.value == 1)   // the bounded guest wait began while the first point was running
+        #expect(result.status == 0 && world.vm.guestWaits == [PostTerminalStop.boundMs])
+    }
+
+    // N1: a signal during a slow point reaches the host stop at once. The reader is held at its first read after INIT until
+    // the signal has come, so the phase cannot end first. The point fires SIGTERM, releases the reader, then is held (real
+    // time, at most 5 s) until the VM is host-stopped; that happens while it is held, and the guest is never waited for.
+    @Test func measure_boot_cancellation_stop_is_not_delayed_by_a_slow_recheck() throws {
+        let stoppedWhileHeld = NativeCallCount()
+        let world = try nativeCLIWorld { guest,world in
+            let vm = world.vm, signals = world.signals
+            let entered = DispatchSemaphore(value:0), release = DispatchSemaphore(value:0)
+            guest.onInit = { [unowned guest] in guest.gateNextRead(entered:entered,release:release) }
+            world.hashStep = { name in
+                guard name == "INIT_TO_INITIAL_CHALLENGE/ADMISSION_ENTRY" else { return }
+                signals.fire(SIGTERM); release.signal()
+                if heldUntil({ vm.hostStops > 0 }) { stoppedWhileHeld.add() }
+            }
+        }
+        let result = world.cli("measure-boot")
+        #expect(stoppedWhileHeld.value == 1)
+        #expect(world.vm.hostStops == 1 && world.vm.guestWaits.isEmpty)
+        #expect(result.status == 78 && result.stderr.hasPrefix("CANCELLED\n"))
+    }
+
+    // N4: a cancelled run starts no further point. The signal comes during the first point (the reader held until then, as
+    // above): that point is logged, no other point starts, and its gap, now partial, has no total.
+    @Test func measure_boot_cancelled_run_starts_no_further_recheck() throws {
+        let names = NativeStepNames()
+        let world = try nativeCLIWorld { guest,world in
+            let signals = world.signals
+            let entered = DispatchSemaphore(value:0), release = DispatchSemaphore(value:0)
+            guest.onInit = { [unowned guest] in guest.gateNextRead(entered:entered,release:release) }
+            world.hashStep = { name in
+                names.add(name)
+                if name == "INIT_TO_INITIAL_CHALLENGE/ADMISSION_ENTRY" { signals.fire(SIGTERM); release.signal() }
+            }
+        }
+        let result = world.cli("measure-boot")
+        #expect(names.value == ["COMPOSE","INIT_TO_INITIAL_CHALLENGE/ADMISSION_ENTRY"])
+        let gaps = measurementLogGaps(world)
+        #expect(gaps.map { $0["gap"] as? String } == ["INIT_TO_INITIAL_CHALLENGE"])
+        #expect(gaps.first?["totalMs"] is NSNull)
+        let points = gaps.flatMap { ($0["points"] as? [[String:Any]]) ?? [] }
+        #expect(points.map { $0["point"] as? String } == ["ADMISSION_ENTRY"] && points.first?["ms"] as? Int == 25)
+        #expect(result.status == 78 && result.stderr.contains("measurement host: rechecks failed 0 of 1, stop HOST_STOPPED"))
+    }
+
+    // N1: the log waits for the sequence only until its budget (300 ms here). A point still running then is logged FAILED
+    // RECHECK_UNFINISHED with no time, no later point is kept, its gap has no total, and the run returns while the point
+    // is still held (real time, at most 5 s).
+    @Test func measure_boot_logs_a_point_still_running_at_the_budget_as_unfinished() throws {
+        let release = NativeCallCount(), stepEnded = NativeCallCount()
+        let world = try nativeCLIWorld { _,world in
+            world.effects.measurementRecheckBudgetMs = 300
+            world.hashStep = { name in
+                guard name == "INITIAL_HANDOFF_TO_FIRST_CURRENT_CHALLENGE/FINAL" else { return }
+                let deadline = Date().addingTimeInterval(5)
+                while Date() < deadline, release.value == 0 { Thread.sleep(forTimeInterval:0.001) }
+                stepEnded.add()
+            }
+        }
+        let result = world.cli("measure-boot")
+        let heldAtReturn = stepEnded.value == 0
+        release.add()
+        #expect(heldAtReturn)
+        #expect(result.status == 0 && result.stderr.contains("measurement host: rechecks failed 1 of 5, stop POWERED_OFF"))
+        let gaps = measurementLogGaps(world)
+        #expect(gaps.map { $0["gap"] as? String } == ["INIT_TO_INITIAL_CHALLENGE","INITIAL_HANDOFF_TO_FIRST_CURRENT_CHALLENGE"])
+        #expect(gaps.first?["totalMs"] as? Int == 75 && gaps.last?["totalMs"] is NSNull)
+        let points = gaps.flatMap { ($0["points"] as? [[String:Any]]) ?? [] }
+        #expect(points.map { "\($0["point"] ?? "")/\($0["status"] ?? "")/\(($0["failureKind"] as? String) ?? "-")" }
+                == ["ADMISSION_ENTRY/OBSERVED/-","RUN_AUTHORITY/OBSERVED/-","PRE_CHALLENGE/OBSERVED/-","AFTER_ARRIVAL/OBSERVED/-",
+                    "FINAL/FAILED/RECHECK_UNFINISHED"])
+        #expect(points.last?["ms"] is NSNull)
+    }
+}
+
+// Polls CONDITION (real time, every 1 ms) for at most 5 s; true once it holds (Task 16a fix round 2: holding a hash step
+// or the guest wait until the other side has reached a named place).
+func heldUntil(_ condition:() -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(5)
+    while Date() < deadline {
+        if condition() { return true }
+        Thread.sleep(forTimeInterval:0.001)
+    }
+    return condition()
+}
+
+// The names a measure-boot run's hash steps ran under, in order (Task 16a fix round 2).
+final class NativeStepNames: @unchecked Sendable {
+    private let lock = NSLock(); private var names:[String] = []
+    func add(_ name:String) { lock.withLock { names.append(name) } }
+    var value:[String] { lock.withLock { names } }
 }

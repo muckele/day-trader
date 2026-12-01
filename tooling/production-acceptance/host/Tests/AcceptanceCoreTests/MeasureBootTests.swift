@@ -157,4 +157,14 @@ let measurementTestIds = (1...28).map { String(format:"M%02d",$0) }
         #expect(NativeGateRun.measurementDeadline(initSample:sample,expiresAt:2_000_000,runTimeoutMs:600000) == 605000)
         #expect(NativeGateRun.measurementDeadline(initSample:sample,expiresAt:999_000,runTimeoutMs:600000) == 5000)
     }
+
+    // S2-R63 m1, S2-R64 (N4): the host log is never written as empty bytes. A value canonical JSON refuses (here an integer
+    // above 2^53-1) throws GateReceiptFailure.measurement when encoded; measure-boot encodes the log before it writes
+    // anything (contract S7, write order). A log the run builds encodes to bytes.
+    @Test func measurement_host_log_refuses_a_value_it_cannot_encode() throws {
+        let refused = SerialJSON.record(["version":.integer(1),"composeMs":.integer(SerialJSON.safeInteger + 1)])
+        #expect(throws:GateReceiptFailure.measurement) { try MeasurementHostLog.encode(refused) }
+        let built = MeasurementHostLog.value(runId:"run",recordSHA256:String(repeating:"0",count:64),composeMs:40,results:[])
+        #expect(try !MeasurementHostLog.encode(built).bytes.isEmpty)
+    }
 }

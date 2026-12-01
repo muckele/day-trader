@@ -129,22 +129,31 @@ struct MeasurementHostLog: Sendable {
     }
     // Throws (GateReceiptFailure.measurement) when the log cannot be encoded: never empty bytes (S2-R63 m1).
     static func make(runId:String, recordSHA256:String, composeMs:Int?, results:[Result]) throws -> MeasurementHostLog {
+        try encode(value(runId:runId,recordSHA256:recordSHA256,composeMs:composeMs,results:results))
+    }
+    // The log's canonical bytes; a value canonical JSON refuses (or empty bytes) is GateReceiptFailure.measurement.
+    static func encode(_ value:SerialJSON) throws -> MeasurementHostLog {
+        guard let bytes = try? value.canonical(), !bytes.isEmpty else { throw GateReceiptFailure.measurement }
+        return MeasurementHostLog(bytes:bytes)
+    }
+    // A gap's totalMs is the sum of its points' ms only when every one of its scheduled points is logged with a time
+    // (S2-R64: a cancelled or unfinished sequence leaves a gap partial, and a partial sum would understate it); else null.
+    static func value(runId:String, recordSHA256:String, composeMs:Int?, results:[Result]) -> SerialJSON {
         func duration(_ value:Int?) -> SerialJSON { value.map { $0 >= 0 && $0 <= SerialJSON.safeInteger ? .integer($0):.null } ?? .null }
         var gaps:[SerialJSON] = [], order:[String] = []
         for result in results where !order.contains(result.point.gap) { order.append(result.point.gap) }
         for gap in order {
             let points = results.filter { $0.point.gap == gap }
-            let total = points.allSatisfy { $0.ms != nil } ? points.reduce(0) { $0 + ($1.ms ?? 0) } : nil
+            let complete = points.map(\.point) == schedule.filter { $0.gap == gap } && points.allSatisfy { $0.ms != nil }
+            let total = complete ? points.reduce(0) { $0 + ($1.ms ?? 0) } : nil
             gaps.append(.record(["gap":.string(gap),"totalMs":duration(total),"points":.array(points.map {
                 .record(["point":.string($0.point.name),"scope":.string($0.point.scope.rawValue),
                          "status":.string($0.failureKind == nil ? "OBSERVED":"FAILED"),
                          "failureKind":$0.failureKind.map { .string($0) } ?? .null,"ms":duration($0.ms),"vmRunning":.bool($0.vmRunning)])
             })]))
         }
-        let value = SerialJSON.record(["version":.integer(1),"kind":.string("MEASUREMENT_HOST_LOG"),"mode":.string("MEASURE"),
+        return SerialJSON.record(["version":.integer(1),"kind":.string("MEASUREMENT_HOST_LOG"),"mode":.string("MEASURE"),
             "runId":.string(runId),"recordSHA256":.string(recordSHA256),"composeMs":duration(composeMs),"gaps":.array(gaps)])
-        guard let bytes = try? value.canonical(), !bytes.isEmpty else { throw GateReceiptFailure.measurement }
-        return MeasurementHostLog(bytes:bytes)
     }
 }
 // {version:1, kind:"MEASUREMENT_RECORD", mode:"MEASURE", host, appliance, items:[M01..M28]}. Never gate evidence: the
