@@ -1058,7 +1058,10 @@ extension BootstrapGateTests {
         #expect(record["kind"] as? String == "MEASUREMENT_RECORD" && record["verdict"] == nil && record["failureCode"] == nil)
         let items = try #require(record["items"] as? [[String:Any]])
         #expect(items.filter { $0["status"] as? String == "OBSERVED" }.count == 27)   // all but M27 (Task 16b)
+        // The guest sends nothing after that MEASUREMENT (no PROBE_RESULTS), so only the MEASUREMENT itself can be refused:
+        // a port that skipped it would wait out the challenge instead (CHALLENGE_EXPIRED).
         let gate = try nativeCLIWorld { guest,_ in
+            guest.withholdProbeResults = true
             guest.handoffOverride = { _ in (.measurement,try guestMeasurement("M01",status:"OBSERVED",value:.integer(1)).canonical()) }
         }
         let gated = gate.cli()
