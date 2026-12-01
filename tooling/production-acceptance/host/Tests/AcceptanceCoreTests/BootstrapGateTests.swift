@@ -3,6 +3,10 @@ import Foundation
 import Testing
 @testable import AcceptanceCore
 
+// Task 16a S2-R63 m9: the widened free helpers this file shares with BootstrapNativeRunTests.swift live in this
+// namespace, so no generic test-module name (canonical, handoff, ...) can collide or shadow.
+enum BootstrapGateFixtures {}
+
 final class BootstrapTestClock: BrokerClock, @unchecked Sendable {
     private let lock = NSLock(); private var samples:[ClockSample]; private var last:ClockSample
     init(_ values:[ClockSample] = [ClockSample(wall:100,monotonic:10)]) {
@@ -220,8 +224,10 @@ final class BootstrapPopulationFixture: @unchecked Sendable {
     }
 }
 
-func canonical(_ object:Any) throws -> Data {
-    try JSONSerialization.data(withJSONObject:object,options:[.sortedKeys,.withoutEscapingSlashes])
+extension BootstrapGateFixtures {
+    static func canonical(_ object:Any) throws -> Data {
+        try JSONSerialization.data(withJSONObject:object,options:[.sortedKeys,.withoutEscapingSlashes])
+    }
 }
 
 // C3: handoffs are MAC'd with the topology-admission key, never the raw capability
@@ -231,10 +237,10 @@ private func admissionKey(_ capability:Data, rawKey:Bool) throws -> SymmetricKey
 }
 
 private func resign(_ payload:[String:Any], capability:Data, rawKey:Bool = false) throws -> Data {
-    let bytes = try canonical(payload)
+    let bytes = try BootstrapGateFixtures.canonical(payload)
     let mac = HMAC<SHA256>.authenticationCode(for:bytes,using:try admissionKey(capability,rawKey:rawKey))
         .map { String(format:"%02x",$0) }.joined()
-    return try canonical(["mac":mac,"payload":payload,"version":1])
+    return try BootstrapGateFixtures.canonical(["mac":mac,"payload":payload,"version":1])
 }
 
 // A JSON path is a list of object keys (String) and array indices (NSNumber).
@@ -250,24 +256,26 @@ private func jsonValue(_ value:Any, at path:[Any]) throws -> Any {
     throw VMFailure.admissionUnavailable
 }
 
-func jsonSetting(_ value:Any, at path:[Any], to replacement:Any) throws -> Any {
-    guard let head = path.first else { return replacement }
-    let rest = Array(path.dropFirst())
-    if let key = head as? String, var object = value as? [String:Any], let child = object[key] {
-        object[key] = try jsonSetting(child,at:rest,to:replacement); return object
+extension BootstrapGateFixtures {
+    static func jsonSetting(_ value:Any, at path:[Any], to replacement:Any) throws -> Any {
+        guard let head = path.first else { return replacement }
+        let rest = Array(path.dropFirst())
+        if let key = head as? String, var object = value as? [String:Any], let child = object[key] {
+            object[key] = try BootstrapGateFixtures.jsonSetting(child,at:rest,to:replacement); return object
+        }
+        if let index = (head as? NSNumber)?.intValue, var array = value as? [Any], array.indices.contains(index) {
+            array[index] = try BootstrapGateFixtures.jsonSetting(array[index],at:rest,to:replacement); return array
+        }
+        throw VMFailure.admissionUnavailable
     }
-    if let index = (head as? NSNumber)?.intValue, var array = value as? [Any], array.indices.contains(index) {
-        array[index] = try jsonSetting(array[index],at:rest,to:replacement); return array
-    }
-    throw VMFailure.admissionUnavailable
 }
 
 private func resignV2(_ payload:[String:Any], capability:Data, rawKey:Bool = false) throws -> Data {
-    let bytes = try canonical(payload)
+    let bytes = try BootstrapGateFixtures.canonical(payload)
     let domain = Data("acceptance:bootstrap-composition:v1\0".utf8)
     let mac = HMAC<SHA256>.authenticationCode(for:domain + bytes,using:try admissionKey(capability,rawKey:rawKey))
         .map { String(format:"%02x",$0) }.joined()
-    return try canonical(["mac":mac,"payload":payload,"version":2])
+    return try BootstrapGateFixtures.canonical(["mac":mac,"payload":payload,"version":2])
 }
 
 private let pythonProgramPins:[String:String] = Dictionary(uniqueKeysWithValues:[
@@ -290,8 +298,10 @@ private final class MemberInspectorFake: @unchecked Sendable {
     }
 }
 
-func executableAuthority(_ run:RunConfiguration) throws -> BootstrapExecutableAuthority {
-    try BootstrapExecutableAuthority.offlineLiteral(pins:pythonProgramPins)
+extension BootstrapGateFixtures {
+    static func executableAuthority(_ run:RunConfiguration) throws -> BootstrapExecutableAuthority {
+        try BootstrapExecutableAuthority.offlineLiteral(pins:pythonProgramPins)
+    }
 }
 
 // Deliberately unsupported literal mapping, independent of production tables.
@@ -324,30 +334,32 @@ private func pythonFixture() throws -> [String:Any] {
     return try #require(envelope["payload"] as? [String:Any])
 }
 
-func handoff(_ run:RunConfiguration, sequence:Int = 1,
-                     wall:Int = 100, monotonic:Int = 10, rawKey:Bool = false,
-                     mutate:(([String:Any]) -> [String:Any])? = nil) throws -> Data {
-    var payload = try pythonFixture()
-    payload["runId"] = run.binding.runID; payload["manifestIdentity"] = run.appliance.manifest.digest
-    payload["configIdentity"] = run.binding.configIdentity; payload["expiresAt"] = run.binding.expiresAt
-    payload["sequence"] = sequence; payload["observedWall"] = wall; payload["observedMonotonic"] = monotonic
-    var proxy = payload["proxy"] as! [String:Any]
-    proxy["runId"] = run.binding.runID; proxy["manifestIdentity"] = run.appliance.manifest.digest
-    proxy["configIdentity"] = run.binding.configIdentity; proxy["expiresAt"] = run.binding.expiresAt
-    payload["proxy"] = proxy
-    var roles = payload["roles"] as! [[String:Any]]
-    let programPins = try executableAuthority(run).pins
-    for index in roles.indices { roles[index]["runId"] = run.binding.runID
-        var fds = roles[index]["fds"] as! [[String:Any]]
-        for fdIndex in fds.indices { fds[fdIndex]["runId"] = run.binding.runID }
-        roles[index]["fds"] = fds
-        var programs = roles[index]["programs"] as! [[String:Any]]
-        for programIndex in programs.indices {
-            programs[programIndex]["sha256"] = programPins[programs[programIndex]["path"] as! String]!
-        }
-        roles[index]["programs"] = programs }
-    payload["roles"] = roles
-    return try resign(mutate?(payload) ?? payload,capability:run.capability,rawKey:rawKey)
+extension BootstrapGateFixtures {
+    static func handoff(_ run:RunConfiguration, sequence:Int = 1,
+                         wall:Int = 100, monotonic:Int = 10, rawKey:Bool = false,
+                         mutate:(([String:Any]) -> [String:Any])? = nil) throws -> Data {
+        var payload = try pythonFixture()
+        payload["runId"] = run.binding.runID; payload["manifestIdentity"] = run.appliance.manifest.digest
+        payload["configIdentity"] = run.binding.configIdentity; payload["expiresAt"] = run.binding.expiresAt
+        payload["sequence"] = sequence; payload["observedWall"] = wall; payload["observedMonotonic"] = monotonic
+        var proxy = payload["proxy"] as! [String:Any]
+        proxy["runId"] = run.binding.runID; proxy["manifestIdentity"] = run.appliance.manifest.digest
+        proxy["configIdentity"] = run.binding.configIdentity; proxy["expiresAt"] = run.binding.expiresAt
+        payload["proxy"] = proxy
+        var roles = payload["roles"] as! [[String:Any]]
+        let programPins = try BootstrapGateFixtures.executableAuthority(run).pins
+        for index in roles.indices { roles[index]["runId"] = run.binding.runID
+            var fds = roles[index]["fds"] as! [[String:Any]]
+            for fdIndex in fds.indices { fds[fdIndex]["runId"] = run.binding.runID }
+            roles[index]["fds"] = fds
+            var programs = roles[index]["programs"] as! [[String:Any]]
+            for programIndex in programs.indices {
+                programs[programIndex]["sha256"] = programPins[programs[programIndex]["path"] as! String]!
+            }
+            roles[index]["programs"] = programs }
+        payload["roles"] = roles
+        return try resign(mutate?(payload) ?? payload,capability:run.capability,rawKey:rawKey)
+    }
 }
 
 @Suite(.serialized) struct BootstrapGateTests {
@@ -698,8 +710,8 @@ func handoff(_ run:RunConfiguration, sequence:Int = 1,
         do {
             let lifecycle=BootstrapLifecycleFake(), clock=BootstrapTestClock()
             let q=try OfflineVMHost.bootstrapCheck(run:run,
-                probe:BootstrapProbeFake([try handoff(run),try handoff(run,sequence:2)]),
-                lifecycle:lifecycle,executables:try executableAuthority(run),clock:clock)
+                probe:BootstrapProbeFake([try BootstrapGateFixtures.handoff(run),try BootstrapGateFixtures.handoff(run,sequence:2)]),
+                lifecycle:lifecycle,executables:try BootstrapGateFixtures.executableAuthority(run),clock:clock)
             #expect(q.cleanupEnd == nil)
             let drift=10 + 61000
             clock.replace([.init(wall:100,monotonic:drift)])
@@ -838,7 +850,7 @@ func handoff(_ run:RunConfiguration, sequence:Int = 1,
             capability:exactCapability,executables:exactAuthority,composition:expectation,
                 challenge:exactChallenge) }
         var badMAC=envelope; badMAC["mac"]=String(repeating:"0",count:64)
-        #expect(throws:VMFailure.admissionUnavailable) { _ = try BootstrapHandoff.verify(data:try canonical(badMAC),
+        #expect(throws:VMFailure.admissionUnavailable) { _ = try BootstrapHandoff.verify(data:try BootstrapGateFixtures.canonical(badMAC),
             expectedRunID:payload["runId"] as! String,manifestIdentity:payload["manifestIdentity"] as! String,
             configIdentity:payload["configIdentity"] as! String,expiresAt:payload["expiresAt"] as! Int,
             capability:exactCapability,executables:exactAuthority,composition:expectation,
@@ -996,12 +1008,12 @@ func handoff(_ run:RunConfiguration, sequence:Int = 1,
             #expect(throws:VMFailure.admissionUnavailable) { try BootstrapHandoff.validateRolesV2(changed,runID:runID,programPins:pythonProgramPins,runtime:originals,originals:originals,generation:1) }
         }
         let run = try BootstrapRunFixture().run
-        let data = try handoff(run) { payload in
+        let data = try BootstrapGateFixtures.handoff(run) { payload in
             var changed = payload, rows = payload["roles"] as! [[String:Any]]
             rows[0]["waiting"] = false; rows[3]["waiting"] = false; changed["roles"] = rows; return changed
         }
         #expect(throws:VMFailure.admissionUnavailable) {
-            _ = try OfflineVMHost.bootstrapCheck(run:run,probe:BootstrapProbeFake([data]),lifecycle:BootstrapLifecycleFake(),executables:executableAuthority(run),clock:BootstrapTestClock())
+            _ = try OfflineVMHost.bootstrapCheck(run:run,probe:BootstrapProbeFake([data]),lifecycle:BootstrapLifecycleFake(),executables:BootstrapGateFixtures.executableAuthority(run),clock:BootstrapTestClock())
         }
     }
     @Test func v1_runtime_proxy_caps_and_original_pipe_directions() throws {
@@ -1357,8 +1369,8 @@ func handoff(_ run:RunConfiguration, sequence:Int = 1,
         // qualification captures again (activateBrowser and requireBrowserAdmission).
         let originalRun = try BootstrapRunFixture().run, run = try BootstrapRunFixture().run
         let original = try OfflineVMHost.bootstrapCheck(run:originalRun,
-            probe:BootstrapProbeFake([try handoff(originalRun)]),lifecycle:BootstrapLifecycleFake(),
-            executables:try executableAuthority(originalRun),clock:BootstrapTestClock())
+            probe:BootstrapProbeFake([try BootstrapGateFixtures.handoff(originalRun)]),lifecycle:BootstrapLifecycleFake(),
+            executables:try BootstrapGateFixtures.executableAuthority(originalRun),clock:BootstrapTestClock())
         let (q,probe) = try activationQualification(run,lifecycle:BootstrapLifecycleFake(),clock:BootstrapTestClock())
         probe.onCapture = { throw BootstrapCleanupFailure(cleanup:original) }
         for operation in [{ try q.activateBrowser(BootstrapActivationFake()) },
@@ -1371,7 +1383,7 @@ func handoff(_ run:RunConfiguration, sequence:Int = 1,
         let third = try BootstrapRunFixture().run
         #expect(throws:BootstrapCleanupFailure.self) {
             _ = try OfflineVMHost.bootstrapCheck(run:third,probe:probe,lifecycle:BootstrapLifecycleFake(),
-                executables:try executableAuthority(third),clock:BootstrapTestClock())
+                executables:try BootstrapGateFixtures.executableAuthority(third),clock:BootstrapTestClock())
         }
     }
 
@@ -1581,11 +1593,11 @@ func handoff(_ run:RunConfiguration, sequence:Int = 1,
         // another role's digest is rejected, in both directions across BROWSER.
         for (target,source) in [(1,0),(0,1),(1,2),(2,1),(1,3),(3,1)] {
             let run = try BootstrapRunFixture().run  // one sequence-1 legacy handoff per run
-            let bad = try handoff(run) { value in
+            let bad = try BootstrapGateFixtures.handoff(run) { value in
                 var x=value; var r=x["roles"] as! [[String:Any]]; r[target]["filterDigest"]=r[source]["filterDigest"]; x["roles"]=r; return x }
             #expect(throws:VMFailure.admissionUnavailable, "row \(target) carries row \(source)'s digest") {
                 _ = try OfflineVMHost.bootstrapCheck(run:run,probe:BootstrapProbeFake([bad]),lifecycle:BootstrapLifecycleFake(),
-                                                     executables:try executableAuthority(run),clock:BootstrapTestClock()) }
+                                                     executables:try BootstrapGateFixtures.executableAuthority(run),clock:BootstrapTestClock()) }
         }
     }
 
@@ -1636,9 +1648,9 @@ func handoff(_ run:RunConfiguration, sequence:Int = 1,
             let fieldPath = try #require(record["path"] as? [Any])
             let payload = try #require((try JSONSerialization.jsonObject(with:wire) as? [String:Any])?["payload"] as? [String:Any])
             #expect(try resign(payload,capability:capability) == wire, "\(id): not the admission-key MAC")
-            #expect(try canonical(payload) != canonical(validPayload), "\(id)")
-            let restored = try jsonSetting(payload,at:fieldPath,to:try jsonValue(validPayload,at:fieldPath))
-            #expect(try canonical(restored) == canonical(validPayload), "\(id): more than the named field differs")
+            #expect(try BootstrapGateFixtures.canonical(payload) != BootstrapGateFixtures.canonical(validPayload), "\(id)")
+            let restored = try BootstrapGateFixtures.jsonSetting(payload,at:fieldPath,to:try jsonValue(validPayload,at:fieldPath))
+            #expect(try BootstrapGateFixtures.canonical(restored) == BootstrapGateFixtures.canonical(validPayload), "\(id): more than the named field differs")
             #expect(throws:VMFailure.admissionUnavailable,"\(id)") { _ = try verify(wire) }
         }
     }
@@ -1665,7 +1677,7 @@ func handoff(_ run:RunConfiguration, sequence:Int = 1,
     }
 
     @Test func literal_wire_authority_does_not_claim_executable_provenance() throws {
-        let run = try BootstrapRunFixture().run, authority = try executableAuthority(run)
+        let run = try BootstrapRunFixture().run, authority = try BootstrapGateFixtures.executableAuthority(run)
         #expect(authority.manifestIdentity == nil)
         #expect(throws:VMFailure.admissionUnavailable) { _ = try VMHost.bootstrapCheck(run:run) }
     }
@@ -1702,24 +1714,24 @@ func handoff(_ run:RunConfiguration, sequence:Int = 1,
         }
         let run = try BootstrapRunFixture().run
         #expect(throws:Never.self) {
-            _ = try OfflineVMHost.bootstrapCheck(run:run,probe:BootstrapProbeFake([try handoff(run)]),
-                lifecycle:BootstrapLifecycleFake(),executables:try executableAuthority(run),clock:BootstrapTestClock()) }
+            _ = try OfflineVMHost.bootstrapCheck(run:run,probe:BootstrapProbeFake([try BootstrapGateFixtures.handoff(run)]),
+                lifecycle:BootstrapLifecycleFake(),executables:try BootstrapGateFixtures.executableAuthority(run),clock:BootstrapTestClock()) }
         for (role,fd,peer) in [(0,3,"CONTROLLER"),(1,3,"CONTROLLER"),(2,4,"CONTROLLER"),(3,3,"CONTROLLER"),(1,0,"PROXY")] {
             let run = try BootstrapRunFixture().run  // one sequence-1 handoff per run
-            let bad = try handoff(run,mutate:{ value in
+            let bad = try BootstrapGateFixtures.handoff(run,mutate:{ value in
                 var x=value; var r=x["roles"] as! [[String:Any]]; var f=r[role]["fds"] as! [[String:Any]]
                 f[fd]["peer"]=peer; r[role]["fds"]=f; x["roles"]=r; return x })
             #expect(throws:VMFailure.admissionUnavailable, "role \(role) fd \(fd) peer \(peer)") {
                 _ = try OfflineVMHost.bootstrapCheck(run:run,probe:BootstrapProbeFake([bad]),lifecycle:BootstrapLifecycleFake(),
-                    executables:try executableAuthority(run),clock:BootstrapTestClock()) }
+                    executables:try BootstrapGateFixtures.executableAuthority(run),clock:BootstrapTestClock()) }
         }
     }
 
     @Test func fixed_probe_and_full_inventory_handoff_admit() throws {
-        let run = try BootstrapRunFixture().run, probe = BootstrapProbeFake([try handoff(run)])
+        let run = try BootstrapRunFixture().run, probe = BootstrapProbeFake([try BootstrapGateFixtures.handoff(run)])
         let lifecycle = BootstrapLifecycleFake(), clock = BootstrapTestClock()
         let qualification = try OfflineVMHost.bootstrapCheck(run:run,probe:probe,lifecycle:lifecycle,
-                                                              executables:try executableAuthority(run),clock:clock)
+                                                              executables:try BootstrapGateFixtures.executableAuthority(run),clock:clock)
         #expect(probe.requested == [BootstrapProbeID.allCases]); #expect(lifecycle.starts == 1)
         let proof = try qualification.currentProofWithoutActivation()
         #expect(proof.runID == run.binding.runID); #expect(proof.manifestIdentity == run.appliance.manifest.digest)
@@ -1737,9 +1749,9 @@ func handoff(_ run:RunConfiguration, sequence:Int = 1,
         ]
         for mutation in mutations {
             let run = try BootstrapRunFixture().run  // one sequence-1 legacy handoff per run
-            let bad = try handoff(run,mutate:mutation)
+            let bad = try BootstrapGateFixtures.handoff(run,mutate:mutation)
             #expect(throws:VMFailure.admissionUnavailable) {
-                _ = try OfflineVMHost.bootstrapCheck(run:run,probe:BootstrapProbeFake([bad]),lifecycle:BootstrapLifecycleFake(),executables:try executableAuthority(run),clock:BootstrapTestClock()) }
+                _ = try OfflineVMHost.bootstrapCheck(run:run,probe:BootstrapProbeFake([bad]),lifecycle:BootstrapLifecycleFake(),executables:try BootstrapGateFixtures.executableAuthority(run),clock:BootstrapTestClock()) }
         }
     }
 
@@ -1788,7 +1800,7 @@ func handoff(_ run:RunConfiguration, sequence:Int = 1,
 
     @Test func rollback_expiry_malformed_and_lifecycle_drift_latch_terminal() throws {
         let run = try BootstrapRunFixture().run, lifecycle = BootstrapLifecycleFake()
-        let q = try OfflineVMHost.bootstrapCheck(run:run,probe:BootstrapProbeFake([try handoff(run)]),lifecycle:lifecycle,executables:try executableAuthority(run),clock:BootstrapTestClock())
+        let q = try OfflineVMHost.bootstrapCheck(run:run,probe:BootstrapProbeFake([try BootstrapGateFixtures.handoff(run)]),lifecycle:lifecycle,executables:try BootstrapGateFixtures.executableAuthority(run),clock:BootstrapTestClock())
         lifecycle.triggerDrift()
         #expect(lifecycle.stops == 1)
         #expect(throws:VMFailure.terminal) { _ = try q.currentProofWithoutActivation() }
@@ -1798,11 +1810,11 @@ func handoff(_ run:RunConfiguration, sequence:Int = 1,
         let rollback = BootstrapTestClock([.init(wall:100,monotonic:10),.init(wall:99,monotonic:11)])
         let rollbackRun = try BootstrapRunFixture().run
         #expect(throws:VMFailure.admissionUnavailable) {
-            _ = try OfflineVMHost.bootstrapCheck(run:rollbackRun,probe:BootstrapProbeFake([try handoff(rollbackRun)]),lifecycle:BootstrapLifecycleFake(),executables:try executableAuthority(rollbackRun),clock:rollback) }
+            _ = try OfflineVMHost.bootstrapCheck(run:rollbackRun,probe:BootstrapProbeFake([try BootstrapGateFixtures.handoff(rollbackRun)]),lifecycle:BootstrapLifecycleFake(),executables:try BootstrapGateFixtures.executableAuthority(rollbackRun),clock:rollback) }
         let malformedRun = try BootstrapRunFixture().run
-        var malformed = try handoff(malformedRun); malformed.append(0)
+        var malformed = try BootstrapGateFixtures.handoff(malformedRun); malformed.append(0)
         #expect(throws:VMFailure.admissionUnavailable) {
-            _ = try OfflineVMHost.bootstrapCheck(run:malformedRun,probe:BootstrapProbeFake([malformed]),lifecycle:BootstrapLifecycleFake(),executables:try executableAuthority(malformedRun),clock:BootstrapTestClock()) }
+            _ = try OfflineVMHost.bootstrapCheck(run:malformedRun,probe:BootstrapProbeFake([malformed]),lifecycle:BootstrapLifecycleFake(),executables:try BootstrapGateFixtures.executableAuthority(malformedRun),clock:BootstrapTestClock()) }
 
         let expiryClock = BootstrapTestClock(Array(repeating:.init(wall:100,monotonic:10),count:4)
                                               + [.init(wall:100,monotonic:10),.init(wall:190,monotonic:11)])
@@ -1814,8 +1826,8 @@ func handoff(_ run:RunConfiguration, sequence:Int = 1,
         let duringBegin = BootstrapLifecycleFake(); duringBegin.driftOnBegin = true
         let beginRun = try BootstrapRunFixture().run
         #expect(throws:VMFailure.terminal) {
-            _ = try OfflineVMHost.bootstrapCheck(run:beginRun,probe:BootstrapProbeFake([try handoff(beginRun)]),
-                lifecycle:duringBegin,executables:try executableAuthority(beginRun),clock:BootstrapTestClock())
+            _ = try OfflineVMHost.bootstrapCheck(run:beginRun,probe:BootstrapProbeFake([try BootstrapGateFixtures.handoff(beginRun)]),
+                lifecycle:duringBegin,executables:try BootstrapGateFixtures.executableAuthority(beginRun),clock:BootstrapTestClock())
         }
         #expect(duringBegin.stops == 1)
     }
@@ -1825,8 +1837,8 @@ func handoff(_ run:RunConfiguration, sequence:Int = 1,
         let clock = BootstrapTestClock(), lifecycle = BootstrapLifecycleFake()
         lifecycle.onBegin = { clock.replace([.init(wall:190,monotonic:10010)]) }
         #expect(throws:VMFailure.admissionUnavailable) {
-            _ = try OfflineVMHost.bootstrapCheck(run:run,probe:BootstrapProbeFake([try handoff(run)]),
-                lifecycle:lifecycle,executables:try executableAuthority(run),clock:clock)
+            _ = try OfflineVMHost.bootstrapCheck(run:run,probe:BootstrapProbeFake([try BootstrapGateFixtures.handoff(run)]),
+                lifecycle:lifecycle,executables:try BootstrapGateFixtures.executableAuthority(run),clock:clock)
         }
         #expect(lifecycle.stops == 1)
 
@@ -1874,10 +1886,10 @@ func handoff(_ run:RunConfiguration, sequence:Int = 1,
     private func resigned(_ data:Data,key:Data) throws -> Data {
         var envelope=try #require(try JSONSerialization.jsonObject(with:data) as? [String:Any])
         let payload=try #require(envelope["payload"] as? [String:Any]), version=try #require(envelope["version"] as? Int)
-        let domain=version == 2 ? Data("acceptance:bootstrap-composition:v1\0".utf8):Data(), body=try canonical(payload)
+        let domain=version == 2 ? Data("acceptance:bootstrap-composition:v1\0".utf8):Data(), body=try BootstrapGateFixtures.canonical(payload)
         envelope["mac"]=HMAC<SHA256>.authenticationCode(for:domain + body,using:SymmetricKey(data:key))
             .map { String(format:"%02x",$0) }.joined()
-        return try canonical(envelope)
+        return try BootstrapGateFixtures.canonical(envelope)
     }
 
     @Test func v1_channel_key_derivation_matches_python_vectors() throws {
@@ -1975,8 +1987,8 @@ func handoff(_ run:RunConfiguration, sequence:Int = 1,
             let legacy=try BootstrapRunFixture().run
             #expect(throws:Never.self) {
                 let q=try OfflineVMHost.bootstrapCheck(run:legacy,probe:BootstrapProbeFake([
-                    try handoff(legacy,wall:observed,monotonic:observed)]),
-                    lifecycle:BootstrapLifecycleFake(),executables:try executableAuthority(legacy),
+                    try BootstrapGateFixtures.handoff(legacy,wall:observed,monotonic:observed)]),
+                    lifecycle:BootstrapLifecycleFake(),executables:try BootstrapGateFixtures.executableAuthority(legacy),
                     clock:BootstrapTestClock())
                 let proof=try q.currentProofWithoutActivation()
                 #expect(proof.observedWall == observed); #expect(proof.observedMonotonic == observed)
@@ -2095,12 +2107,12 @@ func handoff(_ run:RunConfiguration, sequence:Int = 1,
         // Literal wire (v1).
         let raw=try BootstrapRunFixture().run
         #expect(throws:VMFailure.admissionUnavailable) {
-            _=try OfflineVMHost.bootstrapCheck(run:raw,probe:BootstrapProbeFake([try handoff(raw,rawKey:true)]),
-                lifecycle:BootstrapLifecycleFake(),executables:try executableAuthority(raw),clock:BootstrapTestClock()) }
+            _=try OfflineVMHost.bootstrapCheck(run:raw,probe:BootstrapProbeFake([try BootstrapGateFixtures.handoff(raw,rawKey:true)]),
+                lifecycle:BootstrapLifecycleFake(),executables:try BootstrapGateFixtures.executableAuthority(raw),clock:BootstrapTestClock()) }
         let control=try BootstrapRunFixture().run
         #expect(throws:Never.self) {
-            _=try OfflineVMHost.bootstrapCheck(run:control,probe:BootstrapProbeFake([try handoff(control)]),
-                lifecycle:BootstrapLifecycleFake(),executables:try executableAuthority(control),clock:BootstrapTestClock()) }
+            _=try OfflineVMHost.bootstrapCheck(run:control,probe:BootstrapProbeFake([try BootstrapGateFixtures.handoff(control)]),
+                lifecycle:BootstrapLifecycleFake(),executables:try BootstrapGateFixtures.executableAuthority(control),clock:BootstrapTestClock()) }
     }
 
     @Test func v1_host_challenge_excluded_from_stable_digest_but_macd() throws {
@@ -2122,7 +2134,7 @@ func handoff(_ run:RunConfiguration, sequence:Int = 1,
             try compositionHandoff(run,originals:originals,challenge:first.value)) as? [String:Any])
         var payload=try #require(envelope["payload"] as? [String:Any])
         payload["hostChallenge"]=second.value; envelope["payload"]=payload
-        let tampered=try canonical(envelope)
+        let tampered=try BootstrapGateFixtures.canonical(envelope)
         #expect(throws:VMFailure.admissionUnavailable) {
             _=try self.verifyComposition(run,tampered,originals:originals,challenge:second) }
         // The host challenge it holds must be the one answered.
@@ -2137,31 +2149,31 @@ func handoff(_ run:RunConfiguration, sequence:Int = 1,
     @Test func v1_legacy_handoff_one_use_per_run_and_never_operational() throws {
         // T10-13: one sequence-1 literal-wire handoff per run.
         let run=try BootstrapRunFixture().run
-        let first=BootstrapProbeFake([try handoff(run)]), second=BootstrapProbeFake([try handoff(run)])
+        let first=BootstrapProbeFake([try BootstrapGateFixtures.handoff(run)]), second=BootstrapProbeFake([try BootstrapGateFixtures.handoff(run)])
         #expect(throws:Never.self) {
             _=try OfflineVMHost.bootstrapCheck(run:run,probe:first,lifecycle:BootstrapLifecycleFake(),
-                executables:try executableAuthority(run),clock:BootstrapTestClock()) }
+                executables:try BootstrapGateFixtures.executableAuthority(run),clock:BootstrapTestClock()) }
         let lifecycle=BootstrapLifecycleFake()
         #expect(throws:VMFailure.admissionUnavailable) {
             _=try OfflineVMHost.bootstrapCheck(run:run,probe:second,lifecycle:lifecycle,
-                executables:try executableAuthority(run),clock:BootstrapTestClock()) }
+                executables:try BootstrapGateFixtures.executableAuthority(run),clock:BootstrapTestClock()) }
         #expect(second.requested.isEmpty); #expect(lifecycle.starts == 0)
         // A failed check also spends the run's one claim.
         let failed=try BootstrapRunFixture().run
-        var malformed=try handoff(failed); malformed.append(0)
+        var malformed=try BootstrapGateFixtures.handoff(failed); malformed.append(0)
         #expect(throws:VMFailure.admissionUnavailable) {
             _=try OfflineVMHost.bootstrapCheck(run:failed,probe:BootstrapProbeFake([malformed]),
-                lifecycle:BootstrapLifecycleFake(),executables:try executableAuthority(failed),clock:BootstrapTestClock()) }
-        let retry=BootstrapProbeFake([try handoff(failed)])
+                lifecycle:BootstrapLifecycleFake(),executables:try BootstrapGateFixtures.executableAuthority(failed),clock:BootstrapTestClock()) }
+        let retry=BootstrapProbeFake([try BootstrapGateFixtures.handoff(failed)])
         #expect(throws:VMFailure.admissionUnavailable) {
             _=try OfflineVMHost.bootstrapCheck(run:failed,probe:retry,lifecycle:BootstrapLifecycleFake(),
-                executables:try executableAuthority(failed),clock:BootstrapTestClock()) }
+                executables:try BootstrapGateFixtures.executableAuthority(failed),clock:BootstrapTestClock()) }
         #expect(retry.requested.isEmpty)
         // Never operational: browser admission requires a composition (P7).
         let live=try BootstrapRunFixture().run, liveLifecycle=BootstrapLifecycleFake()
-        let probe=BootstrapProbeFake([try handoff(live),try handoff(live,sequence:2)])
+        let probe=BootstrapProbeFake([try BootstrapGateFixtures.handoff(live),try BootstrapGateFixtures.handoff(live,sequence:2)])
         let q=try OfflineVMHost.bootstrapCheck(run:live,probe:probe,lifecycle:liveLifecycle,
-            executables:try executableAuthority(live),clock:BootstrapTestClock())
+            executables:try BootstrapGateFixtures.executableAuthority(live),clock:BootstrapTestClock())
         #expect(throws:VMFailure.admissionUnavailable) { _=try q.requireBrowserAdmission() }
         #expect(probe.requested.count == 1); #expect(liveLifecycle.stops == 1)
         #expect(throws:VMFailure.terminal) { _=try q.currentProofWithoutActivation() }

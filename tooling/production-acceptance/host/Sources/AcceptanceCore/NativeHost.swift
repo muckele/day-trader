@@ -370,6 +370,9 @@ struct NativeHostEffects: Sendable {
     var brokers:any NativeBrokerSpawner
     var inertChannels:@Sendable (UInt32) throws -> InertBrokerChannels
     var pause:@Sendable (NativeRunCancellation) -> any SupervisionPause
+    // Task 16a (S2-R61): wraps each timed hashing step of measure-boot (COMPOSE, then each point of the gate's per-gap
+    // recheck sequence by name). Production runs the step as is; tests use it to make a step take time or to watch it.
+    var measurementHashStep:@Sendable (String, () throws -> Void) throws -> Void = { _, step in try step() }
     static let system = NativeHostEffects(
         platform:{ NativeHostEffects.uname() },
         entitlement:{ try VMHost.requireOwnEntitlement() },

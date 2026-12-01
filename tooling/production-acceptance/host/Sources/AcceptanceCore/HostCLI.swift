@@ -37,7 +37,11 @@ public enum HostCLI {
             }
             if let invocation = try HostDispatch.measureInvocation(arguments) {
                 let result = try VMHost.measureBoot(invocation:invocation,effects:effects)
-                let note = "measurement record " + result.url.path + "\n" + "measurement host log " + result.hostLog.path + "\n" + measurementNote
+                // S2-R63 m4: what the operator should look at, whatever the exit status.
+                let host = "measurement host: rechecks failed \(result.failedRechecks) of \(result.rechecks), stop "
+                    + result.stopReason + ", inert unread \(result.inertUnread)\n"
+                let note = "measurement record " + result.url.path + "\n" + "measurement host log " + result.hostLog.path + "\n"
+                    + host + measurementNote
                 // S2-R56 m3: the record is always written; a run that read no TERMINAL exits 78 with its own code.
                 if let code = result.runFailure { return HostCLIResult(stdout:"",stderr:code + "\n" + note,status:usageStatus) }
                 return HostCLIResult(stdout:"MEASUREMENT_RECORD " + applianceHash(result.record.bytes) + "\n",stderr:note,status:0)

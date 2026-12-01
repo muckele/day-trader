@@ -927,11 +927,13 @@ extension NativeBootstrapComposition: BootstrapAdmissionComposition {
         }
     }
 }
-// Stage 2 Task 16a (ruling S2-R60 Q3; contract S7, the hash budget): measure-boot's timed recheck. It is the gate's own full
-// recheck point (requireNativeComposition, then the population's pins, which hash the base, kernel and initramfs once each
-// with each read-back program and its member bytes); its result only feeds the measurement host log, never an admission.
+// Stage 2 Task 16a (rulings S2-R60 Q3, S2-R61; contract S7, the hash budget): measure-boot's timed rechecks. A FULL point is
+// the gate's own full recheck point (requireNativeComposition, then the population's pins, which hash the base, kernel and
+// initramfs once each with each read-back program and its member bytes); an APPLIANCE point is the gate's RUN_AUTHORITY
+// check, the appliance artifacts alone. Their results only feed the measurement host log, never an admission.
 extension NativeBootstrapComposition {
     func measurementRecheck() throws { try recheck(run) }
+    func measurementApplianceRecheck() throws { try run.appliance.recheck() }
 }
 
 // Internal native entries. Task 14b's native run (NativeGateRun, NativeRun.swift) qualifies the population and composes

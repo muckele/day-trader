@@ -87,21 +87,63 @@ extension MeasurementItem {
     }
 }
 
-// The host log beside a measurement record (S2-R60 Q3; contract S7, the hash budget): the composition's own recheck before
-// INIT, then one full recheck at INIT and one after each MEASUREMENT record, each with its host monotonic duration and
-// whether it held. Not a receipt field, not one of M01..M28, never gate evidence:
-// {version:1, kind:"MEASUREMENT_HOST_LOG", mode:"MEASURE", composeMs, rechecks:[{at, status, ms}]}, status OBSERVED or FAILED.
+// The host log beside a measurement record (rulings S2-R60 Q3, S2-R61, S2-R63 m1; contract S7, the hash budget). It times
+// the composition before INIT, then the gate's own per-gap recheck sequence once while the VM runs (schedule, below), on a
+// host thread apart from the serial reader. Not a receipt field, not one of M01..M28, never gate evidence:
+//   {version:1, kind:"MEASUREMENT_HOST_LOG", mode:"MEASURE", runId, recordSHA256, composeMs,
+//    gaps:[{gap, totalMs, points:[{point, scope, status, failureKind, ms, vmRunning}]}]}
+// runId names the run and recordSHA256 the record beside it. status is OBSERVED or FAILED; a FAILED point carries a fixed
+// failureKind (null otherwise). ms is the point's host monotonic duration, and totalMs the gap's sum (null when a point of
+// the gap has none). vmRunning says whether the VM was still running when the point finished. A gap is listed once one of
+// its points ran.
 struct MeasurementHostLog: Sendable {
     static let fileName = "measurement-host-log.json"
-    struct Recheck: Equatable, Sendable { let at:String, observed:Bool, ms:Int? }
+    // A full point is the composition's recheck; an appliance point is RunAuthority's appliance-only recheck.
+    enum Scope: String, Sendable { case full = "FULL", appliance = "APPLIANCE" }
+    struct Point: Equatable, Sendable { let gap:String, name:String, scope:Scope }
+    // The gate's recheck points per guest wait (contract S7, "Points per gap"): the INIT gap (admission's entry,
+    // RunAuthority's, admission's pre-challenge recheck), the worst gap, the initial HANDOFF to the first current CHALLENGE
+    // (admission's after-arrival, final and current-proof rechecks, then the first check's before-issue), and one gap
+    // between consecutive current CHALLENGEs (the after-arrival and the next before-issue recheck).
+    static let schedule:[Point] = [
+        Point(gap:"INIT_TO_INITIAL_CHALLENGE",name:"ADMISSION_ENTRY",scope:.full),
+        Point(gap:"INIT_TO_INITIAL_CHALLENGE",name:"RUN_AUTHORITY",scope:.appliance),
+        Point(gap:"INIT_TO_INITIAL_CHALLENGE",name:"PRE_CHALLENGE",scope:.full),
+        Point(gap:"INITIAL_HANDOFF_TO_FIRST_CURRENT_CHALLENGE",name:"AFTER_ARRIVAL",scope:.full),
+        Point(gap:"INITIAL_HANDOFF_TO_FIRST_CURRENT_CHALLENGE",name:"FINAL",scope:.full),
+        Point(gap:"INITIAL_HANDOFF_TO_FIRST_CURRENT_CHALLENGE",name:"CURRENT_PROOF",scope:.full),
+        Point(gap:"INITIAL_HANDOFF_TO_FIRST_CURRENT_CHALLENGE",name:"BEFORE_ISSUE",scope:.full),
+        Point(gap:"BETWEEN_CURRENT_CHALLENGES",name:"AFTER_ARRIVAL",scope:.full),
+        Point(gap:"BETWEEN_CURRENT_CHALLENGES",name:"BEFORE_ISSUE",scope:.full),
+    ]
+    struct Result: Equatable, Sendable { let point:Point, ms:Int?, failureKind:String?, vmRunning:Bool }
     let bytes:Data
-    static func make(composeMs:Int?, rechecks:[Recheck]) throws -> MeasurementHostLog {
+
+    // A failed recheck's fixed kind: an ApplianceFailure's or GateReceiptFailure's raw value, a VMFailure in upper snake
+    // case, RECHECK_FAILED for anything else.
+    static func failureKind(_ error:any Error) -> String {
+        if let failure = error as? ApplianceFailure { return failure.rawValue }
+        if let failure = error as? GateReceiptFailure { return failure.rawValue }
+        if error is VMFailure { return GateReceipt.runFailureCode(port:nil,error:error) ?? "RECHECK_FAILED" }
+        return "RECHECK_FAILED"
+    }
+    // Throws (GateReceiptFailure.measurement) when the log cannot be encoded: never empty bytes (S2-R63 m1).
+    static func make(runId:String, recordSHA256:String, composeMs:Int?, results:[Result]) throws -> MeasurementHostLog {
         func duration(_ value:Int?) -> SerialJSON { value.map { $0 >= 0 && $0 <= SerialJSON.safeInteger ? .integer($0):.null } ?? .null }
+        var gaps:[SerialJSON] = [], order:[String] = []
+        for result in results where !order.contains(result.point.gap) { order.append(result.point.gap) }
+        for gap in order {
+            let points = results.filter { $0.point.gap == gap }
+            let total = points.allSatisfy { $0.ms != nil } ? points.reduce(0) { $0 + ($1.ms ?? 0) } : nil
+            gaps.append(.record(["gap":.string(gap),"totalMs":duration(total),"points":.array(points.map {
+                .record(["point":.string($0.point.name),"scope":.string($0.point.scope.rawValue),
+                         "status":.string($0.failureKind == nil ? "OBSERVED":"FAILED"),
+                         "failureKind":$0.failureKind.map { .string($0) } ?? .null,"ms":duration($0.ms),"vmRunning":.bool($0.vmRunning)])
+            })]))
+        }
         let value = SerialJSON.record(["version":.integer(1),"kind":.string("MEASUREMENT_HOST_LOG"),"mode":.string("MEASURE"),
-            "composeMs":duration(composeMs),
-            "rechecks":.array(rechecks.map { .record(["at":.string($0.at),"status":.string($0.observed ? "OBSERVED":"FAILED"),
-                                                      "ms":duration($0.ms)]) })])
-        guard let bytes = try? value.canonical() else { throw GateReceiptFailure.measurement }
+            "runId":.string(runId),"recordSHA256":.string(recordSHA256),"composeMs":duration(composeMs),"gaps":.array(gaps)])
+        guard let bytes = try? value.canonical(), !bytes.isEmpty else { throw GateReceiptFailure.measurement }
         return MeasurementHostLog(bytes:bytes)
     }
 }

@@ -157,6 +157,8 @@ final class ScriptedSerialGuest: SerialIO, @unchecked Sendable {
     // items arrive, each UNAVAILABLE with a null value, as a guest with nothing to measure sends them.
     var measurements:[SerialJSON] = MeasurementItem.ids.map { guestMeasurement($0) }
     var measurementDelays:[Int:Int] = [:]
+    // Task 16a fix round 1 (S2-R63 m2): host monotonic ms the INIT write takes, so INIT is written after READY was read.
+    var initWriteMs = 0
     var measureTerminal:SerialJSON? = .record(["cleanupStatus":.string("UNCERTAIN"),"code":.string("MEASURED"),
         "currentChecks":.integer(0),"generation":.null,"lostCount":.null,"version":.integer(1)])
     // TERMINAL's delay after STOP; and a gate: the next readable wait signals ENTERED, then blocks (real time) until
@@ -284,7 +286,10 @@ final class ScriptedSerialGuest: SerialIO, @unchecked Sendable {
             }
             return parsed
         }
-        for (kind,body) in records { try respond(kind,try SerialRecordCodec.body(body)) }
+        for (kind,body) in records {
+            if kind == .hostInit, initWriteMs > 0 { clock.advance(by:initWriteMs) }   // the INIT write takes this long
+            try respond(kind,try SerialRecordCodec.body(body))
+        }
         return data.count
     }
 }

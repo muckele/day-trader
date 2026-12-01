@@ -64,9 +64,9 @@ extension BootstrapGateTests {
     // capture or preparation, and the qualification is then terminal; the same handoffs would otherwise activate.
     @Test func activate_browser_rejected_without_composition_or_native_constructor() throws {
         let run = try BootstrapRunFixture().run
-        let probe = BootstrapProbeFake([try handoff(run),try handoff(run,sequence:2)])
+        let probe = BootstrapProbeFake([try BootstrapGateFixtures.handoff(run),try BootstrapGateFixtures.handoff(run,sequence:2)])
         let qualificationWithoutComposition = try OfflineVMHost.bootstrapCheck(run:run,probe:probe,lifecycle:BootstrapLifecycleFake(),
-            executables:try executableAuthority(run),clock:BootstrapTestClock())
+            executables:try BootstrapGateFixtures.executableAuthority(run),clock:BootstrapTestClock())
         let port = BootstrapActivationFake()
         #expect(throws:VMFailure.admissionUnavailable) { try qualificationWithoutComposition.activateBrowser(port) }
         #expect(port.preparations == 0 && port.handle.calls == 0 && probe.requested.count == 1)
@@ -93,7 +93,7 @@ extension BootstrapGateTests {
         #expect(adopted?.probeEpochDigest == String(repeating:"e",count:64) && adopted?.fixtureInventoryDigest == String(repeating:"f",count:64))
         #expect(adopted?.proxyRuntimeID == String(repeating:"b",count:32) && adopted?.eventSourceID == String(repeating:"a",count:32))
         #expect(adopted?.rolePolicyDigest == component && adopted?.epoch == 1 && adopted?.generation == 1 && adopted?.profile == .networklessV1)
-        #expect((try? canonical(adopted?.originalRoleRuntime ?? [])) == (try canonical(r.originals)))
+        #expect((try? BootstrapGateFixtures.canonical(adopted?.originalRoleRuntime ?? [])) == (try BootstrapGateFixtures.canonical(r.originals)))
         #expect(composition.adoption?.lostCount == 0)
         #expect(q.usesPort(r.port))
         let stop = GuestStopFake()
@@ -110,7 +110,7 @@ extension BootstrapGateTests {
     // population (the native inventory) is re-checked at each check too.
     @Test func native_current_checks_require_equality_with_the_adopted_values() throws {
         func setting(_ path:[Any], _ value:Any) -> (Int,[String:Any]) -> [String:Any] {
-            { sequence,payload in sequence == 2 ? (try! jsonSetting(payload,at:path,to:value)) as! [String:Any] : payload }
+            { sequence,payload in sequence == 2 ? (try! BootstrapGateFixtures.jsonSetting(payload,at:path,to:value)) as! [String:Any] : payload }
         }
         let control = try nativeRun()
         let admitted = try NativeVMHost.bootstrapCheck(run:control.run,composition:try compose(control))
@@ -124,11 +124,11 @@ extension BootstrapGateTests {
             ("rolePolicyDigest",{ sequence,payload in
                 guard sequence == 2 else { return payload }
                 let other = String(repeating:"6",count:64)
-                return (try! jsonSetting(try! jsonSetting(payload,at:["composition","binding","rolePolicyDigest"],to:other),
+                return (try! BootstrapGateFixtures.jsonSetting(try! BootstrapGateFixtures.jsonSetting(payload,at:["composition","binding","rolePolicyDigest"],to:other),
                                          at:["composition","eventCheckpoint","binding","rolePolicyDigest"],to:other)) as! [String:Any] }),
             ("epoch",{ sequence,payload in
                 guard sequence == 2 else { return payload }
-                return (try! jsonSetting(try! jsonSetting(payload,at:["composition","binding","epoch"],to:2),
+                return (try! BootstrapGateFixtures.jsonSetting(try! BootstrapGateFixtures.jsonSetting(payload,at:["composition","binding","epoch"],to:2),
                                          at:["composition","eventCheckpoint","binding","epoch"],to:2)) as! [String:Any] }),
         ]
         for (name,change) in changes {
@@ -370,6 +370,9 @@ private final class NativeCLIWorld: @unchecked Sendable {
     var rawKeySequence:Int?
     var inert:InertBrokerChannels? { lock.withLock { _inert } }
     var onInert:((InertBrokerChannels) -> Void)? { get { lock.withLock { _onInert } } set { lock.withLock { _onInert = newValue } } }
+    private var _hashStep:(@Sendable (String) -> Void)?
+    // Runs at the start of each timed hashing step, on the thread that runs it (Task 16a fix round 1, S2-R61).
+    var hashStep:(@Sendable (String) -> Void)? { get { lock.withLock { _hashStep } } set { lock.withLock { _hashStep = newValue } } }
     // S2-R56 m10: a world removes its run directory and its read-back copy.
     deinit {
         try? FileManager.default.removeItem(at:directory)
@@ -398,7 +401,13 @@ private final class NativeCLIWorld: @unchecked Sendable {
                 let hook = lock.withLock { _inert = set; return _onInert }
                 hook?(set)
                 return set },
-            pause:{ _ in SerialClockPause(clock:clock) })
+            pause:{ _ in SerialClockPause(clock:clock) },
+            // Task 16a fix round 1 (S2-R63 m2): each timed hashing step of measure-boot takes host monotonic time on the
+            // world clock (COMPOSE 40 ms, each recheck point 25 ms), after the world's hash-step hook (if any) has run.
+            measurementHashStep:{ [weak self] name,step in
+                self?.hashStep?(name)
+                clock.advance(by:name == "COMPOSE" ? 40:25)
+                try step() })
     }
     func arguments(_ command:String) -> [String] {
         [command,"--manifest",fixture.directory.appendingPathComponent("appliance.json").path,"--release",release.path,
@@ -1075,7 +1084,7 @@ extension BootstrapGateTests {
     @Test func measure_boot_record_holds_the_guest_items_and_the_host_items() throws {
         let seccomp = SerialJSON.record(["seccomp":.integer(0),"seccompFilters":.integer(0)])
         let world = try nativeCLIWorld { guest,world in
-            guest.readyAfterMs = 700
+            guest.readyAfterMs = 700; guest.initWriteMs = 15
             let clock = world.clock
             world.vm.onStart = { clock.advance(by:30) }
             guest.measurements[1] = guestMeasurement("M02",status:"OBSERVED",value:seccomp)
@@ -1096,7 +1105,7 @@ extension BootstrapGateTests {
         let m28 = try #require(items[27]["value"] as? [String:Any])
         #expect(Set(m28.keys) == ["started","startLatencyMs","readyAfterStartMs","initWallLagMs","stopReason"])
         #expect(m28["started"] as? Bool == true && m28["stopReason"] as? String == "POWERED_OFF")
-        #expect(m28["startLatencyMs"] as? Int == 30 && m28["readyAfterStartMs"] as? Int == 700 && m28["initWallLagMs"] as? Int == 700)
+        #expect(m28["startLatencyMs"] as? Int == 30 && m28["readyAfterStartMs"] as? Int == 700 && m28["initWallLagMs"] as? Int == 715)
     }
 
     // S2-R56 m3, tightened (contract S11): measure-boot exits 0 only when the measurement completed: all 28 records, then a
@@ -1129,22 +1138,40 @@ extension BootstrapGateTests {
         #expect(complete.cli("measure-boot").status == 0)
     }
 
-    // S2-R60 Q3 (contract S7, the hash budget): measure-boot composes before INIT, as the gate does, then runs one full
-    // recheck at INIT and one after each MEASUREMENT record, and logs each one's host time in measurement-host-log.json
-    // beside the record. A failed recheck is logged FAILED and the measurement goes on: it is never an admission outcome.
-    @Test func measure_boot_composes_before_init_and_logs_one_recheck_per_boundary() throws {
+    // S2-R61 (contract S7, the hash budget): measure-boot composes before INIT (timed, COMPOSE), then times the gate's own
+    // per-gap recheck sequence once while the VM runs: the INIT gap's three points (one appliance-only), the worst gap's
+    // four and one between-CHALLENGE gap's two. measurement-host-log.json names the run and the record, each point's ms,
+    // FAILED kind and vmRunning, and each gap's total. A failed recheck is only logged (exit 0), and the stderr note counts
+    // it (S2-R63 m1, m4).
+    @Test func measure_boot_logs_the_gates_per_gap_recheck_sequence() throws {
         let world = try nativeCLIWorld()
-        #expect(world.cli("measure-boot").status == 0)
-        let logURL = world.directory.appendingPathComponent("measurement-host-log.json")
-        let log = try #require(world.written(logURL))
+        let result = world.cli("measure-boot")
+        #expect(result.status == 0)
+        #expect(result.stderr.contains("measurement host: rechecks failed 0 of 9, stop POWERED_OFF, inert unread 0\n"))
+        let log = try #require(world.written(world.directory.appendingPathComponent("measurement-host-log.json")))
+        let recordBytes = try Data(contentsOf:world.measurementURL)
         #expect(log["kind"] as? String == "MEASUREMENT_HOST_LOG" && log["version"] as? Int == 1 && log["mode"] as? String == "MEASURE")
-        #expect(log["composeMs"] as? Int == 0)
-        let rechecks = try #require(log["rechecks"] as? [[String:Any]])
-        #expect(rechecks.map { $0["at"] as? String } == ["INIT"] + measurementTestIds)
-        #expect(rechecks.allSatisfy { $0["status"] as? String == "OBSERVED" && $0["ms"] as? Int == 0 })
-        // A read-back program changed in place when INIT arrives: every recheck from INIT on fails, and is only logged.
+        #expect(log["runId"] as? String == world.initBody?["binding"]?["runId"]?.stringValue && log["runId"] != nil)
+        #expect(log["recordSHA256"] as? String == applianceHash(recordBytes))
+        #expect(log["composeMs"] as? Int == 40)
+        let gaps = try #require(log["gaps"] as? [[String:Any]])
+        let shape = gaps.map { gap in
+            ((gap["gap"] as? String) ?? "",(gap["totalMs"] as? Int) ?? -1,
+             ((gap["points"] as? [[String:Any]]) ?? []).map { "\($0["point"] ?? "")/\($0["scope"] ?? "")" }) }
+        #expect(shape.map(\.0) == ["INIT_TO_INITIAL_CHALLENGE","INITIAL_HANDOFF_TO_FIRST_CURRENT_CHALLENGE","BETWEEN_CURRENT_CHALLENGES"])
+        #expect(shape.map(\.1) == [75,100,50])
+        #expect(shape.map(\.2) == [["ADMISSION_ENTRY/FULL","RUN_AUTHORITY/APPLIANCE","PRE_CHALLENGE/FULL"],
+                                   ["AFTER_ARRIVAL/FULL","FINAL/FULL","CURRENT_PROOF/FULL","BEFORE_ISSUE/FULL"],
+                                   ["AFTER_ARRIVAL/FULL","BEFORE_ISSUE/FULL"]])
+        let points = gaps.flatMap { ($0["points"] as? [[String:Any]]) ?? [] }
+        #expect(points.count == 9 && points.allSatisfy { $0["status"] as? String == "OBSERVED" && $0["failureKind"] is NSNull
+                                                         && $0["ms"] as? Int == 25 && $0["vmRunning"] as? Bool == true })
+        // A read-back program changed in place when INIT arrives: every full point fails with its kind, the appliance-only
+        // point still holds, and the measurement goes on to exit 0. The VM stopped by the host during FINAL shows in the
+        // points from FINAL on.
         let failing = try nativeCLIWorld { guest,world in
-            let readBack = world.readBack
+            let readBack = world.readBack, vm = world.vm
+            world.hashStep = { name in if name.hasSuffix("/FINAL") { _ = vm.hostStop() } }
             guest.onInit = {
                 let files = FileManager.default
                 guard let name = try? files.contentsOfDirectory(atPath:readBack.path).sorted().first(where:{ !$0.hasSuffix(".json") })
@@ -1161,9 +1188,58 @@ extension BootstrapGateTests {
         }
         let failed = failing.cli("measure-boot")
         #expect(failed.status == 0 && failed.stdout.hasPrefix("MEASUREMENT_RECORD "))
+        #expect(failed.stderr.contains("measurement host: rechecks failed 8 of 9, stop "))
         let failedLog = try #require(failing.written(failing.directory.appendingPathComponent("measurement-host-log.json")))
-        let failedRechecks = try #require(failedLog["rechecks"] as? [[String:Any]])
-        #expect(failedRechecks.count == 29 && failedRechecks.allSatisfy { $0["status"] as? String == "FAILED" && $0["ms"] is Int })
+        let failedPoints = ((failedLog["gaps"] as? [[String:Any]]) ?? []).flatMap { ($0["points"] as? [[String:Any]]) ?? [] }
+        #expect(failedPoints.map { $0["status"] as? String } == ["FAILED","OBSERVED"] + Array(repeating:"FAILED",count:7))
+        #expect(failedPoints.allSatisfy { ($0["status"] as? String == "FAILED") == (($0["failureKind"] as? String)?.isEmpty == false) })
+        #expect(failedPoints.map { $0["vmRunning"] as? Bool } == [true,true,true,true,false,false,false,false,false])
         #expect((failing.written(failing.measurementURL)?["items"] as? [[String:Any]])?.count == 28)
+    }
+
+    // S2-R61: the recheck sequence never runs on the serial reader's thread. Its first point is made slow (it waits, in real
+    // time, until the guest's 28 records and TERMINAL have all been read); the reader still reads every record on time, so
+    // the wait ends at once and the measurement completes.
+    @Test func measure_boot_reader_is_never_blocked_by_a_slow_recheck() throws {
+        let drained = NativeCallCount(), waited = NativeCallCount()
+        let world = try nativeCLIWorld { guest,world in
+            world.hashStep = { [unowned guest] name in
+                guard name == "INIT_TO_INITIAL_CHALLENGE/ADMISSION_ENTRY" else { return }
+                waited.add()
+                let deadline = Date().addingTimeInterval(5)
+                while Date() < deadline {
+                    if guest.unreadGuestBytes == 0 { drained.add(); return }
+                    Thread.sleep(forTimeInterval:0.001)
+                }
+            }
+        }
+        let result = world.cli("measure-boot")
+        #expect(waited.value == 1)
+        #expect(drained.value == 1)   // every record was read while the first recheck point was still running
+        #expect(result.status == 0 && result.stdout.hasPrefix("MEASUREMENT_RECORD "))
+        #expect((world.written(world.measurementURL)?["items"] as? [[String:Any]])?.count == 28)
+    }
+
+    // S2-R63 m2: stray console bytes are counted in M24; the run fails CONSOLE_NOISE and the record is still written.
+    @Test func measure_boot_counts_stray_console_bytes_in_m24() throws {
+        let world = try nativeCLIWorld { guest,_ in
+            guest.onInit = { [unowned guest] in guest.sendRaw(Array(repeating:0x58,count:12)) }
+        }
+        let result = world.cli("measure-boot")
+        #expect(result.status == 78 && result.stderr.hasPrefix("CONSOLE_NOISE\n"))
+        let items = try #require(world.written(world.measurementURL)?["items"] as? [[String:Any]])
+        #expect(items[23]["status"] as? String == "OBSERVED" && items[23]["value"] as? [String:Int] == ["strayBytes":9])
+    }
+
+    // S2-R63 m1: the host log is written before the record, so a log that cannot be written leaves no record behind (the
+    // release directory stays reusable once the obstacle is gone).
+    @Test func measure_boot_writes_no_record_when_its_log_cannot_be_written() throws {
+        let world = try nativeCLIWorld { guest,world in
+            let log = world.directory.appendingPathComponent("measurement-host-log.json")
+            guest.onInit = { FileManager.default.createFile(atPath:log.path,contents:Data("taken".utf8)) }
+        }
+        let result = world.cli("measure-boot")
+        #expect(result.status == 78 && result.stdout.isEmpty && result.stderr.hasPrefix("RECEIPT_WRITE_DENIED\n"))
+        #expect(!FileManager.default.fileExists(atPath:world.measurementURL.path))
     }
 }
