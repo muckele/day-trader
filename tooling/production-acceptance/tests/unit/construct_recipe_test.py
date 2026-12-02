@@ -609,7 +609,10 @@ class ConstructTests(unittest.TestCase):
                 '--mke2fs', str(self.tool), '--manifest', str(self.root / 'm.json'), '--record', str(self.root / 'r.json')]
         for platform, euid in [('darwin', 0), ('linux', 1000), (None, None)]:
             with self.subTest(platform=platform, euid=euid), \
-                    mock.patch.object(assemble, '_native_runner', side_effect=AssertionError('ran')):
+                    mock.patch.object(assemble, '_native_runner', side_effect=AssertionError('ran')), \
+                    mock.patch.object(assemble.os, 'listxattr', create=True, return_value=[]), \
+                    mock.patch.object(assemble.os, 'getxattr', create=True, return_value=b''):
+                # os.listxattr is Linux-only; providing it here leaves the platform and euid checks to decide.
                 err = io.StringIO()
                 code = assemble.construction_cli(argv, out=io.StringIO(), err=err, platform=platform, euid=euid)
                 self.assertEqual((code, err.getvalue().strip()), (1, 'REFUSED TOOL_UNAVAILABLE'))
@@ -752,6 +755,10 @@ class CompareBuildsTests(unittest.TestCase):
         self.assertEqual(assemble.compare_builds(run_b, run_a, out=out, err=io.StringIO()), 1)
         self.assertIn('record-a', out.getvalue().split())
         (run_b / 'kernel').write_bytes(b'arm64 Image')
+        # With every file matching its record again, swapped runs fail on their replica labels alone.
+        out = io.StringIO()
+        self.assertEqual(assemble.compare_builds(run_b, run_a, out=out, err=io.StringIO()), 1)
+        self.assertEqual(out.getvalue().split(), ['record-a', 'record-b'])
         code, out, _ = self.compare(b_facts=lambda facts: (facts / 'commit').write_text('d' * 40 + '\n'))
         self.assertEqual((code, out), (1, ['commit']))
         code, out, _ = self.compare(b_facts=lambda facts: (facts / 'source-date-epoch').write_text('1764633601\n'))

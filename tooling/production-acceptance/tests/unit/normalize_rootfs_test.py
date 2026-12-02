@@ -157,10 +157,14 @@ def check(data, exceptions=None):
 
 
 def admitted_by_assemble(data):
+    """True when assemble.py's unchanged rootfs archive admission accepts DATA, False when it refuses it."""
     with tempfile.TemporaryDirectory(prefix='normalize-admission-') as directory:
         path = Path(directory) / 'rootfs.tar'
         path.write_bytes(data)
-        assemble._archive(path, 'rootfs')
+        try:
+            assemble._archive(path, 'rootfs')
+        except assemble.ApplianceError:
+            return False
     return True
 
 
@@ -202,8 +206,7 @@ class NormalizeRootfsTests(unittest.TestCase):
     def test_output_passes_unchanged_archive_admission(self):
         self.assertTrue(admitted_by_assemble(normalize(UBUNTU_LIKE_FIXTURE_TAR)))
         # Control: the unnormalized fixture is refused by the same admission.
-        with self.assertRaises(assemble.ApplianceError):
-            admitted_by_assemble(UBUNTU_LIKE_FIXTURE_TAR)
+        self.assertFalse(admitted_by_assemble(UBUNTU_LIKE_FIXTURE_TAR))
 
     def test_output_is_deterministic_and_uncompressed(self):
         first, second = normalize(UBUNTU_LIKE_FIXTURE_TAR), normalize(UBUNTU_LIKE_FIXTURE_TAR)
