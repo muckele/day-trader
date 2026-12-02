@@ -1569,6 +1569,54 @@ class RecipeTextTests(unittest.TestCase):
                 refused = any(fnmatch.fnmatchcase(value, pattern) for pattern in patterns)
                 self.assertEqual(not refused, bool(re.fullmatch('[1-9][0-9]{0,12}', value)))
 
+    # --- Task 18c: what finalize reads of the recipe (rulings S2-R82 N2, S2-R77 Q1/Q6) --------------------------
+    def test_construct_step_keeps_the_mke2fs_it_ran(self):
+        """Ruling S2-R82 N2: step 8 keeps the exact mke2fs binary construct ran as OUT/tools/mke2fs (assemble.RUN_TOOL),
+        uploaded with the run directory, so finalize can pin the manifest's tool by its bytes (construct.json's
+        toolSHA256 is the same file's). On failure only the admission report and logs/ are kept (unchanged)."""
+        body = function('construct_image')
+        self.assertIn('  local tool\n  tool=$(command -v mke2fs)\n', body)
+        self.assertIn('--mke2fs "$tool" --manifest "$OUT/population-manifest.json" --record "$FACTS/construct.json"', body)
+        self.assertBefore(body, 'assemble construct ', 'install -m 0644 "$tool" "$OUT/tools/mke2fs"')
+        self.assertIn('  install -d -m 0755 "$OUT/tools"\n  install -m 0644 "$tool" "$OUT/tools/mke2fs"\n', body)
+        self.assertEqual(getattr(assemble, 'RUN_TOOL', None), 'tools/mke2fs')
+        keep = [step for step in steps() if step.get('uses', '').startswith('actions/upload-artifact@')]
+        self.assertEqual([step.get('with', {}).get('path') for step in keep][:1],
+                         ['${{ env.CONSTRUCT_ROOT }}/run-${{ matrix.replica }}'])
+
+    def test_finalize_reads_the_payload_and_runtimes_as_populate_installs_them(self):
+        """finalize's payload correspondence (assemble.payload_sources), the directories populate creates
+        (POPULATE_DIRECTORIES, ROOT_ADDITIONS), the probe modules (GUEST_PROBE_FILES), the runtime tar names and roots,
+        and the upstream prefixes are build.sh's own (its populate lines, read here by payload())."""
+        expected = {installed: path.relative_to(ROOT).as_posix() for installed, path in payload().items() if path}
+        files = [path.relative_to(ROOT).as_posix() for directory in ('guest', 'contracts', 'tests/guest', 'appliance')
+                 for path in (ROOT / directory).iterdir() if path.is_file()] + ['package.json']
+        sources = getattr(assemble, 'payload_sources', None)
+        self.assertEqual(sources(files) if sources else None, expected)
+        body = function('populate')
+        directories = set()
+        for line in re.findall(r'install -d -m 0755 -o 0 -g 0 ((?:"[^"]+" ?|\\\n\s*)+)', body):
+            directories |= {word.replace('$POP', '').replace('$acc', '/opt/acceptance') for word in shlex.split(line.replace('\\\n', ' '))}
+        self.assertEqual(directories, set(getattr(assemble, 'POPULATE_DIRECTORIES', ())) |
+                         {path for path in getattr(assemble, 'ROOT_ADDITIONS', ()) if path != '/etc/resolv.conf'})
+        self.assertIn('/etc/resolv.conf', getattr(assemble, 'ROOT_ADDITIONS', ()))
+        self.assertIn('install -m 0644 -o 0 -g 0 /dev/null "$POP/etc/resolv.conf"', body)
+        probes = re.search(r'install -m 0644 -o 0 -g 0 ((?:"\$TP/tests/guest/[a-z_]+\.py" )+)"\$acc/tests/guest/"', body)
+        self.assertEqual(tuple(word.rpartition('/')[2] for word in shlex.split(probes.group(1))) if probes else (),
+                         getattr(assemble, 'GUEST_PROBE_FILES', None))
+        runtime = dict(re.findall(r'runtime_tar "\$acc/([a-z_/]+)" "\$OUT/(runtime/[a-z]+\.tar)"', body))
+        self.assertEqual({'/opt/acceptance/' + tree: name for tree, name in runtime.items()},
+                         {getattr(assemble, 'RUNTIME_ROOTS', {}).get(id): name
+                          for id, name in getattr(assemble, 'RUN_RUNTIMES', {}).items()})
+        upstream = getattr(assemble, 'RUNTIME_UPSTREAM', {})
+        self.assertIn('cp -a "$WORK/node/%s." "$acc/runtime/node/"' % upstream.get('node', (('', '', ''),))[0][1], body)
+        self.assertIn('cp -a "$WORK/chromium/%s." "$acc/runtime/chromium/"' % upstream.get('chromium', (('', '', ''),))[0][1], body)
+        self.assertEqual([(id, strip, add) for id, strip, add in upstream.get('playwright', ())],
+                         [('playwright', 'package/', 'playwright/'), ('playwright-core', 'package/', 'playwright-core/')])
+        self.assertIn('-C "$acc/node_modules/playwright" --strip-components=1', body)
+        self.assertEqual(getattr(assemble, 'RUN_ROOTFS', None), 'rootfs.tar')
+        self.assertIn('"$OUT/rootfs.tar"', function('normalize_base'))
+
 
 if __name__ == '__main__':
     unittest.main()

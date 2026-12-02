@@ -328,10 +328,16 @@ populate() {
   runtime_tar "$acc/node_modules" "$OUT/runtime/playwright.tar"
 }
 
-# Step 8: the base image, from the fixed mke2fs argv (construct), with the population manifest and its record.
+# Step 8: the base image, from the fixed mke2fs argv (construct), with the population manifest and its record. The
+# exact mke2fs binary construct ran is kept as OUT/tools/mke2fs (ruling S2-R82 N2): finalize pins the manifest's tool by
+# its bytes, which must be construct.json's toolSHA256 in both runs.
 construct_image() {
+  local tool
+  tool=$(command -v mke2fs)
   assemble construct --population "$POP" --base "$OUT/base" --epoch "$SOURCE_DATE_EPOCH" \
-    --mke2fs "$(command -v mke2fs)" --manifest "$OUT/population-manifest.json" --record "$FACTS/construct.json"
+    --mke2fs "$tool" --manifest "$OUT/population-manifest.json" --record "$FACTS/construct.json"
+  install -d -m 0755 "$OUT/tools"
+  install -m 0644 "$tool" "$OUT/tools/mke2fs"
 }
 
 # Step 9: read back with debugfs, never a mount (S2-D20 B). The seven installed programs and readback.json; then the

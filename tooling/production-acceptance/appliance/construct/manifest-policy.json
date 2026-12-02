@@ -1,0 +1,1 @@
+{"compatibility":{"sdkVersion":"27.2"},"inputClass":"APPROVED_CANDIDATE","resources":{"aggregateTunnelBytes":1048576,"cpuCount":2,"crashTmpfsBytes":1048576,"idleTimeoutMs":10000,"maxTunnels":16,"memoryBytes":2147483648,"runTimeoutMs":240000,"runTmpfsBytes":268435456,"shmBytes":67108864,"tmpfsInodes":4096},"version":1}

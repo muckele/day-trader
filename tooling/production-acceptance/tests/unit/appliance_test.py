@@ -852,4 +852,576 @@ class ApplianceTests(unittest.TestCase):
         v2_native=copy.deepcopy(v2_result); v2_native['provenance']['assemblyMode']='NATIVE_ARM64_LINUX'
         self.denied('SIGNING_UNAVAILABLE',lambda:a.require_qualified(v2_native))
 
+# --- Stage 2 Task 18c: finalize on the Mac (contract S9, S12, S14; rulings S2-R73, S2-R77, S2-R78, S2-R82) ------------
+# Every input is a small fixture: two construction runs as CI uploads them (each with its build record, written by
+# assemble.build_record), a `git archive`-shaped source tar of the reviewed commit, and the two host programs. Nothing is
+# downloaded, signed or booted.
+import re
+import stat
+import zipfile
+
+COMMIT18C='3c1f0a5e9b7d2c4e6a8f0b1d3e5a7c9f1b2d4e6a'
+EPOCH18C=1764633600
+SOURCE_PREFIX='tooling/production-acceptance/'
+APPROVAL='owner-approval:A1-A3.2026-12-02'
+# Installed trees (name, kind, mode, bytes or link target), sorted by name as build.sh's runtime_tar writes them.
+NODE_TREE=[('bin','dir',0o755,None),('bin/node','file',0o755,b'node program'),('bin/npm','symlink',0o777,'../lib/npm.js'),
+           ('lib','dir',0o755,None),('lib/npm.js','file',0o644,b'npm')]
+CHROMIUM_TREE=[('chrome','file',0o755,b'chrome program'),('locales','dir',0o755,None),('locales/en-US.pak','file',0o644,b'pak')]
+PYTHON_TREE=[('bin','dir',0o755,None),('bin/python3','file',0o755,b'python3 program'),('lib','dir',0o755,None),
+             ('lib/python3.12','dir',0o755,None),('lib/python3.12/os.py','file',0o644,b'# os\n')]
+PLAYWRIGHT_TREE=[('playwright','dir',0o755,None),('playwright/index.js','file',0o644,b'playwright'),
+                 ('playwright/package.json','file',0o644,b'{"name":"playwright"}'),('playwright-core','dir',0o755,None),
+                 ('playwright-core/lib','dir',0o755,None),('playwright-core/lib/server.js','file',0o644,b'server'),
+                 ('playwright-core/package.json','file',0o644,b'{"name":"playwright-core"}')]
+ROOTFS_TREE=[('bin','symlink',0o777,'usr/bin'),('etc','dir',0o755,None),('etc/os-release','file',0o644,b'NAME="Ubuntu"\n'),
+             ('etc/resolv.conf','file',0o644,b''),('lib','symlink',0o777,'usr/lib'),('opt','dir',0o755,None),
+             ('proc','dir',0o555,None),('usr','dir',0o755,None),('usr/bin','dir',0o755,None),('usr/lib','dir',0o755,None),
+             ('usr/lib/aarch64-linux-gnu','dir',0o755,None),('usr/lib/aarch64-linux-gnu/libc.so.6','file',0o755,b'ELF libc')]
+# What build.sh's populate creates (step 7) beside the runtime trees, written out here independently of finalize.
+POPULATE_DIRS=['/opt/acceptance','/opt/acceptance/appliance','/opt/acceptance/contracts','/opt/acceptance/guest',
+               '/opt/acceptance/node_modules','/opt/acceptance/runtime','/opt/acceptance/runtime/chromium',
+               '/opt/acceptance/runtime/node','/opt/acceptance/runtime/python','/opt/acceptance/tests',
+               '/opt/acceptance/tests/fixtures','/opt/acceptance/tests/guest']
+RUNTIME_TREES={'/opt/acceptance/runtime/node':NODE_TREE,'/opt/acceptance/runtime/chromium':CHROMIUM_TREE,
+               '/opt/acceptance/runtime/python':PYTHON_TREE,'/opt/acceptance/node_modules':PLAYWRIGHT_TREE}
+# S2-R73: everything finalize --out holds.
+LAYOUT=sorted(['base','initramfs','kernel','manifest.json','executable-members.json','receiver-catalogue.json',
+               'runtime-identity.json','build.json','build-record-a.json','build-record-b.json','readback.json',
+               'browser-worker.cjs','chrome','controller.cjs','node','proxy.py','python3','verifier.cjs'])
+
+
+def recipe():
+    """construct_recipe_test.py, loaded by path for its construction fixtures (samples, debugfs output, .config,
+    initramfs) and for payload(), its reading of build.sh's populate lines."""
+    name='_appliance_test_recipe'
+    if name not in sys.modules:
+        spec=importlib.util.spec_from_file_location(name,ROOT/'tests/unit/construct_recipe_test.py')
+        module=importlib.util.module_from_spec(spec); sys.modules[name]=module
+        try: spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name,None); raise
+    return sys.modules[name]
+
+
+def tree_tar(tree, *, prefix='', fmt=tarfile.GNU_FORMAT, compression=''):
+    sink=io.BytesIO()
+    with tarfile.open(fileobj=sink,mode='w:'+compression if compression else 'w',format=fmt) as archive:
+        for name,kind,mode,data in tree:
+            info=tarfile.TarInfo(prefix+name); info.mode=mode; info.mtime=EPOCH18C; info.uname=info.gname=''
+            if kind=='file': info.size=len(data); archive.addfile(info,io.BytesIO(data))
+            else:
+                info.type=tarfile.SYMTYPE if kind=='symlink' else tarfile.DIRTYPE
+                if kind=='symlink': info.linkname=data
+                archive.addfile(info)
+    return sink.getvalue()
+
+
+def chromium_zip(tree, prefix='chrome-linux/'):
+    sink=io.BytesIO()
+    with zipfile.ZipFile(sink,'w') as archive:
+        for name,kind,mode,data in [('','dir',0o755,None)]+tree:
+            info=zipfile.ZipInfo(prefix+name+('/' if kind=='dir' and name else ''))
+            info.create_system=3
+            info.external_attr=({'dir':stat.S_IFDIR,'file':stat.S_IFREG,'symlink':stat.S_IFLNK}[kind]|mode)<<16
+            archive.writestr(info,b'' if kind=='dir' else data.encode() if kind=='symlink' else data)
+    return sink.getvalue()
+
+
+def entry(path, kind, mode, data=None, xattrs=None):
+    """One population manifest entry (assemble.population_manifest's fields), owned 0:0 at the build epoch."""
+    value={'path':path,'type':{'dir':'directory','file':'file','symlink':'symlink'}[kind],'mode':mode,'uid':0,'gid':0,
+           'xattrs':xattrs or {},'size':None,'sha256':None,'target':None,'mtime':EPOCH18C}
+    if kind=='file': value['size'],value['sha256']=len(data),sha(data)
+    elif kind=='symlink': value['size'],value['target']=len(data),data
+    return value
+
+
+class FinalizeFixture:
+    """Two construction runs (run-a, run-b under artifacts/), the reviewed commit's source tar and the two host
+    programs, consistent with each other as a real construction would leave them."""
+    LAUNCHER=b'signed acceptance-host launcher bytes'
+    BROKER=b'acceptance-broker program bytes'
+    MKE2FS=b'mke2fs program bytes'
+
+    def __init__(self, root):
+        self.root=root; r=recipe(); self.r=r
+        self.payload={installed:(path.relative_to(ROOT).as_posix() if path else None) for installed,path in r.payload().items()}
+        repository={path for path in self.payload.values() if path}|{
+            'appliance/make_initramfs.py','appliance/construct/build.sh','appliance/construct/role-policy.json',
+            'appliance/construct/seccomp-policy.json','appliance/construct/manifest-policy.json'}
+        self.source={path:(ROOT/path).read_bytes() if (ROOT/path).is_file() else b'' for path in sorted(repository)}
+        self.inputs={'kernel':b'linux-6.8 source tarball','ubuntu-base':b'ubuntu base tarball',
+                     'cpython':b'cpython source tarball','e2fsprogs':b'e2fsprogs source tarball',
+                     'node':tree_tar([('','dir',0o755,None)]+NODE_TREE,prefix='node-v24.21.0-linux-arm64/',compression='xz'),
+                     'chromium':chromium_zip(CHROMIUM_TREE),
+                     'playwright':tree_tar([(n[len('playwright/'):],k,m,d) for n,k,m,d in PLAYWRIGHT_TREE
+                                            if n.startswith('playwright/') and k!='dir'],prefix='package/',compression='gz'),
+                     'playwright-core':tree_tar([(n[len('playwright-core/'):],k,m,d) for n,k,m,d in PLAYWRIGHT_TREE
+                                                 if n.startswith('playwright-core/') and k!='dir'],prefix='package/',compression='gz')}
+        plan=json.loads((ROOT/'appliance/construct/inputs.json').read_bytes())
+        for item in plan['inputs']:
+            if item['verification']=='SHA256_PINNED':
+                item['sha256']=sha(self.inputs[item['id']])
+                if item['sizeBytes'] is not None: item['sizeBytes']=len(self.inputs[item['id']])
+        self.plan=plan
+        self.source['appliance/construct/inputs.json']=json.dumps(plan,indent=2).encode()
+        self.comment=COMMIT18C
+        self.samples={}
+
+    def programs(self):
+        """The seven installed programs' bytes, by installed path (EXECUTABLE_MAPPING)."""
+        trees={'/opt/acceptance/runtime/chromium/chrome':b'chrome program','/opt/acceptance/runtime/node/bin/node':b'node program',
+               '/opt/acceptance/runtime/python/bin/python3':b'python3 program'}
+        return {path:trees.get(path) or self.source['guest/'+PurePosixPath(path).name] for _,_,path in a.EXECUTABLE_MAPPING}
+
+    def population(self):
+        entries=[entry('/','dir',0o755)]+[entry('/'+n,k,m,d) for n,k,m,d in ROOTFS_TREE]
+        entries+=[entry(path,'dir',0o755) for path in ['/dev','/run','/sys',*POPULATE_DIRS]]
+        for installed,path in self.payload.items():
+            if path: entries.append(entry(installed,'file',0o755 if installed.endswith('/init.py') else 0o644,self.source[path]))
+        entries.append(entry('/opt/acceptance/guest/build-epoch.json','file',0o644,
+                             ('{"buildEpochMs":%d,"version":1}' % (EPOCH18C*1000)).encode()))
+        for id,data in self.samples.items():
+            mode,xattrs=0o755,{}
+            if id=='setuid-attempt': mode=0o4755
+            if id=='capability-attempt': xattrs={'security.capability':self.r.CAP.hex()}
+            entries.append(entry('/opt/acceptance/tests/fixtures/'+id,'file',mode,data,xattrs))
+        for root,tree in RUNTIME_TREES.items():
+            entries+=[entry(root+'/'+n,k,m,d) for n,k,m,d in tree]
+        entries.sort(key=lambda item:item['path'])
+        return {'version':1,'sourceDateEpoch':EPOCH18C,'entries':entries}
+
+    def make_run(self, replica, change=None):
+        change=change or {}; r=self.r
+        run=self.root/'artifacts'/('run-'+replica); facts=self.root/('facts-'+replica)
+        run.mkdir(parents=True); facts.mkdir()
+        r.write_samples(run/'helper-samples')
+        self.samples={sample['id']:(run/'helper-samples'/sample['id']).read_bytes() for sample in r.SAMPLES}
+        base=change.get('base',b'B'*1024)
+        files={'kernel':b'arm64 Image','kernel.config':r.generated_config(),'initramfs':r.initramfs_module.initramfs(),
+               'base':base,'rootfs.tar':tree_tar(ROOTFS_TREE,fmt=tarfile.PAX_FORMAT),'runtime/node.tar':tree_tar(NODE_TREE),
+               'runtime/python.tar':tree_tar(PYTHON_TREE),'runtime/chromium.tar':tree_tar(CHROMIUM_TREE),
+               'runtime/playwright.tar':tree_tar(PLAYWRIGHT_TREE),'tools/mke2fs':self.MKE2FS,'logs/build.log':b'log '+replica.encode()}
+        population=self.population()
+        if 'population' in change: change['population'](population['entries'])
+        files['population-manifest.json']=json.dumps(population,sort_keys=True,separators=(',',':')).encode()
+        for item in self.plan['inputs']: files['inputs/'+item['id']+'/'+item['file']]=self.inputs[item['id']]
+        files.update(change.get('files',{}))
+        for path,data in files.items():
+            (run/path).parent.mkdir(parents=True,exist_ok=True); (run/path).write_bytes(data)
+        programs=self.programs(); (run/'readback').mkdir()
+        for path,data in programs.items(): (run/'readback'/a.READBACK_NAMES[path]).write_bytes(data)
+        (run/'readback/readback.json').write_bytes(a.readback_record(sha(base),programs))
+        r.write_debugfs(run/'debugfs')
+        fact={'replica':replica+'\n','commit':COMMIT18C+'\n','source-date-epoch':str(EPOCH18C)+'\n',
+              'runner/image-os':'ubuntu24\n','runner/image-version':'20261201.1.0\n',
+              'runner/os-release':'PRETTY_NAME="Ubuntu 24.04.3 LTS"\n','runner/gcc-version':'gcc 13.3.0\n',
+              'runner/dpkg-query':'e2fsprogs\t1.47.0-2.4~exp1ubuntu4.1\n','python-configure':'--prefix=/opt/acceptance/runtime/python\n',
+              'toolchain/mke2fs-V':'mke2fs 1.47.0 (5-Feb-2023)\n'}
+        documents={'exceptions.json':{'sampleSHA256s':{id:sha(self.samples[id]) for id in ('capability-attempt','setuid-attempt')},'version':1},
+                   'normalize-base.json':{'version':1},'normalize-check.json':{'version':1},
+                   'construct.json':{'version':1,'toolSHA256':sha(self.MKE2FS),'base':{'sha256':sha(base),'sizeBytes':len(base)},
+                                     'populationManifestSHA256':sha(files['population-manifest.json'])},
+                   'checks/config.json':{'version':1,'configSHA256':sha(files['kernel.config'])},
+                   'checks/elf-exec.json':{'version':1},'checks/pyc.json':{'version':1},'checks/ldd.json':{'version':1},
+                   'checks/rootfs-admission.json':{'version':1,'admitted':True,'code':None,'refused':[]}}
+        for path,text in fact.items():
+            (facts/path).parent.mkdir(parents=True,exist_ok=True); (facts/path).write_text(text)
+        for path,value in documents.items():
+            (facts/path).parent.mkdir(parents=True,exist_ok=True); (facts/path).write_bytes(json.dumps(value,sort_keys=True).encode())
+        (facts/'inputs-verified.json').write_bytes(a.record_inputs(self.source['appliance/construct/inputs.json'],run/'inputs'))
+        if 'facts' in change: change['facts'](facts)
+        (run/'build-record.json').write_bytes(a.build_record(run,facts))
+        return run
+
+    def source_tar(self):
+        sink=io.BytesIO()
+        headers={} if self.comment is None else {'comment':self.comment}
+        with tarfile.open(fileobj=sink,mode='w',format=tarfile.PAX_FORMAT,pax_headers=headers) as archive:
+            for path,data in sorted(self.source.items()):
+                info=tarfile.TarInfo(SOURCE_PREFIX+path); info.size=len(data); info.mode=0o644; info.mtime=EPOCH18C
+                archive.addfile(info,io.BytesIO(data))
+        return sink.getvalue()
+
+    def make(self, a_change=None, b_change=None):
+        self.make_run('a',a_change); self.make_run('b',b_change)
+        (self.root/'source.tar').write_bytes(self.source_tar())
+        (self.root/'acceptance-host').write_bytes(self.LAUNCHER); (self.root/'acceptance-broker').write_bytes(self.BROKER)
+        return self
+
+    def arguments(self, **overrides):
+        args=dict(artifacts=self.root/'artifacts',source=self.root/'source.tar',approval_id=APPROVAL,
+                  host_launcher=self.root/'acceptance-host',host_broker=self.root/'acceptance-broker',out=self.root/'out')
+        args.update(overrides); return args
+
+
+def set_construct_tool(digest):
+    """A facts change: construct.json's toolSHA256 replaced by DIGEST."""
+    def change(facts):
+        value=json.loads((facts/'construct.json').read_bytes()); value['toolSHA256']=digest
+        (facts/'construct.json').write_bytes(json.dumps(value,sort_keys=True).encode())
+    return change
+
+
+class FinalizeTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory(prefix='finalize-'); self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name)
+
+    def fixture(self, a_change=None, b_change=None, name='fx'):
+        (self.root/name).mkdir()
+        return FinalizeFixture(self.root/name).make(a_change,b_change)
+
+    def run_finalize(self, fx, **overrides):
+        """(manifest, None) on success, or (None, the refusal code); (None, 'MISSING') while finalize does not exist."""
+        finalize=getattr(a,'finalize',None)
+        if finalize is None: return None,'MISSING'
+        try: return finalize(**fx.arguments(**overrides)),None
+        except a.ApplianceError as error: return None,error.code
+
+    def finalized(self):
+        fx=self.fixture(); manifest,code=self.run_finalize(fx)
+        self.assertIsNone(code); self.assertIsNotNone(manifest)
+        return fx,manifest or {}
+
+    def verifier(self):
+        spec=importlib.util.spec_from_file_location('_appliance_test_verifier',ROOT/'appliance/verify_gate_receipt.py')
+        module=importlib.util.module_from_spec(spec); sys.modules[spec.name]=module; spec.loader.exec_module(module)
+        return module
+
+    def receipt_for(self, fx, manifest_bytes, launcher=None):
+        """The receipt fields the verifier's _artifacts reads (S12), for the finalized output."""
+        out=fx.root/'out'
+        def digest(name): return sha((out/name).read_bytes()) if (out/name).is_file() else '0'*64
+        return {'repository':{'commit':COMMIT18C},'host':{'launcherSHA256':launcher or sha(fx.LAUNCHER)},
+                'appliance':{'manifestDigest':sha(manifest_bytes),'kernelSHA256':digest('kernel'),
+                             'initramfsSHA256':digest('initramfs'),'baseSHA256':digest('base'),
+                             'eventReferenceDigest':REFERENCE_V2_DIGEST,
+                             'coverageDigest':sha((ROOT/'appliance/abi-coverage-v2.json').read_bytes()),
+                             'buildRecordSHA256s':[digest('build-record-a.json'),digest('build-record-b.json')]}}
+
+    # --- the brief's two tests ----------------------------------------------------------------------------------
+    def test_finalize_binds_signed_launcher_hash_and_payload_correspondence(self):
+        """Task 17 Step 5 (ae04c55) and C28: exactly one hostLauncher component carrying the signed launcher's SHA-256,
+        in the shape the verifier's reader takes: the verifier accepts the finalized artifacts for a receipt naming that
+        launcher and refuses one naming another (ARTIFACT_MISMATCH). The payload correspondence: every installed
+        repository file equals the reviewed commit's `git archive` bytes; a changed one or an unmapped installed file
+        refuses (build-epoch.json is the one installed guest file not in the archive)."""
+        fx,manifest=self.finalized()
+        launchers=[item for item in manifest.get('components',[]) if item['id']=='hostLauncher']
+        self.assertEqual(launchers,[{'id':'hostLauncher','sha256':sha(fx.LAUNCHER),'sizeBytes':len(fx.LAUNCHER),
+                                     'version':COMMIT18C,'sourceId':'acceptance-host'}])
+        raw=(fx.root/'out/manifest.json').read_bytes() if (fx.root/'out/manifest.json').is_file() else b''
+        v=self.verifier()
+        try: v._artifacts(self.receipt_for(fx,raw),fx.root/'out',fx.root/'out/manifest.json'); accepted=True
+        except v.ReceiptError: accepted=False
+        self.assertTrue(accepted)
+        with self.assertRaises(v.ReceiptError) as caught:
+            v._artifacts(self.receipt_for(fx,raw,launcher=sha(b'another launcher')),fx.root/'out',fx.root/'out/manifest.json')
+        self.assertEqual(caught.exception.code,'ARTIFACT_MISMATCH')
+        self.assertNotIn('guest/build-epoch.json',fx.source)
+        # A changed installed repository file, and an installed file nothing maps.
+        changed=self.fixture(name='changed'); changed.source['guest/proxy.py']+=b'# changed\n'
+        (changed.root/'source.tar').write_bytes(changed.source_tar())
+        self.assertEqual(self.run_finalize(changed)[1],'PAYLOAD_MISMATCH')
+        def unmapped(entries):
+            entries.append(entry('/opt/acceptance/guest/extra.py','file',0o644,b'x')); entries.sort(key=lambda e:e['path'])
+        extra=self.fixture({'population':unmapped},{'population':unmapped},name='extra')
+        self.assertEqual(self.run_finalize(extra)[1],'PAYLOAD_UNMAPPED')
+
+    def test_require_qualified_still_refuses_after_finalize(self):
+        """C27: finalize writes a COMPLETE native manifest, which require_qualified still refuses (no signer)."""
+        _,manifest=self.finalized()
+        with self.assertRaises(a.ApplianceError) as caught: a.require_qualified(manifest)
+        self.assertEqual(caught.exception.code,'SIGNING_UNAVAILABLE')
+
+    # --- the carried items ------------------------------------------------------------------------------------
+    def test_finalize_writes_exactly_the_s2_r73_layout_from_replica_a(self):
+        """C26, S2-R73, S2-R82 N6: one directory holds exactly the eighteen names; kernel, initramfs, base, readback.json
+        and the seven read-back files are replica a's (its base may differ from b's: out of scope); the two build
+        records are copied as build-record-a/b.json; unequal runs refuse (finalize runs compare-builds itself)."""
+        fx=self.fixture(b_change={'base':b'C'*1024}); manifest,code=self.run_finalize(fx)
+        self.assertIsNone(code)
+        out=fx.root/'out'; run_a=fx.root/'artifacts/run-a'
+        self.assertEqual(sorted(path.name for path in out.iterdir()) if out.exists() else [],LAYOUT)
+        for name in ['kernel','initramfs','base']:
+            self.assertEqual((out/name).read_bytes(),(run_a/name).read_bytes(),name)
+        for name in [*a.READBACK_NAMES.values(),'readback.json']:
+            self.assertEqual((out/name).read_bytes(),(run_a/'readback'/name).read_bytes(),name)
+        for replica in 'ab':
+            self.assertEqual((out/('build-record-%s.json' % replica)).read_bytes(),
+                             (fx.root/'artifacts'/('run-'+replica)/'build-record.json').read_bytes())
+        self.assertEqual((manifest or {'outputs':[{}]})['outputs'][0].get('sha256'),sha(b'B'*1024))
+        other=self.fixture(b_change={'files':{'kernel':b'another Image'}},name='other')
+        self.assertEqual(self.run_finalize(other)[1],'COMPARE_BUILDS')
+        self.assertEqual(self.run_finalize(fx)[1],'OUTPUT_EXISTS')
+
+    def test_finalize_build_json_and_source_revision_are_the_reviewed_commit(self):
+        """C22, C23, S2-R82 N5: build.json is exactly the canonical {buildRecordSHA256s:[a,b], commit, version:1} with no
+        newline, read back by the verifier's reader; provenance.sourceRevision is that commit; the source tar's pax
+        comment must be that 40-hex commit."""
+        fx,manifest=self.finalized()
+        out=fx.root/'out'
+        data=(out/'build.json').read_bytes() if (out/'build.json').is_file() else b''
+        records=[sha((fx.root/'artifacts'/('run-'+r)/'build-record.json').read_bytes()) for r in 'ab']
+        self.assertEqual(data,wire({'buildRecordSHA256s':records,'commit':COMMIT18C,'version':1}))
+        self.assertEqual(self.verifier().read_build_json(data) if data else None,(COMMIT18C,tuple(records)))
+        self.assertEqual(manifest.get('provenance',{}).get('sourceRevision'),COMMIT18C)
+        for comment in ['d'*40,'C'*40,COMMIT18C[:39],None]:
+            with self.subTest(comment=comment):
+                other=self.fixture(name='c-%s' % comment); other.comment=comment
+                (other.root/'source.tar').write_bytes(other.source_tar())
+                self.assertEqual(self.run_finalize(other)[1],'SOURCE_MISMATCH')
+
+    def test_finalize_manifest_is_canonical_complete_native_v2_and_at_most_64_kib(self):
+        """C24: the canonical bytes; a COMPLETE v2 APPLIANCE_MANIFEST, NATIVE_ARM64_LINUX, the v2 composition record;
+        at most 64 KiB, the verifier's and the host's bound."""
+        fx,manifest=self.finalized()
+        path=fx.root/'out/manifest.json'
+        raw=path.read_bytes() if path.is_file() else b''
+        self.assertEqual(raw,a.canonical_manifest(manifest) if manifest else b'-')
+        self.assertEqual((manifest.get('kind'),manifest.get('manifestVersion'),manifest.get('payloadState'),manifest.get('missingPayload')),
+                         ('APPLIANCE_MANIFEST',2,'COMPLETE',[]))
+        self.assertEqual(manifest.get('provenance',{}).get('assemblyMode'),'NATIVE_ARM64_LINUX')
+        self.assertEqual(manifest.get('policy',{}).get('bootstrapComposition'),
+                         {'version':2,'eventSource':'LINUX_AUDIT_ROUTE_UEVENT_INOTIFY_V2','referenceDigest':REFERENCE_V2_DIGEST,
+                          'frameBytes':16384,'cleanupMs':60000,'eventQueueCount':256,'eventQueueBytes':1048576})
+        self.assertLessEqual(len(raw),65536)
+        self.assertEqual((getattr(a,'MANIFEST_MAX_BYTES',None),self.verifier()._MANIFEST_MAX),(65536,65536))
+        bounded=getattr(a,'bounded_manifest',None)
+        self.assertIsNotNone(bounded)
+        if bounded is None: return
+        self.assertEqual(bounded(b'x'*65536),b'x'*65536)
+        for data in [b'x'*65537,b'']:
+            with self.assertRaises(a.ApplianceError) as caught: bounded(data)
+            self.assertEqual(caught.exception.code,'MANIFEST_TOO_LARGE')
+
+    def test_finalize_sidecars_come_from_the_14a_writers(self):
+        """C21: the three sidecars are the 14a writers' bytes for the finalized manifest, the members derived from the
+        verified components, run-a's sixteen helper samples, and the population's libc."""
+        fx,manifest=self.finalized()
+        out=fx.root/'out'
+        def read(name): return (out/name).read_bytes() if (out/name).is_file() else b'{}'
+        members=json.loads(read('executable-members.json'))
+        self.assertEqual(set(members),{'version','manifestDigest','inputsDigest','baseIdentity','members'})
+        self.assertEqual((members['manifestDigest'],members['inputsDigest'],members['baseIdentity']),
+                         (a.manifest_digest(manifest),manifest['inputsDigest'],manifest['outputs'][0]))
+        programs=fx.programs()
+        self.assertEqual([(row['installedPath'],row['memberSHA256'],row['sizeBytes']) for row in members['members']],
+                         [(path,sha(programs[path]),len(programs[path])) for _,_,path in a.EXECUTABLE_MAPPING])
+        samples={id:sha(data) for id,data in fx.samples.items()}
+        self.assertEqual(read('receiver-catalogue.json'),a.receiver_catalogue_sidecar(manifest,samples))
+        self.assertEqual(read('runtime-identity.json'),
+                         a.runtime_identity_sidecar(manifest,'/usr/lib/aarch64-linux-gnu/libc.so.6',sha(b'ELF libc'),EPOCH18C*1000))
+
+    def test_finalize_component_identities_follow_ruling_s2_r82(self):
+        """N1, N3, N4: each component's version and sourceId; a repository sourceId maps back to a file (or the tar's
+        directory) of the reviewed commit; a path holding ':' is refused; guestProbes holds exactly the two installed
+        probe modules; the tool is the mke2fs both runs ran."""
+        fx,manifest=self.finalized()
+        identity={item['id']:(item['version'],item['sourceId']) for item in manifest.get('components',[])}
+        expected={'rootfs':('24.04.3','ubuntu-base'),'kernel':('6.8','kernel'),'kernelConfig':('6.8','kernel'),
+                  'node':('24.21.0','node'),'chromium':('145.0.7632.6','chromium'),'playwright':('1.58.2','playwright'),
+                  'python':('3.12.2','cpython'),'initramfs':(COMMIT18C,'appliance:make_initramfs.py'),
+                  'contracts':(COMMIT18C,'contracts'),'guestProbes':(COMMIT18C,'tests:guest'),
+                  'guestBootstrap':(COMMIT18C,'guest:confinement.py'),'controller':(COMMIT18C,'guest:controller.cjs'),
+                  'proxy':(COMMIT18C,'guest:proxy.py'),'verifier':(COMMIT18C,'guest:verifier.cjs'),
+                  'browserWorker':(COMMIT18C,'guest:browser-worker.cjs'),'routePolicy':(COMMIT18C,'contracts:routes.json'),
+                  'rolePolicy':(COMMIT18C,'appliance:construct:role-policy.json'),
+                  'seccompPolicy':(COMMIT18C,'appliance:construct:seccomp-policy.json'),
+                  'hostLauncher':(COMMIT18C,'acceptance-host'),'hostBroker':(COMMIT18C,'acceptance-broker')}
+        self.assertEqual(identity,expected)
+        if not manifest: return
+        self.assertEqual((manifest['outputs'][0]['version'],manifest['outputs'][0]['sourceId']),(COMMIT18C,'appliance:construct:build.sh'))
+        self.assertEqual(manifest['provenance']['tools'],[{'id':'mke2fs','sha256':sha(fx.MKE2FS),'sizeBytes':len(fx.MKE2FS),
+                                                           'version':'1.47.0','sourceId':'runner:e2fsprogs'}])
+        # N1: the encoding inverts. Every repository sourceId names a file, or the directory of a tar, in the source.
+        for id,(version,source_id) in identity.items():
+            if version!=COMMIT18C or id in ('hostLauncher','hostBroker'): continue
+            path=source_id.replace(':','/')
+            with self.subTest(component=id):
+                self.assertTrue(path in fx.source or any(name.startswith(path+'/') for name in fx.source))
+                self.assertEqual(a.repository_source_id(path),source_id)
+        for bad in ['guest/a:b.py','/guest/x.py','guest//x.py','guest/../x.py','guest/','']:
+            with self.subTest(path=bad):
+                with self.assertRaises(a.ApplianceError) as caught: a.repository_source_id(bad)
+                self.assertEqual(caught.exception.code,'SOURCE_INVALID')
+        # N3: guestProbes is the tar of exactly the installed probe modules, which equal the source's.
+        by_id={item['id']:item for item in manifest['components']}
+        probes=tree_tar([(name,'file',0o644,fx.source['tests/guest/'+name]) for name in ('confinement_probe.py','probe_fixtures.py')])
+        self.assertEqual((by_id['guestProbes']['sha256'],by_id['guestProbes']['sizeBytes']),(sha(probes),len(probes)))
+        contracts=tree_tar([(name,'file',0o644,fx.source['contracts/'+name]) for name in ('routes.json','schema.json','vectors.json')])
+        self.assertEqual((by_id['contracts']['sha256'],by_id['contracts']['sizeBytes']),(sha(contracts),len(contracts)))
+        for id,path in [('guestBootstrap','guest/confinement.py'),('routePolicy','contracts/routes.json'),
+                        ('rolePolicy','appliance/construct/role-policy.json')]:
+            self.assertEqual(by_id[id]['sha256'],sha(fx.source[path]),id)
+        self.assertEqual(by_id['rootfs']['sha256'],sha(tree_tar(ROOTFS_TREE,fmt=tarfile.PAX_FORMAT)))
+        self.assertEqual(by_id['hostBroker']['sha256'],sha(fx.BROKER))
+
+    def test_finalize_tool_is_the_mke2fs_both_runs_ran(self):
+        """N2: both runs' tools/mke2fs are byte-equal and equal to both records' construct.toolSHA256."""
+        self.assertIsNone(self.run_finalize(self.fixture())[1])
+        missing=self.fixture(name='tool-missing')
+        for replica in 'ab':
+            run=missing.root/'artifacts'/('run-'+replica)
+            (run/'tools/mke2fs').unlink(); (run/'build-record.json').unlink()
+            (run/'build-record.json').write_bytes(a.build_record(run,missing.root/('facts-'+replica)))
+        cases=[('copies differ',self.fixture(b_change={'files':{'tools/mke2fs':b'another mke2fs'}},name='tool-copies')),
+               ('records name another tool',self.fixture({'facts':set_construct_tool('0'*64)},{'facts':set_construct_tool('0'*64)},
+                                                       name='tool-record')),
+               ('missing',missing)]
+        for label,fx in cases:
+            with self.subTest(case=label):
+                self.assertEqual(self.run_finalize(fx)[1],'TOOL_MISMATCH')
+
+    def test_finalize_reverifies_inputs_and_binds_runtime_tars_to_upstream(self):
+        """S2-R77 Q1/Q6, S2-R82 N5: each uploaded input's SHA-256 equals both records' and the pin; each runtime tar's
+        files and links equal the upstream archive's byte for byte (prefix stripped: node's folder, chromium's
+        chrome-linux/ read with zipfile, Playwright's package/); a runtime tree admission refuses (never relaxed)."""
+        self.assertIsNone(self.run_finalize(self.fixture())[1])
+        # An uploaded input whose bytes are not its record's is compare-builds' (each run against its own record); the
+        # inputs' own refusals are a pin the reviewed commit does not hold, and two runs that fetched different bytes.
+        for label,field,value in [('pin',          'sha256','0'*64),
+                                  ('pinned size',  'sizeBytes',1),
+                                  ('fingerprint',  'signingKeyFingerprint','A'*40)]:
+            fx=self.fixture(name='input-'+label.replace(' ','-'))
+            plan=json.loads(fx.source['appliance/construct/inputs.json'])
+            item=next(item for item in plan['inputs'] if item['id']==('cpython' if field=='signingKeyFingerprint' else 'node'))
+            item[field]=value
+            fx.source['appliance/construct/inputs.json']=json.dumps(plan,indent=2).encode()
+            (fx.root/'source.tar').write_bytes(fx.source_tar())
+            with self.subTest(case=label):
+                self.assertEqual(self.run_finalize(fx)[1],'INPUT_MISMATCH')
+        fetched=self.fixture(b_change={'files':{'inputs/ubuntu-base/ubuntu-base-24.04.3-base-arm64.tar.gz':b'another base tarball'}},
+                             name='input-fetched')
+        self.assertEqual(self.run_finalize(fetched)[1],'INPUT_MISMATCH')
+        def runtime(tree, root):
+            def change(entries):
+                entries[:]=[e for e in entries if not e['path'].startswith(root+'/')]+[entry(root+'/'+n,k,m,d) for n,k,m,d in tree]
+                entries.sort(key=lambda e:e['path'])
+            return change
+        drifted=[(n,k,m,b'another pak' if n=='locales/en-US.pak' else d) for n,k,m,d in CHROMIUM_TREE]
+        extra=NODE_TREE+[('lib/extra.js','file',0o644,b'not upstream')]
+        writable=[(n,k,0o664 if n=='lib/npm.js' else m,d) for n,k,m,d in NODE_TREE]
+        for label,name,tree,root,code in [('chromium member drifts','runtime/chromium.tar',drifted,'/opt/acceptance/runtime/chromium','RUNTIME_MISMATCH'),
+                                          ('node file not upstream','runtime/node.tar',extra,'/opt/acceptance/runtime/node','RUNTIME_MISMATCH'),
+                                          ('group-writable node file','runtime/node.tar',writable,'/opt/acceptance/runtime/node','ARCHIVE_UNSAFE')]:
+            change={'files':{name:tree_tar(tree)},'population':runtime(tree,root)}
+            fx=self.fixture(change,change,name=label.replace(' ','-'))
+            with self.subTest(case=label):
+                self.assertEqual(self.run_finalize(fx)[1],code)
+
+    def test_finalize_cross_checks_the_privilege_markers(self):
+        """S2-R78 (Q4): the records' privilegeExceptions equal the population's two marker entries: the setuid sample
+        mode 4755 owned 0:0, the capability sample with exactly cap_net_raw+ep, each the recorded SHA-256."""
+        def marker(path, **fields):
+            def change(entries):
+                for e in entries:
+                    if e['path']==path: e.update(fields)
+            return change
+        setuid='/opt/acceptance/tests/fixtures/setuid-attempt'; cap='/opt/acceptance/tests/fixtures/capability-attempt'
+        for label,change in [('setuid hash',marker(setuid,sha256='0'*64)),('setuid mode',marker(setuid,mode=0o755)),
+                             ('setuid owner',marker(setuid,uid=1000)),('capability missing',marker(cap,xattrs={})),
+                             ('capability value',marker(cap,xattrs={'security.capability':'00'*20}))]:
+            fx=self.fixture({'population':change},{'population':change},name=label.replace(' ','-'))
+            with self.subTest(case=label):
+                self.assertEqual(self.run_finalize(fx)[1],'MARKER_MISMATCH')
+
+    def test_finalize_population_matches_rootfs_and_runtime_trees(self):
+        """The population manifest (in compare-builds' scope) is bound to the components: every rootfs member is in it
+        with its content (bar the fixed /etc/resolv.conf), nothing outside /opt/acceptance is unexplained, and each
+        runtime tar is exactly its installed tree."""
+        def changed(entries):
+            for e in entries:
+                if e['path']=='/etc/os-release': e['sha256']='0'*64
+        def unexplained(entries):
+            entries.append(entry('/srv','dir',0o755)); entries.sort(key=lambda e:e['path'])
+        def missing(entries):
+            entries[:]=[e for e in entries if e['path']!='/opt/acceptance/runtime/node/lib/npm.js']
+        for label,change in [('rootfs member changed',changed),('unexplained root entry',unexplained),
+                             ('runtime entry missing',missing)]:
+            fx=self.fixture({'population':change},{'population':change},name=label.replace(' ','-'))
+            with self.subTest(case=label):
+                self.assertEqual(self.run_finalize(fx)[1],'POPULATION_MISMATCH')
+
+    def test_finalize_cli(self):
+        """`finalize --artifacts D --source T --approval-id ID --host-launcher F --host-broker F --out D` (ruling S2-R82
+        N5): its summary on success, REFUSED <code> on a refusal, exit 78 on any other shape."""
+        fx=self.fixture()
+        args=fx.arguments()
+        argv=['finalize','--artifacts',str(args['artifacts']),'--source',str(args['source']),'--approval-id',APPROVAL,
+              '--host-launcher',str(args['host_launcher']),'--host-broker',str(args['host_broker']),'--out',str(args['out'])]
+        out,err=io.StringIO(),io.StringIO()
+        self.assertEqual(a.construction_cli(argv,out=out,err=err),0,err.getvalue())
+        manifest=args['out']/'manifest.json'
+        self.assertEqual(json.loads(out.getvalue() or '{}'),
+                         {'version':1,'manifestSHA256':sha(manifest.read_bytes()) if manifest.is_file() else None})
+        out,err=io.StringIO(),io.StringIO()
+        self.assertEqual(a.construction_cli(argv,out=out,err=err),1)
+        self.assertEqual(err.getvalue().strip(),'REFUSED OUTPUT_EXISTS')
+        for bad in [argv[:-2],argv[:5]+['--approval','x']+argv[7:]]:
+            self.assertEqual(a.construction_cli(bad,out=io.StringIO(),err=io.StringIO()),78)
+        out,err=io.StringIO(),io.StringIO()
+        link=argv[:6]+['https://example.invalid/approval']+argv[7:-1]+[str(fx.root/'out2')]
+        self.assertEqual(a.construction_cli(link,out=out,err=err),1)
+        self.assertEqual(err.getvalue().strip(),'REFUSED APPROVAL_INVALID')
+
+
+class FinalizePolicyTests(unittest.TestCase):
+    """S2-R77 Q2/Q3: the three committed policy files under appliance/construct/, each canonical JSON, each bound to the
+    code's own values so drift fails."""
+    def document(self, name):
+        path=ROOT/'appliance/construct'/name
+        self.assertTrue(path.is_file(),name)
+        data=path.read_bytes() if path.is_file() else b'{}'
+        value=json.loads(data)
+        self.assertEqual(data,wire(value),name)   # canonical, no trailing newline
+        return value
+
+    def test_role_policy_is_the_manifest_roles_and_the_guest_role_table(self):
+        value=self.document('role-policy.json')
+        spec=importlib.util.spec_from_file_location('_appliance_test_confinement',ROOT/'guest/confinement.py')
+        confinement=sys.modules.get(spec.name)
+        if confinement is None:
+            confinement=importlib.util.module_from_spec(spec); sys.modules[spec.name]=confinement; spec.loader.exec_module(confinement)
+        roles=a._SCHEMA['definitions']['policy']['fields']['roles']['fields']
+        self.assertEqual(value.get('policyRoles'),{name:rule['values'][0] for name,rule in roles.items()})
+        self.assertEqual(value.get('roles'),[{'role':role,'uid':uid,'argv':list(confinement.ARGV[role])}
+                                             for role,uid in confinement.UIDS.items()])
+        self.assertEqual((set(value),value.get('version')),({'version','policyRoles','roles'},1))
+
+    def test_seccomp_policy_is_the_role_filter_digests_of_both_sides(self):
+        value=self.document('seccomp-policy.json')
+        spec=importlib.util.spec_from_file_location('_appliance_test_abi_coverage',ROOT/'tests/unit/abi_coverage_test.py')
+        coverage=sys.modules.get(spec.name)
+        if coverage is None:
+            coverage=importlib.util.module_from_spec(spec); sys.modules[spec.name]=coverage; spec.loader.exec_module(coverage)
+        self.assertEqual(value.get('roleFilterDigests'),coverage.ROLE_FILTER_DIGESTS)
+        swift=(ROOT/'host/Sources/AcceptanceCore/BootstrapHandoff.swift').read_text()
+        rows=dict(re.findall(r'\("([A-Z]+)",1000[1-4],"([0-9a-f]{64})"\)',swift))
+        self.assertEqual(len(rows),4)
+        self.assertEqual(value.get('roleFilterDigests'),rows)
+        self.assertEqual((set(value),value.get('version')),({'version','roleFilterDigests'},1))
+
+    def test_manifest_policy_values_and_their_schema_bounds(self):
+        """S2-R77 Q3: resources, sdkVersion 27.2 and inputClass APPROVED_CANDIDATE; every resource within the schema's
+        bounds, the fixed ones exactly the schema's; each derived in task-18c-report.md from the contract's budgets."""
+        value=self.document('manifest-policy.json')
+        self.assertEqual(set(value),{'version','resources','compatibility','inputClass'})
+        self.assertEqual((value.get('version'),value.get('compatibility'),value.get('inputClass')),
+                         (1,{'sdkVersion':'27.2'},'APPROVED_CANDIDATE'))
+        self.assertEqual(value.get('resources'),{'cpuCount':2,'memoryBytes':2147483648,'runTmpfsBytes':268435456,
+                                                 'crashTmpfsBytes':1048576,'shmBytes':67108864,'tmpfsInodes':4096,
+                                                 'aggregateTunnelBytes':1048576,'idleTimeoutMs':10000,'runTimeoutMs':240000,
+                                                 'maxTunnels':16})
+        rules=a._SCHEMA['definitions']['policy']['fields']['resources']['fields']
+        self.assertEqual(set(rules),set(value.get('resources') or {}))
+        for name,rule in rules.items():
+            self.assertTrue(rule['min']<=(value.get('resources') or {}).get(name,-1)<=rule['max'],name)
+        # runTimeoutMs covers C2's 120000 ms initial deadline, S13's 30000 ms window and last 2000 ms check, S13's
+        # 10000 ms guest-stop wait and S7's 60000 ms stop cleanup (222000 ms), with the S7 hash-gap floor's margin.
+        self.assertGreaterEqual((value.get('resources') or {}).get('runTimeoutMs',0),120000+30000+2000+10000+60000+8400)
+
+
 if __name__=='__main__': unittest.main()

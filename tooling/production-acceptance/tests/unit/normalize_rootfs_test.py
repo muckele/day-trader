@@ -508,7 +508,26 @@ class PruneTests(unittest.TestCase):
             (directory / 'in.tar').write_bytes(data)
             done = subprocess.run([sys.executable, '-B', str(ROOT / 'appliance/normalize_rootfs.py'), 'normalize',
                                    str(directory / 'in.tar'), str(directory / 'out.tar')], capture_output=True)
-            self.assertEqual((done.returncode, done.stderr), (1, b'REFUSED UNAUTHORIZED_INPUT\nMEMBER "./opt/acceptance/x"\n'))
+            # Task 18c (18b re-review d1): the MEMBER line names the normalized name when _name accepts it, so a refusal
+            # can be copied straight into the prune list; the exception keeps the raw name.
+            self.assertEqual((done.returncode, done.stderr), (1, b'REFUSED UNAUTHORIZED_INPUT\nMEMBER "opt/acceptance/x"\n'))
+
+    def test_member_line_is_the_normalized_name_or_else_the_raw_one(self):
+        """18b re-review d1: the CLI's MEMBER line is _name's normalized form when _name accepts the member, else the
+        member exactly as the archive holds it (a name _name refuses has no normalized form)."""
+        cases = [(tar_of(UBUNTU_LIKE + [entry('./usr/bin/fifo', 'fifo'), entry('./opt/acceptance/y', content=b'y')]),
+                  b'REFUSED UNAUTHORIZED_INPUT\nMEMBER "opt/acceptance/y"\n'),
+                 (tar_of([entry('./', 'dir', mode=0o755), entry('./etc/../x', content=b'x')]),
+                  b'REFUSED ARCHIVE_UNSAFE\nMEMBER "./etc/../x"\n')]
+        with tempfile.TemporaryDirectory(prefix='normalize-d1-') as directory:
+            directory = Path(directory)
+            for index, (data, expected) in enumerate(cases):
+                with self.subTest(case=index):
+                    (directory / ('in%d.tar' % index)).write_bytes(data)
+                    done = subprocess.run([sys.executable, '-B', str(ROOT / 'appliance/normalize_rootfs.py'), 'normalize',
+                                           str(directory / ('in%d.tar' % index)), str(directory / ('out%d.tar' % index))],
+                                          capture_output=True)
+                    self.assertEqual((done.returncode, done.stderr), (1, expected))
 
 
 def _with_pax(data, headers):

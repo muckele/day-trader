@@ -28,7 +28,8 @@ refused rather than truncated (ARCHIVE_UNSAFE).
 Refusal codes: ARCHIVE_UNSAFE, UNAUTHORIZED_INPUT, EXCEPTION_DENIED, EXCEPTIONS_INVALID, XATTR_DENIED,
 CHECK_CHANGED, ROOT_DENIED. The CLI prints the canonical summary on success (exit 0), "REFUSED <code>" on a refusal (exit 1), and
 exits 78 on a usage error. It never extracts anything. Task 18b fix round 1 (ruling S2-R81 m9): a refusal raised while
-a member is read names it on a second line, `MEMBER <JSON string>`, the name as the archive holds it.
+a member is read names it on a second line, `MEMBER <JSON string>`: its normalized name when _name accepts it (Task 18c,
+d1), else the name as the archive holds it.
 
     normalize_rootfs.py prune IN.tar LIST OUT.tar
 
@@ -416,7 +417,14 @@ def main(argv):
 def _refused(error):
     """REFUSED <code>, then the member (or prune entry) as a JSON string when the refusal names one (S2-R81 m9)."""
     print('REFUSED ' + error.code, file=sys.stderr)
-    if error.member is not None: print('MEMBER ' + json.dumps(error.member), file=sys.stderr)
+    if error.member is not None:
+        # Task 18c (18b re-review d1): the normalized name, the prune list's form, when _name accepts the member;
+        # otherwise the member exactly as the archive holds it.
+        try:
+            name = _name(error.member)
+        except NormalizeError:
+            name = None
+        print('MEMBER ' + json.dumps(error.member if name is None else name), file=sys.stderr)
 
 
 def _prune_main(argv):

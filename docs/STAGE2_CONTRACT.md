@@ -415,7 +415,7 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
             - a member left that hard-links to a pruned one, a sparse pruned member, or one whose header blocks are not extended headers followed by its own (`PRUNE_UNSAFE`).
 
             The summary is kept as `logs/rootfs-prune.json`, and any refusal as `logs/rootfs-prune.stderr.txt`;
-          - the normalization's base pass writes `OUT/rootfs.tar`, the manifest's `rootfs` component (S2-R77 Q2). A refusal is reported with its member, `MEMBER <JSON string>` after `REFUSED <code>`, kept in `logs/normalize-base.stderr.txt` (S2-R81 m9);
+          - the normalization's base pass writes `OUT/rootfs.tar`, the manifest's `rootfs` component (S2-R77 Q2). A refusal is reported with its member, `MEMBER <JSON string>` after `REFUSED <code>`, kept in `logs/normalize-base.stderr.txt` (S2-R81 m9). Since Task 18c (the 18b re-review's d1), that line holds the member's normalized name whenever normalization's `_name` accepts it, so it can be copied straight into the prune list; otherwise it holds the name as the archive does;
           - `admit-rootfs` runs; on a refusal, every refused member is copied to `OUT/rootfs-admission.json` before the step fails (S2-R78 (3));
           - `$POP` is created 0755, owned 0:0, and the base is extracted into it;
           - `check-ldd` runs;
@@ -430,7 +430,7 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
           - `chown -R 0:0`, then exactly the three marker lines, then every mtime set to the epoch;
           - the check pass over a PAX tar of the population, with xattrs;
           - the runtime tars `runtime/{python,node,chromium,playwright}.tar`: GNU format, uncompressed, sorted, owner 0, mtimes at the epoch, names relative to the tree;
-        - **8, `construct`**;
+        - **8, `construct`**, then the binary it ran copied to `OUT/tools/mke2fs` (ruling S2-R82 N2; its SHA-256 is `construct.json`'s `toolSHA256`);
         - **9, read-back:**
           - the seven `debugfs -R "dump -p …"` calls and `readback`;
           - the raw outputs: `debugfs -f` transcripts of `ls -p` for every directory and `ea_list` for every path, built from the population manifest plus `/lost+found`, each stdout and stderr kept in its own file (`debugfs/ls.txt`, `ls.stderr.txt`, `ea.txt`, `ea.stderr.txt`);
@@ -451,7 +451,7 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
       - `normalize_rootfs.py prune IN.tar LIST OUT.tar` (S2-R81 I2) prints `{version:1, pruned:[{entry, member}]}`, exit 0. Otherwise it prints `REFUSED <code>` and `MEMBER <entry>`, exits 1 and leaves no output.
     - **The admission is unchanged** (P15). Task 18b only lets `_archive` collect: with a list it records each member refusal and goes on, then refuses with the first code. Every existing caller passes none, so the first refusal raises as before.
     - **The build record** gains `checks.rootfsAdmission` from `checks/rootfs-admission.json`, which must be admitted with no refused member (`FACT_INVALID` otherwise).
-    - **The run directory** also holds, all recorded in `outputs` and none compared: `rootfs.tar`, `runtime/{node,chromium,playwright}.tar`, `inputs/<id>/…` (each verified input with its signature, checksum file and key), `logs/…` (since S2-R81: `free-space.txt`, `rootfs-prune.json`, `rootfs-prune.stderr.txt`, `normalize-base.stderr.txt`), `debugfs/*.stderr.txt` and `debugfs/rdump.*.txt`.
+    - **The run directory** also holds, all recorded in `outputs` and none compared: `tools/mke2fs` (since ruling S2-R82 N2: the exact binary `construct` ran, copied by step 8 for `finalize`'s tool identity), `rootfs.tar`, `runtime/{node,chromium,playwright}.tar`, `inputs/<id>/…` (each verified input with its signature, checksum file and key), `logs/…` (since S2-R81: `free-space.txt`, `rootfs-prune.json`, `rootfs-prune.stderr.txt`, `normalize-base.stderr.txt`), `debugfs/*.stderr.txt` and `debugfs/rdump.*.txt`.
 - **Owning task:** Task 10 (samples), Task 18 (split by ruling S2-R76: 18a the fragment, initramfs, normalization, construction checks, `construct`, the build record and the comparison; 18b the recipe `build.sh`, `inputs.json` and the workflow; 18c `finalize`), Tasks 19 and 24 (the STOP constructions, A1–A3).
 
 ## S6. Boot line, appliance init, PID 1 and the bootstrap's native ports
@@ -642,7 +642,15 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
       `SupervisionSchedule.valid` keeps the interval plus one current deadline within the guest's wait.
     - **The capability** appears only in a GATE INIT's body.
   - **INIT's native inputs, as implemented by Task 14a** (rulings S2-R46, S2-R50, S2-R51; `appliance/assemble.py`, `host/Sources/AcceptanceCore/NativeSidecars.swift`). Offline evidence only.
-    - **Where they are** (S2-R51 Q2). `finalize --out` is the manifest's directory, and also the verifier's `--artifacts`. It holds `base`, `kernel`, `initramfs` and three sidecars: `executable-members.json` (S14), `receiver-catalogue.json` and `runtime-identity.json`. `build.json` is read from the read-back directory (S12, scan X33).
+    - **Where they are** (S2-R51 Q2; ruling S2-R73, as implemented by Task 18c). `finalize --out` is one directory. It is the manifest's directory, the verifier's `--artifacts` and the host's `--readback`, and it holds exactly:
+      - `base`, `kernel` and `initramfs`;
+      - `manifest.json`;
+      - three sidecars: `executable-members.json` (S14), `receiver-catalogue.json` and `runtime-identity.json`;
+      - `build.json` (S12, scan X33), read beside `readback.json` as before;
+      - `build-record-a.json` and `build-record-b.json`;
+      - `readback.json` and the seven read-back programs.
+
+      No name collides, and no reader refuses the others' files. Nothing is written twice. S9's "As implemented by Task 18c" says what `finalize` checks first.
     - **Format.** Each sidecar is canonical JSON: the serial body rule, which Python's `json.dumps(sort_keys=True, separators=(',', ':'))` writes.
       - The Python writers are in `assemble.py`, and Task 18's `finalize` calls them: `executable_members_sidecar`, `receiver_catalogue_sidecar` and `runtime_identity_sidecar`, plus `readback_record` for build step 9.
       - The Swift readers are `NativeSidecar.executableMembers`, `receiverInventory`, `runtimeIdentity` and `readBackRecord`.
@@ -826,7 +834,77 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
     The first real start (Task 21; M28) is the test. A refusal there falls back to S2-D10 option B.
   - **Residual:** `R-ADHOC-SIGNATURE`.
   - **Cost if wrong:** an account, possibly spend, and a re-sign.
-- **Owning task:** Task 14 (entitlement file and self-check; done in 14b), Tasks 20 and 24 (STOP A4).
+  - **As implemented by Task 18c: `finalize` and the manifest's identities** (rulings S2-R73, S2-R77 Q1–Q3, Q6 and Q7, S2-R78, S2-R82; `appliance/assemble.py` `finalize`; `appliance/construct/manifest-policy.json`, `role-policy.json`, `seccomp-policy.json`). Offline evidence only: tested on fixtures. Nothing has been downloaded, signed or run.
+    - **The CLI** (S2-R82 N5). It replaces the brief's `--inputs` line, because each run directory holds its own verified inputs: `assemble.py finalize --artifacts <dir> --source <tar> --approval-id <id> --host-launcher <file> --host-broker <file> --out <dir>`.
+      - `--artifacts` holds `run-a/` and `run-b/` as CI uploads them.
+      - `--source` is `git archive --format=tar <reviewed commit>`.
+        - git writes the commit id into the archive's pax global header (`comment`). It must be exactly the 40-hex commit of both build records, which `provenance.sourceRevision` and `build.json` then carry; otherwise `SOURCE_MISMATCH`.
+        - No git runs inside `finalize`. The operator makes the tar at Task 19.
+      - `--approval-id` names the owner-approval ledger entry: `[A-Za-z0-9._:+-]{1,128}`, so never a link (`APPROVAL_INVALID`).
+      - `--host-launcher` is the signed launcher and `--host-broker` the broker.
+    - **What it checks**, before writing anything:
+      - **The runs.** Both build records are read, and `compare-builds` is run by `finalize` itself and must exit 0 (`COMPARE_BUILDS`). Under S2-R82 N6, Task 19 step 5's separate run must agree with it.
+      - **The source tar's commit**, as above.
+      - **The inputs** (N5). Each uploaded input's SHA-256 and size are recomputed in both run directories. They must equal both records' values and the pin, where the source's `inputs.json` has one. The verification kind and fingerprint must match too (`INPUT_MISMATCH`).
+        - **Limit:** signatures were verified in CI (`build.sh` step 1). The Mac has no gpg and installs none. So on the Mac a signed input is bound only by both records' equal SHA-256 and the pinned fingerprint they name.
+      - **The tool** (N2). Both runs' `tools/mke2fs` must be byte-equal and equal both records' `construct.toolSHA256` (`TOOL_MISMATCH`).
+      - **`buildEnvironmentId`** is `<imageOS>:<imageVersion>:<dpkgQuerySHA256>` of the records' equal runner image. A value outside the identity pattern is `BUILD_ENVIRONMENT`.
+      - **The markers** (S2-R78) (`MARKER_MISMATCH`):
+        - both records' `privilegeExceptions` must be equal;
+        - the population's two marker entries must be those samples: the setuid one mode 4755, owned 0:0, and the capability one with exactly `cap_net_raw+ep`.
+      - **The payload correspondence** (S5). Every population entry under `/opt/acceptance` must be accounted for as one of:
+        - a repository file equal to the source's bytes (`payload_sources`, the image of `build.sh`'s populate; a test binds the two);
+        - `build-epoch.json`, its canonical body (the one guest file that is not in the archive);
+        - a helper sample, run-a's;
+        - a directory populate creates;
+        - a runtime-tree member.
+
+        Otherwise `PAYLOAD_MISMATCH` or `PAYLOAD_UNMAPPED`.
+      - **The population against the components** (`POPULATION_MISMATCH`):
+        - every member of `rootfs.tar` is its population entry, except the fixed `/etc/resolv.conf`;
+        - nothing outside `/opt/acceptance` is unexplained beyond populate's additions (`/opt`, `/proc`, `/sys`, `/run`, `/dev` and the empty `/etc/resolv.conf`);
+        - each runtime tar is exactly its installed tree, mode and owner included.
+      - **The runtime tars against upstream** (S2-R77 Q1, Q6). Node's, Chromium's and Playwright's files and links must equal their upstream archives' byte for byte, both ways (`RUNTIME_MISMATCH`). The prefix is stripped first:
+        - `node-v24.21.0-linux-arm64/` for Node;
+        - `chrome-linux/` for Chromium, read with `zipfile`;
+        - each npm tarball's `package/`, mapped to `playwright/` and `playwright-core/`.
+
+        Directories are implied, and modes stay with the unchanged admission.
+        - **Python has no upstream byte correspondence:** it is built from source. The build record and `compare-builds`' python-members equality bind it.
+      - **The policy files** (`POLICY_FILE`), the libc entry (`RUNTIME_IDENTITY`), and a base that is a whole number of 512-byte sectors (`BASE_SECTORS`).
+      - **The components.** `validate_inputs` runs over the 20 components and the tool. Its archive admission refuses a runtime tree with a group- or world-writable file, and is never relaxed (P15). Then `derive_executable_members` runs, and the seven members are checked against run-a's `readback.json` and the population (`READBACK_MISMATCH`).
+    - **What it writes** (S2-R73; S2-R82 N6, N7): one directory holding exactly S7's eighteen names.
+      - **From run-a:** `kernel`, `initramfs`, `base`, `readback.json` and the seven read-back programs. The in-scope items are equal between the runs; the base bytes are out of scope.
+      - **`manifest.json`:** canonical bytes; a COMPLETE v2 `APPLIANCE_MANIFEST` with `assemblyMode` `NATIVE_ARM64_LINUX` and the v2 composition record; at most 64 KiB (`MANIFEST_TOO_LARGE`).
+      - **The three sidecars**, from 14a's writers.
+      - **`build.json`** and **the two build records**.
+
+      The internal `ASSEMBLY_INPUTS` document is not written, and its `inputClass` comes from `manifest-policy.json`; the manifest carries its digest. `require_qualified` still refuses (`SIGNING_UNAVAILABLE`).
+    - **The policy** is made of:
+      - every value the schema fixes;
+      - `manifest-policy.json`'s resources and `sdkVersion` (`27.2`);
+      - the v2 kernel features and the v2 composition record.
+
+      `role-policy.json` (`policy.roles` and the guest's role table) and `seccomp-policy.json` (the four role filter digests, equal to the Swift role table) are **declarative identities the guest never reads**. Tests bind them to the code's values: `confinement.UIDS` and `ARGV`, `ROLE_FILTER_DIGESTS`, and `BootstrapHandoff.swift`. `rolePolicyDigest` stays an asserted identity (S2-R51 Q3).
+    - **The identity rule** (S2-R82 N1, N4):
+      - **A component derived from pinned upstream inputs:** `version` is the pinned upstream version and `sourceId` its `inputs.json` id.
+        - `rootfs`: `24.04.3`, `ubuntu-base`;
+        - `kernel` and `kernelConfig`: `6.8`, `kernel`;
+        - `node`: `24.21.0`, `node`;
+        - `chromium`: `145.0.7632.6` (`package.json`'s `browserVersion`), `chromium`;
+        - `playwright`: `1.58.2`, `playwright`;
+        - `python`: `3.12.2`, `cpython`.
+      - **A repository file, or a tar of repository files:** `version` is the reviewed commit. `sourceId` is the path relative to `tooling/production-acceptance`, with each `/` written `:`. A path already holding `:` is refused, so the mapping inverts, and a test inverts every one.
+        - for example, `guestBootstrap` is `guest:confinement.py`;
+        - `initramfs` is `appliance:make_initramfs.py`, its generator;
+        - the `base` output is `appliance:construct:build.sh`;
+        - `contracts` is `contracts`, and `guestProbes` is `tests:guest`.
+      - **The host programs:** `version` is the commit and `sourceId` the Swift product: `hostLauncher` is `acceptance-host` and `hostBroker` is `acceptance-broker`.
+      - **The tool `mke2fs`** (N2): `version` is `1.47.0`, the release `build.sh` gates. The dpkg version holds a `~`, which the pattern refuses, so it stays in the build record. `sourceId` is `runner:e2fsprogs`.
+    - **`guestProbes`** (N3) is a deterministic tar of exactly the two probe modules the image installs, `confinement_probe.py` and `probe_fixtures.py`. It is not a tar of the repository's `tests/guest/`, whose other seven files are tests the image never holds, so the component is what `layout.probes` holds.
+      - `contracts` is the tar of the three installed `contracts/*.json`.
+      - Both tars are GNU format, sorted and owned 0:0, with each member's mode and mtime taken from the population.
+- **Owning task:** Task 14 (entitlement file and self-check; done in 14b), Task 18c (`finalize` and the manifest's identities), Tasks 20 and 24 (STOP A4).
 
 ## S10. Node role descriptor profiles and thread pre-initialization
 
@@ -1143,7 +1221,7 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
       - The writer also requires 94 rows, unique operation ids of 1–128 printable ASCII characters, and a basis from the probe catalogue's vocabulary.
       - It has no catalogue. A run whose rows differ from the catalogue can be written QUALIFIED; the verifier then refuses it (`VERDICT`). So Task 14's CLI can print QUALIFIED for a receipt the verifier refuses, and Task 25 runs the verifier (the stated cost of scan X15).
     - **Canonical JSON.** Swift uses `SerialJSON.canonical()`. Python uses the standard library's `json.dumps(…, sort_keys=True, separators=(',', ':'), ensure_ascii=True)`, the arguments of the handoff digest's `_canonical` in `guest/topology.py`; the verifier calls it directly because it may not import `guest/`. A receipt is ASCII, so the manifest rule (`canonical_document` in `guest/protocol.py`) gives the same bytes. A test binds all three.
-    - **`build.json`** (scan X33). It lies beside `readback.json`, and construction's `finalize` step writes it (Task 18).
+    - **`build.json`** (scan X33). It lies beside `readback.json`, and construction's `finalize` step writes it (Task 18). Under ruling S2-R73 both are in `finalize --out`, the one directory that the host's `--readback` and the verifier's `--artifacts` name (S7).
       - It is exactly the canonical `{"buildRecordSHA256s":[a,b],"commit":…,"version":1}`, with no trailing newline: the two construction jobs' `build-record.json` SHA-256 in replica order (a, b), and the reviewed commit as 40 lowercase hex.
       - Readers: `GateBuildRecord.read(readback:)` (a regular file, never a link, at most 4096 bytes) and the verifier's `read_build_json`.
     - **The verifier** checks the following and reports the first refusal found (review M1: the checks interleave, so this is a list, not an order; for example, a numeric count on an attested row is found inside the schema pass, and the catalogue and size checks come before `NOT_A_RECEIPT`):
@@ -1158,6 +1236,7 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
       Its CLI prints the QUALIFIED line and exits 0; otherwise it prints `BOOTSTRAP_CONFINEMENT_FAILED <failureCode>`, or the refusal code, to stderr and exits 78.
       - **Its verdict** also requires the admission to be present and the projection to be exactly the 12 admitted rows (a tightening; admission has already pinned them).
       - **`--artifacts <dir>`** holds the regular files `kernel`, `initramfs`, `base`, `build.json`, `build-record-a.json` and `build-record-b.json`. **`--manifest <file>`** is the manifest `finalize` writes.
+        - Ruling S2-R73: `--artifacts` is `finalize --out`, which also holds `manifest.json`, the sidecars and the read-back, so `--manifest` is `<out>/manifest.json`. The verifier reads only its six names there.
         - The manifest's SHA-256 is `appliance.manifestDigest`. It must be a COMPLETE v2 `APPLIANCE_MANIFEST` with `assemblyMode` `NATIVE_ARM64_LINUX` and the v2 composition record, whose `referenceDigest` is `eventReferenceDigest`. Its outputs `base`, `initramfs` and `kernel` carry the receipt's three digests and match the files' SHA-256 and size.
         - The manifest's `provenance.sourceRevision` (the v2 schema's `[a-f0-9]{40}` field) must be `repository.commit` (ruling S2-R47). So Task 18's `finalize` writes the reviewed commit into it, the same commit as `build.json`'s.
         - **The launcher** (Task 17 checkpoint review I1, ruling S2-R74). The manifest's `components` must hold exactly one `hostLauncher` component, whose `sha256` is the receipt's `host.launcherSHA256`; Task 18's `finalize --host-launcher` writes the signed launcher's SHA-256 there (S9). So a receipt written by another launcher, or a manifest that binds none, another or two, is `ARTIFACT_MISMATCH` (`test_receipt_launcher_must_be_the_manifests_host_launcher`). Before this, the host block was checked for its shape only, and a receipt from a stale or unsigned launcher verified. The host makes no such check: the verifier is the trust point. `host.launcherCDHash` is still checked for its shape only here; Task 26 compares it with the CDHash approval A6 names.
@@ -1295,7 +1374,7 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
       - each file byte-equal to its member record.
 
     Tests execute `pins(manifest:)`.
-  - **The sidecar.** `records` come from `finalize`'s sidecar `executable-members.json`: `{version:1, manifestDigest, inputsDigest, baseIdentity, members:[7 × {componentId, artifactSHA256, memberPath, memberSHA256, sizeBytes, installedPath}]}`, in the fixed mapping order. It is derived on the Mac from the verified input archives and the payload, and one shared vector binds producer and consumer (S2-R1, scan X18).
+  - **The sidecar.** `records` come from `finalize`'s sidecar `executable-members.json`: `{version:1, manifestDigest, inputsDigest, baseIdentity, members:[7 × {componentId, artifactSHA256, memberPath, memberSHA256, sizeBytes, installedPath}]}`, in the fixed mapping order. It is derived on the Mac from the verified input archives and the payload, and one shared vector binds producer and consumer (S2-R1, scan X18). As implemented by Task 18c, `finalize` derives it from its 20 validated components and requires each member to equal run-a's `readback.json` entry and its population entry before writing (S9).
   - **Runtime check:**
     - INIT carries the seven pins (S7);
     - the trusted bootstrap hashes each installed program before any exec (`pin_programs`, `guest/confinement.py:1146`), and a mismatch is `PIN_MISMATCH`;
@@ -1460,12 +1539,15 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
 | S2-R69 | Task 16b-1 fix round 1. I1: one row decision (`_row_refusal`) both the gate's and the measure-mode epoch call, with a table test, one failing row per clause; M14 gains `refusal`. m1: only the parent's own clock check or a `ProbeCleanupFailure` ends M14 early; the measure decode refuses the epoch's end codes from a child. m3: a cancellation wakes the recheck join. m4: the seal guard flags any `MeasureSeal` or `_MEASURE_SEAL_TOKEN` reference outside confinement's definitions, over every GUEST_MODULES file and the probe fixtures. m5: a request while the host waits for M07 is refused; port 4050 is sealed at M06. m6: M12 rows carry readlink's errno. m7: M20 keeps its other facts when a disk read fails. m8: the stop stops a failed proxy acquisition's `error.cleanup`. m9: one failure-code rule in confinement. m10: K5's surface check over the measuring helper, allowing exactly its one write. m11 (part): the inert-channel close check compares descriptor identity. m12 (minimal): the composition Harness restores the fixture globals it sets. To final triage: the BrokerTests flake and the build notices. | S7, S11 |
 | S2-R70 | Task 16b-2's readings, adopted as built. R6's held-record handling covers every `_terminate` inside it (a refusal carries the gate's code); a record between a kill pair's halves drops the open pair; the drain's close stays terminal (EVENT_INSTALL_INCOMPLETE measured as its code, M06–M09 and M25 still report); Task 4 M5 is met for the owner methods MEASURE runs, and `reserve`/`commit_browser_transition` stay unmeasured; M06's early AUDIT_GET is measure-only. | S11 |
 | S2-R71 | Task 16b-2 fix round 1. I1: while a kill pair is open, the measuring path runs the gate's own pair check first on any record but the pair's AUDIT_ANOM_ABEND and records its verdict: the refusal (for example `ROLE_ABNORMAL_END`) is the open AUDIT_SECCOMP row's `pairDropped`, a held record so refused keeps that refusal, and `admitted` is always the gate's verdict. I2: every check inside a task-exit SYSCALL record's handling (an unknown pid, the syscall list, the arch, a bound) is a refusal with the gate's code; M25 rows gain `admitted` and `refusal`. I3: `MAX_PROCTITLE_AUDIT_LEN` (kernel/auditsc.c:81) goes through the ABI pipeline and binds both PROCTITLE patterns. m1: a `SUBJ_UNTRANSCRIBED` row keeps only the field names before `subj`. m2: M06's measure-only AUDIT_GET is timed on its own (`beforeSetMs`) and excluded from M08. m3: an absent field reports null (`pairSamePid`, `exeKind`). m4: test docstrings. | S11 |
+| S2-R73 | Task 17 Step 4: `finalize`'s layout. One directory, `finalize --out`, holds `kernel`, `initramfs`, `base`, the manifest, the three sidecars, `build.json`, `build-record-a.json`, `build-record-b.json`, `readback.json` and the seven read-back files. The host's `--readback` and the verifier's `--artifacts` both point at it, so Task 15's `--artifacts` set and S2-R51 Q2's `build.json` beside `readback.json` are one directory, with no copy. Done in Task 18c; no reader refuses the others' files, and no name collides. | S7, S12 |
 | S2-R74 | Task 17 Step 5: the Phase 1 checkpoint's accepted findings, fixed by owning task. Guest set: I1 (Task 6) the exact virtio driver set is bound by a duplicate entropy, console and vsock case; Task 12b m6, each of the five capability sets is its own denial case; m1 (Task 16b-2) M06's measure-only AUDIT_GET latches nothing, in the owner or the port, and the install goes on as the gate's (`NativeEventPort.measure_audit_status`; a failure is M06's `{kind, errno}`), with the gate owner unchanged by the strip-compare and the nine-scenario trace; m2 `_AUDIT_STATUS_LAYOUT` and its word order are bound to the v2 reference's `audit_status` record; m3 S11's M25 line says what `admitted` means; m5 (Task 12) S7 is corrected to the code (`READ_TIMEOUT` before INIT and for an unfinished record); m6 (Task 3) the gated event-port cases take the factory's own topology instance; m7 (Task 8) S10's Node no-thread claim is labelled INFERENCE until Phase 3; m8 (Tasks 3, 5) two tests reach their own assertions under their mutants. Host set: I1 (Task 15) the verifier requires `host.launcherSHA256` to be the sha256 of the manifest's one `hostLauncher` component, else `ARTIFACT_MISMATCH`; the host makes no such check, and the CDHash check is carried to Task 26; S2-R49 N2 (Task 15) the port-code test runs over every `SerialPortFailure` (`CaseIterable`, an exhaustive switch); m6 (Tasks 13, 15) S13 names the four places of the check count, which one test binds; m1, m2 and m7 (Task 14b) S13's drift-path cleanup read, S13's bound on a signal during the guest wait and S12's signal scope (from the run's identity) are corrected to the code; m8 (Tasks 14b, 17) the VZ serial attachment (S7) and the launcher's signing-information read (S9) are labelled INFERENCE until Phase 3; m4 (Task 16a) S11 states M24's cap of 9; m5 (Task 16a) a MEASURE INIT carries no capability: `measure-boot` mints and sends none, the guest refuses a MEASURE INIT that carries one (`INIT_DENIED`), the GATE INIT's bytes and decode are unchanged, and the capability scan covers `measure-boot`'s outputs; F3 (Task 16a) the cancellation join test asserts `vmRunning` false, which kills r02. Deferred to final triage: guest m4 and host m3. | S6, S7, S9, S10, S11, S12, S13 |
 | S2-R76 | Task 18 is split into 18a, then 18b, then 18c, as the size-check report divides it. 18a: the Python half: the fragment, the initramfs, normalization, the checks `build.sh` calls, `construct`, the build record and `compare-builds`, plus `CONFIG_IPC_NS` (the only ABI stop). 18b: `build.sh`, `inputs.json` and the workflow (text only). 18c: `finalize`. Each part has its own review and fix loop. | S5 |
 | S2-R77 | Task 18's questions. Q1: the `node`, `python` and `chromium` components are deterministic tars of the installed runtime trees, bound to their pinned upstream inputs (18b, 18c). Q2: the native component mapping, with committed `role-policy.json` and `seccomp-policy.json` (18c). Q3: a committed `manifest-policy.json`, `sdkVersion` 27.2 (18c). Q4: normalization runs twice (a base pass and a check pass whose output equals its input), the exception hashes come from `--exceptions FILE`, `RULES` stays four, and refusing extended attributes is not a rule (18a). Q5: `sizeBytes` may be null only beside a pinned `sha256` (18b). Q6: the two Playwright npm tarballs are fetched, verified and extracted with no install scripts (18b, 18c). Q7: the manifest is `manifest.json` (18c). Q8: `.config`, `ldd` and cpio formats transcribed independently; `debugfs` and `.pyc` parsers labelled INFERENCE, with a Task 19 transcription step. X34 wins over the brief's epoch test (18b). The fixed `/etc/resolv.conf` is empty. No `NET_NS`: carried to Stage 4. | S5 |
 | S2-R78 | Task 18a's ABI stop. `appliance/construct_checks.py` and `tests/unit/abi_coverage_test.py` are accepted beyond the brief's Files (named construction constants; the binding file). The `.pyc` values are cited from the pinned interpreter's own `importlib/_bootstrap_external.py` (CPython 3.12.2), the release CI builds, and are not INFERENCE; Task 19 still re-reads them from the downloaded source, as a confirmation. The Ubuntu Base members the unchanged rootfs admission refuses are 18b's: a committed, path-exact prune list, and an admission failure that records every refused member. | S5 |
 | S2-R79 | Task 18a ABI pipeline, option A. The 7 derivable construction defines (ELFCLASS64, ELFDATA2LSB, ET_EXEC, VFS_CAP_REVISION_2, VFS_CAP_FLAGS_EFFECTIVE, VFS_CAP_U32_2, CAP_NET_RAW) join the inventory, and coverage v2 is re-derived from the pinned archive with every old record byte-equal; `COVERAGE_V2_SHA` changes in `abi_coverage_test.py` and `bootstrap_reference_test.py`. The coverage-to-oracle invariant stays exact: coverage equals the oracle table restricted to coverage ids, and the other oracle ids are exactly the 21 non-derivable Task 18a ids (`CONSTRUCTION_ONLY_ORACLE_IDS`), each bound by `test_construction_literals_match_the_oracles`. Vectors that carry the coverage digest regenerate through the producers. | S5 |
 | S2-R80 | Task 18a review, fix round 1. I1: both normalization passes check the archive's root entry (a non-directory or second root is `ARCHIVE_UNSAFE`, a root xattr `XATTR_DENIED`, a root setuid, setgid or sticky bit `ROOT_DENIED`). I2: `_ELF64_HEAD` is bound to Task 10's `EI_NIDENT` and to an independent transcription of `elf64_hdr`'s first three members. Minors m1 (unprinted xattr values refused; the listing keeps length and digest), m2 (README), m3 (the ELF check is `ET_EXEC`, not "static"), m4 (an unreadable directory fails `check-pyc`), m5 (link-target characters; sub-second mtimes refused), m6 (build-record cross-checks), m7 (compare-builds always prints an item) and m9 (`check-ldd` needs one transcript per `lib-dynload` module). m8 goes to Task 19's transcriber and 18b; m10 to final triage. | S5 |
+| S2-R81 | Task 18b fix round 1. I1: `/opt/acceptance/package.json` is installed, and a test resolves every relative `require` of every installed `.cjs` module. I2: the prune list is applied by `normalize_rootfs.py prune`, an input edit (one member per entry, no recursion), not a normalization rule. I3: the workflow's key sets, steps, run texts and `${{ }}` expressions are bound exactly. Minors m1–m9: the isolation's real strength stated; on failure only the admission report and logs are kept; the version files of the signed sources checked; the exact Ubuntu Base point-release path; a 16 GiB free-space check; a step-name allowlist; `guest/` regular files only; epoch form; a step-6 refusal names its member. | S5 |
+| S2-R82 | Task 18c's NEEDS_CONTEXT, N1–N7. N1: a repository file's `sourceId` is its path relative to `tooling/production-acceptance` with each `/` written `:`; a path holding `:` is refused, so the mapping inverts. N2: build step 8 keeps the `mke2fs` it ran as `OUT/tools/mke2fs`; `finalize` requires both runs' copies equal and equal to `construct.toolSHA256`; version `1.47.0`, `sourceId` `runner:e2fsprogs`. N3: `guestProbes` is the tar of exactly the probe files the image installs. N4: the version/`sourceId` table. N5: the CLI `finalize --artifacts --source --approval-id --host-launcher --host-broker --out` (the run directories replace `--inputs`); the inputs re-verified by SHA-256 against both records and the pin (no gpg on the Mac); the source tar's pax comment is the 40-hex reviewed commit. N6: `finalize` runs `compare-builds` itself and takes replica a's outputs; Task 19 step 5's separate run must agree. N7: the internal inputs document is not written. | S9 |
 
 ## Scope and no-weakening
 
