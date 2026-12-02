@@ -992,6 +992,7 @@ class FinalizeFixture:
         repository={path for path in self.payload.values() if path}|{
             'appliance/make_initramfs.py','appliance/construct/build.sh','appliance/construct/role-policy.json',
             'appliance/construct/seccomp-policy.json','appliance/construct/manifest-policy.json'}
+        repository|=set(getattr(a,'finalize_code_files',lambda:[])())   # fix round 2: the code finalize runs
         self.source={path:(ROOT/path).read_bytes() if (ROOT/path).is_file() else b'' for path in sorted(repository)}
         self.inputs={'kernel':b'linux-6.8 source tarball','ubuntu-base':b'ubuntu base tarball',
                      'cpython':b'cpython source tarball','e2fsprogs':b'e2fsprogs source tarball',
@@ -1580,6 +1581,57 @@ class FinalizeTests(unittest.TestCase):
         other=recipe().initramfs_module.initramfs()+bytes(512)
         fx=self.fixture({'files':{'initramfs':other}},{'files':{'initramfs':other}})
         self.assertEqual((self.run_finalize(fx)[1],self.detail),('INITRAMFS_MISMATCH','initramfs'))
+
+    # --- Task 18c fix round 2 (ruling S2-R84) ------------------------------------------------------------------
+    def test_finalize_refuses_any_special_bit_but_the_setuid_marker(self):
+        """m5's special-bit half: a setuid, setgid or sticky bit on any population entry, present in both runs (so
+        compare-builds and the image check pass), is refused (SPECIAL_BIT, naming the path). The one exception is the
+        setuid marker, matched by its path and the recorded hash."""
+        self.assertIsNone(self.run_finalize(self.fixture())[1])
+        def mode(path, value):
+            def change(entries):
+                for item in entries:
+                    if item['path']==path: item['mode']=value
+            return change
+        for label,path,value in [('setuid file','/usr/lib/aarch64-linux-gnu/libc.so.6',0o4755),
+                                 ('setgid payload file','/opt/acceptance/guest/proxy.py',0o2644),
+                                 ('sticky directory','/opt',0o1755),
+                                 ('setgid directory','/run',0o2755)]:
+            change=mode(path,value)
+            fx=self.fixture({'population':change},{'population':change},name='bit-'+label.replace(' ','-'))
+            with self.subTest(case=label):
+                self.assertEqual((self.run_finalize(fx)[1],self.detail),('SPECIAL_BIT',path))
+
+    def test_finalize_runs_only_the_reviewed_commits_code(self):
+        """Fix round 2: finalize compares the bytes of the code it runs (finalize_code_files: this module and every tree
+        module or file its loaded modules reach, derived from the modules themselves) with the same paths in --source,
+        and refuses FINALIZE_CODE_MISMATCH naming the path. A stale or edited Mac checkout writes no manifest."""
+        files=getattr(a,'finalize_code_files',lambda:[])()
+        self.assertTrue({'appliance/assemble.py','appliance/construct_checks.py','appliance/make_aarch32_sample.py',
+                         'appliance/make_initramfs.py','appliance/normalize_rootfs.py','guest/protocol.py',
+                         'tests/guest/confinement_probe.py','appliance/manifest.schema.json',
+                         'appliance/helper-samples.json'}<=set(files),files)
+        # Every file assemble.py loads by spec_from_file_location is in the derived list.
+        text=(ROOT/'appliance/assemble.py').read_text()
+        loaded={'guest/protocol.py'}|{name for name in re.findall(r"with_name\('([a-z_]+\.py)'\)",text)}
+        self.assertTrue({path if '/' in path else 'appliance/'+path for path in loaded}|{'tests/guest/confinement_probe.py'}<=set(files))
+        for path in ['appliance/normalize_rootfs.py','guest/protocol.py','appliance/make_aarch32_sample.py']:
+            fx=self.fixture(name='code-'+path.replace('/','-'))
+            fx.source[path]+=b'# edited in the reviewed commit, not in this checkout\n'
+            (fx.root/'source.tar').write_bytes(fx.source_tar())
+            with self.subTest(path=path):
+                self.assertEqual((self.run_finalize(fx)[1],self.detail),('FINALIZE_CODE_MISMATCH',path))
+        missing=self.fixture(name='code-missing'); del missing.source['appliance/assemble.py']
+        (missing.root/'source.tar').write_bytes(missing.source_tar())
+        self.assertEqual((self.run_finalize(missing)[1],self.detail),('FINALIZE_CODE_MISMATCH','appliance/assemble.py'))
+
+    def test_finalize_keeps_a_construct_errors_own_code(self):
+        """Fix round 2: a ConstructError surfacing inside finalize outside the listing path keeps its own code and item;
+        it never becomes FINALIZE_INTERNAL."""
+        checks=a._construct_checks()
+        fx=self.fixture()
+        with patch.object(a,'_marker_cross_check',side_effect=checks.ConstructError('SAMPLES_INVALID','helper-samples.json')):
+            self.assertEqual((self.run_finalize(fx)[1],self.detail),('SAMPLES_INVALID','helper-samples.json'))
 
 
 class FinalizePolicyTests(unittest.TestCase):

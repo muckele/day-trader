@@ -19,7 +19,7 @@ import stat
 import sys
 import tarfile
 import tempfile
-from types import MappingProxyType
+from types import MappingProxyType, ModuleType
 from typing import Mapping, Protocol
 import zipfile
 
@@ -1456,6 +1456,50 @@ def read_source(path, commit):
     return files
 
 
+_TREE_ROOT=Path(__file__).resolve().parents[1]   # tooling/production-acceptance, the tree SOURCE_PREFIX names
+
+
+def finalize_code_files():
+    """Fix round 2 (ruling S2-R84): the sorted tree paths (relative to tooling/production-acceptance) of the code
+    finalize runs: this module and every module it loads from the tree (normalize_rootfs, make_initramfs,
+    construct_checks, the probe catalogue, guest/protocol and whatever they load in turn), with every tree file a
+    loaded module binds as a Path (manifest.schema.json, helper-samples.json). Derived, not listed: starting from this
+    module's globals, each namespace is walked for modules and Paths that resolve to a regular file under the tree; a
+    .py Path (how this module names the modules it loads lazily) is walked through the loaded module whose file it is.
+    This module's lazy loaders run first, so those modules are loaded. A file a module reads at load without keeping its
+    Path (guest/protocol.py's contracts/schema.json) is not found this way."""
+    for loader in (_construct_checks,_normalize_rootfs,_make_initramfs,_probe_catalogue): loader()
+    def inside(value):
+        try: path=Path(value).resolve(); relative=path.relative_to(_TREE_ROOT)
+        except (TypeError,ValueError,OSError): return None
+        return relative.as_posix() if path.is_file() else None
+    def modules_at(name):
+        return [module for module in list(sys.modules.values())
+                if isinstance(module,ModuleType) and inside(getattr(module,'__file__',None))==name]
+    found=set(); seen=set(); pending=[(__file__,globals())]
+    while pending:
+        file,namespace=pending.pop()
+        if id(namespace) in seen: continue
+        seen.add(id(namespace))
+        name=inside(file)
+        if name is None: continue   # a module outside the tree (the standard library) is not walked
+        found.add(name)
+        for value in list(namespace.values()):
+            if isinstance(value,ModuleType): pending.append((getattr(value,'__file__',None),vars(value)))
+            elif isinstance(value,Path) and (path:=inside(value)) is not None:
+                found.add(path)
+                if path.endswith('.py'): pending+=[(module.__file__,vars(module)) for module in modules_at(path)]
+    return sorted(found)
+
+
+def _code_matches_source(files):
+    """Fix round 2: finalize runs only the reviewed commit's code. Each finalize_code_files() path's bytes on this Mac
+    equal the same path in the source archive; else FINALIZE_CODE_MISMATCH naming the first differing path, missing
+    from the archive included. A stale or edited checkout writes nothing."""
+    for name in finalize_code_files():
+        if files.get(name)!=(_TREE_ROOT/name).read_bytes(): _fail('FINALIZE_CODE_MISMATCH',name)
+
+
 def upstream_versions(inputs_data, package_data):
     """Fix round 1, I3: {key: version} of every upstream version the manifest names, read from the reviewed commit's
     pins: inputs.json's file names (UPSTREAM_VERSION_FILES), package.json's acceptanceRuntime node and playwright versions
@@ -1702,6 +1746,22 @@ def _marker_cross_check(entries, records):
                 or (entry['uid'],entry['gid'])!=(0,0) or entry['xattrs']!=xattrs): _fail('MARKER_MISMATCH','/'+path)
 
 
+_SPECIAL_BITS=stat.S_ISUID|stat.S_ISGID|stat.S_ISVTX
+
+
+def _special_bits(entries, records):
+    """Fix round 2, m5 (ruling S2-R84): no population entry carries a setuid, setgid or sticky bit, except the setuid
+    marker matched by path and by the recorded sample hash (normalization's SETUID_ROOT exception), and only its
+    setuid bit. Anything else is SPECIAL_BIT naming the path, even when both runs agree and the image carries it."""
+    norm=_normalize_rootfs()
+    marker,sample=next(('/'+path,sample) for name,path,sample in norm.EXCEPTIONS if name=='SETUID_ROOT')
+    expected=records[0]['privilegeExceptions'].get(sample)
+    for path in sorted(entries):
+        entry=entries[path]; bits=entry['mode']&_SPECIAL_BITS
+        if bits and not (path==marker and bits==stat.S_ISUID and entry['type']=='file'
+                         and entry.get('sha256')==expected and expected is not None): _fail('SPECIAL_BIT',path)
+
+
 def _base_matches_population(listing, entries):
     """Fix round 1, I1 (and m5 for everything in the image): the booted image holds exactly the population. LISTING is
     run-a's base listing (construct_checks.debugfs_listing over step 9's raw debugfs outputs; INFERENCE formats until
@@ -1835,9 +1895,10 @@ def finalize(*, artifacts, source, approval_id, host_launcher, host_broker, out)
     the reviewed commit; APPROVAL_ID names the owner-approval ledger entry (never a link); the host programs are the
     signed launcher and the broker. Returns the written manifest. Every refusal is an ApplianceError naming its item
     (fix round 1, I2); nothing else escapes (m2): an OSError is FINALIZE_IO naming the file, anything unforeseen
-    FINALIZE_INTERNAL naming its type. Refusal codes: OUTPUT_EXISTS, APPROVAL_INVALID, BUILD_RECORD_INVALID,
-    COMPARE_BUILDS, SOURCE_INVALID, SOURCE_MISMATCH, INPUT_MISMATCH, TOOL_MISMATCH, BUILD_ENVIRONMENT, INITRAMFS_MISMATCH,
-    MARKER_MISMATCH, PAYLOAD_MISMATCH, PAYLOAD_UNMAPPED, POPULATION_MISMATCH, RUNTIME_MISMATCH, BASE_MISMATCH, POLICY_FILE,
+    FINALIZE_INTERNAL naming its type, except a construct_checks ConstructError, which keeps its own code and item (fix
+    round 2). Refusal codes: OUTPUT_EXISTS, APPROVAL_INVALID, BUILD_RECORD_INVALID, SOURCE_INVALID, SOURCE_MISMATCH,
+    FINALIZE_CODE_MISMATCH, COMPARE_BUILDS, INPUT_MISMATCH, TOOL_MISMATCH, BUILD_ENVIRONMENT, INITRAMFS_MISMATCH,
+    MARKER_MISMATCH, SPECIAL_BIT, PAYLOAD_MISMATCH, PAYLOAD_UNMAPPED, POPULATION_MISMATCH, RUNTIME_MISMATCH, BASE_MISMATCH, POLICY_FILE,
     RUNTIME_IDENTITY, BASE_SECTORS, COMPONENT_MISMATCH, READBACK_MISMATCH, MANIFEST_TOO_LARGE, INPUT_CHANGED, and the
     admission's and the manifest's own, each naming its component (ARCHIVE_UNSAFE among them: a runtime tree the
     admission refuses is never relaxed, P15)."""
@@ -1847,7 +1908,12 @@ def finalize(*, artifacts, source, approval_id, host_launcher, host_broker, out)
         if error.detail is None: _fail(error.code,'finalize')   # a last net: every refusal names something
         raise
     except OSError as error: _fail('FINALIZE_IO',str(error.filename) if error.filename else type(error).__name__)
-    except Exception as error: _fail('FINALIZE_INTERNAL',type(error).__name__)
+    except Exception as error:
+        # Fix round 2 (S2-R84): a construct_checks refusal outside the listing path keeps its own code and item.
+        checks=sys.modules.get('_appliance_construct_checks')
+        if checks is not None and isinstance(error,checks.ConstructError):
+            _fail(error.code,error.detail or 'construct_checks')
+        _fail('FINALIZE_INTERNAL',type(error).__name__)
 
 
 def _finalize(*, artifacts, source, approval_id, host_launcher, host_broker, out):
@@ -1865,6 +1931,9 @@ def _finalize(*, artifacts, source, approval_id, host_launcher, host_broker, out
         try: records.append(read_build_record(data))
         except ApplianceError: _fail('BUILD_RECORD_INVALID',run.name)
     if [record['replica'] for record in records]!=['a','b']: _fail('BUILD_RECORD_INVALID','replica')
+    # Fix round 2 (S2-R84): before any of it judges the runs, the code finalize runs is the reviewed commit's.
+    files=read_source(source,records[0]['commit'])
+    _code_matches_source(files)
     _record_fields(records)
     # S2-R82 N6: finalize runs compare-builds itself (Task 19 step 5's separate run must agree); its items pass through.
     items=io.StringIO()
@@ -1873,7 +1942,6 @@ def _finalize(*, artifacts, source, approval_id, host_launcher, host_broker, out
     commit,epoch_ms,outputs_a=records[0]['commit'],records[0]['buildEpochMs'],records[0]['outputs']
     # Fix round 1, m4: the initramfs is the generator's, regenerated here.
     if (runs[0]/RUN_INITRAMFS).read_bytes()!=_make_initramfs().initramfs(): _fail('INITRAMFS_MISMATCH','initramfs')
-    files=read_source(source,commit)
     for path in (INPUTS_PATH,PACKAGE_PATH,MANIFEST_POLICY_PATH,ROLE_POLICY_PATH,SECCOMP_POLICY_PATH):
         if path not in files: _fail('SOURCE_INVALID',path)
     versions=upstream_versions(files[INPUTS_PATH],files[PACKAGE_PATH])
@@ -1886,6 +1954,7 @@ def _finalize(*, artifacts, source, approval_id, host_launcher, host_broker, out
     entries={entry['path']:entry for entry in population['entries']}
     samples={id:outputs_a[RUN_SAMPLES+'/'+id]['sha256'] for id,_ in _construct_checks()._samples()}
     _marker_cross_check(entries,records)
+    _special_bits(entries,records)
     _payload_correspondence(entries,files,samples,epoch_ms)
     _rootfs_matches_population(_tar_tree(runs[0]/RUN_ROOTFS,code='POPULATION_MISMATCH',label='rootfs'),entries)
     for component,name in RUN_RUNTIMES.items():
