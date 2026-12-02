@@ -1,0 +1,109 @@
+{
+  "version": 1,
+  "inputs": [
+    {
+      "id": "kernel",
+      "file": "linux-6.8.tar.xz",
+      "url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.8.tar.xz",
+      "sha256": "c969dea4e8bb6be991bbf7c010ba0e0a5643a3a8d8fb0a2aaa053406f1e965f3",
+      "sizeBytes": 142502100,
+      "verification": "SHA256_PINNED",
+      "signatureKind": null,
+      "signatureUrl": null,
+      "checksumUrl": null,
+      "signingKeyUrl": null,
+      "signingKeyFingerprint": null
+    },
+    {
+      "id": "node",
+      "file": "node-v24.21.0-linux-arm64.tar.xz",
+      "url": "https://nodejs.org/dist/v24.21.0/node-v24.21.0-linux-arm64.tar.xz",
+      "sha256": "6ad1325edbdb5649c379b75a237147a666c95d4f9ae8d340fef2d1575d289ad2",
+      "sizeBytes": null,
+      "verification": "SHA256_PINNED",
+      "signatureKind": null,
+      "signatureUrl": null,
+      "checksumUrl": null,
+      "signingKeyUrl": null,
+      "signingKeyFingerprint": null
+    },
+    {
+      "id": "chromium",
+      "file": "chromium-linux-arm64.zip",
+      "url": "https://cdn.playwright.dev/dbazure/download/playwright/builds/chromium/1208/chromium-linux-arm64.zip",
+      "sha256": "70b4620521b1ada360475e1059dfe9d549a6461a79b9342f85b7d47e44123077",
+      "sizeBytes": null,
+      "verification": "SHA256_PINNED",
+      "signatureKind": null,
+      "signatureUrl": null,
+      "checksumUrl": null,
+      "signingKeyUrl": null,
+      "signingKeyFingerprint": null
+    },
+    {
+      "id": "playwright",
+      "file": "playwright-1.58.2.tgz",
+      "url": "https://registry.npmjs.org/playwright/-/playwright-1.58.2.tgz",
+      "sha256": "6dd31a6dc9705b7536c07827db143ebc6ec28c6a65b99a1e0baac5bc8a28c0eb",
+      "sizeBytes": null,
+      "verification": "SHA256_PINNED",
+      "signatureKind": null,
+      "signatureUrl": null,
+      "checksumUrl": null,
+      "signingKeyUrl": null,
+      "signingKeyFingerprint": null
+    },
+    {
+      "id": "playwright-core",
+      "file": "playwright-core-1.58.2.tgz",
+      "url": "https://registry.npmjs.org/playwright-core/-/playwright-core-1.58.2.tgz",
+      "sha256": "50e358de81526d5b20ce75a89c96bdc50ae653f077bbc834ada26d92046ce713",
+      "sizeBytes": null,
+      "verification": "SHA256_PINNED",
+      "signatureKind": null,
+      "signatureUrl": null,
+      "checksumUrl": null,
+      "signingKeyUrl": null,
+      "signingKeyFingerprint": null
+    },
+    {
+      "id": "ubuntu-base",
+      "file": "ubuntu-base-24.04.3-base-arm64.tar.gz",
+      "url": "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.3-base-arm64.tar.gz",
+      "sha256": null,
+      "sizeBytes": null,
+      "verification": "PUBLISHER_SIGNED",
+      "signatureKind": "CHECKSUM_FILE",
+      "signatureUrl": "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/SHA256SUMS.gpg",
+      "checksumUrl": "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/SHA256SUMS",
+      "signingKeyUrl": "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x843938DF228D22F7B3742BC0D94AA3F0EFE21092",
+      "signingKeyFingerprint": "843938DF228D22F7B3742BC0D94AA3F0EFE21092"
+    },
+    {
+      "id": "cpython",
+      "file": "Python-3.12.2.tar.xz",
+      "url": "https://www.python.org/ftp/python/3.12.2/Python-3.12.2.tar.xz",
+      "sha256": null,
+      "sizeBytes": null,
+      "verification": "PUBLISHER_SIGNED",
+      "signatureKind": "DETACHED",
+      "signatureUrl": "https://www.python.org/ftp/python/3.12.2/Python-3.12.2.tar.xz.asc",
+      "checksumUrl": null,
+      "signingKeyUrl": "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x7169605F62C751356D054A26A821E680E5FA6305",
+      "signingKeyFingerprint": "7169605F62C751356D054A26A821E680E5FA6305"
+    },
+    {
+      "id": "e2fsprogs",
+      "file": "e2fsprogs-1.47.0.tar.xz",
+      "url": "https://cdn.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.0/e2fsprogs-1.47.0.tar.xz",
+      "sha256": null,
+      "sizeBytes": null,
+      "verification": "PUBLISHER_SIGNED",
+      "signatureKind": "DETACHED_UNCOMPRESSED",
+      "signatureUrl": "https://cdn.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.0/e2fsprogs-1.47.0.tar.sign",
+      "checksumUrl": null,
+      "signingKeyUrl": "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x3AB057B7E78D945C8C5591FBD36F769BC11804F0",
+      "signingKeyFingerprint": "3AB057B7E78D945C8C5591FBD36F769BC11804F0"
+    }
+  ]
+}

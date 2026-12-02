@@ -334,7 +334,7 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
       - Every fragment `=y` symbol must read exactly `=y` (`=m`, `is not set` or no line is `CONFIG_MISSING`).
       - Every not-set symbol must have no value: its `# CONFIG_X is not set` line, or no line at all, which `conf_write` gives a symbol it does not write (confdata.c:963-966; recorded as `ABSENT`). Any value is `CONFIG_FORBIDDEN`. This refines "any fragment line missing" for the not-set lines only: both forms mean the option is off (for example `HIBERNATION` when its dependencies are not met).
       - Any line that is not blank, a comment or one of those two forms, a duplicate symbol, a carriage return or non-ASCII text is `CONFIG_FORMAT`. A string value containing a newline is refused that way too (fail closed), and so is a run with the `CONFIG_` environment prefix changed (its `=y` lines no longer match).
-    - **The initramfs** is exactly 512 bytes: `cpio_trailer`'s header (`usr/gen_init_cpio.c:78-106`), the name with its NUL, zero padding to 4, then to 512. Its constants are bound in `abi_coverage_test` (`INITRAMFS_LITERALS`). Every Linux value the Python half writes or checks went through the ABI pipeline (rulings S2-R78, S2-R79): an independent oracle transcription of all 28, and for the 7 plain defines a coverage v2 record too (the inventory gained them; old records unchanged). The ELF64 header prefix `<16sHH` the ELF check reads went through neither at first (review I2); ruling S2-R80 binds it to Task 10's already-bound `EI_NIDENT`, to an independent transcription of `struct elf64_hdr`'s first three members (`e_ident[EI_NIDENT]`, then `e_type` and `e_machine` of `Elf64_Half`, which is `__u16`; `elf.h:17`, `:207`, `:226-229`), to the deriver's AAPCS64 size of `__u16` and to Task 10's ELF32 header format.
+    - **The initramfs** is exactly 512 bytes: `cpio_trailer`'s header (`usr/gen_init_cpio.c:78-106`), the name with its NUL, zero padding to 4, then to 512. Its constants are bound in `abi_coverage_test` (`INITRAMFS_LITERALS`). The Linux values the Python half writes or checks are bound in three ways (the 18a re-review's rewording). The 28 constants have an independent oracle transcription (ruling S2-R78), and the 7 plain defines among them a coverage v2 record too (ruling S2-R79; the inventory gained them, old records unchanged). The ELF64 header prefix `<16sHH` the ELF check reads is bound, by ruling S2-R80 (review I2), to Task 10's already-bound `EI_NIDENT`, to an independent transcription of `struct elf64_hdr`'s first three members (`e_ident[EI_NIDENT]`, then `e_type` and `e_machine` of `Elf64_Half`, which is `__u16`; `elf.h:17`, `:207`, `:226-229`), to the deriver's AAPCS64 size of `__u16` and to Task 10's ELF32 header format.
     - **Normalization** (ruling S2-R77 Q4 changes the brief's command line): `normalize_rootfs.py normalize IN.tar OUT.tar [--exceptions FILE]`.
       - **The four rules** (`RULES`, exactly): `ABSOLUTE_SYMLINK_TO_RELATIVE`, `CLEAR_SETUID_SETGID` (files and directories), `CLEAR_STICKY`, `DROP_DEVICE_AND_FIFO`. Nothing else changes: no member is added, renamed, re-owned or re-timed. The tar encoding's leading `./` is removed and the archive's root entry is not written, so every output name is the tree's relative path. The root entry is still checked in both passes (review I1, ruling S2-R80): a root that is not a directory or appears twice is `ARCHIVE_UNSAFE`, one with any extended attribute `XATTR_DENIED`, and one with any setuid, setgid or sticky bit `ROOT_DENIED`. A link target must be printable ASCII without a backslash, and an absolute one may not hold a `.` or `..` component (its relative form is computed lexically); a sub-second mtime is refused rather than truncated (review m5; each `ARCHIVE_UNSAFE`). The output is an uncompressed PAX tar with numeric owners only, the same bytes for the same tree.
       - **Base pass** (build step 6, no exceptions file): any `opt/acceptance` member is `UNAUTHORIZED_INPUT`.
@@ -370,6 +370,62 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
       - `readback` compares the seven files and `readback.json`'s `files` map. `readback.json`'s `baseSHA256` is the base image's digest, which is out of scope, so it is checked against that run's own base instead of compared (the brief's own `base-image-bytes` test needs this);
       - out-of-scope items go to stderr only: `OUT_OF_SCOPE base-image-bytes EQUAL|DIFFERENT`, and `build-logs`, `timings`, `tool-paths` as `NOT_COMPARED`. The reviewed allowlist is empty.
     - **Real-run risk (INFERENCE).** Ubuntu Base likely holds files under `/root` (`.bashrc`, `.profile`) and dangling links (for example `/etc/mtab`), which `assemble.py`'s unchanged rootfs admission refuses. The four rules cannot change that. Under ruling S2-R78 Task 18b handles it without weakening admission: `build.sh` applies a committed, path-exact prune list (no patterns; empty unless an entry is certain), and the admission failure prints every refused member into the build record before failing. A non-empty refusal at Task 19 is a stop for a recorded owner decision on the list.
+  - **As implemented by Task 18b** (ruling S2-R76, task-18b-scope.md; `appliance/construct/build.sh`, `inputs.json`, `apt-packages.txt`, `rootfs-prune.txt`, `.github/workflows/stage2-appliance.yml`). Offline evidence only: both are tested as text and have never run. Nothing has been pushed or downloaded.
+    - **The workflow** is written in JSON flow form, which is YAML. INFERENCE: GitHub's workflow parser accepts it, as YAML 1.2 is a superset of JSON.
+      - It triggers only on `push` to `claude/stage2-appliance-build`, with `permissions: contents: read`, no secret, and `runs-on: ubuntu-24.04-arm`.
+      - One job definition runs as the matrix `replica: [a, b]`, with `fail-fast: false`. Its four steps:
+        - **Checkout:** `actions/checkout`, pinned by SHA, with `ref: ${{ github.sha }}`, `fetch-depth: 1` and no persisted credentials.
+        - **Tools:** `apt-get install` of `apt-packages.txt`, by name. Every version is recorded by `dpkg-query -W` and is compared through the runner-image check.
+        - **Build** (runner user, then root):
+          - computes `SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)` and `COMMIT=$(git rev-parse HEAD)`, and requires `COMMIT` to equal `GITHUB_SHA` (X34, X36);
+          - sets `TMPDIR` under `${{ github.workspace }}/_construct`;
+          - runs `sudo --preserve-env=SOURCE_DATE_EPOCH,REPLICA,COMMIT,ImageOS,ImageVersion,TMPDIR build.sh OUT WORK`.
+        - **Keep:** `actions/upload-artifact`, pinned by SHA and run `if: always()`, keeps the whole run directory as `run-a` or `run-b`, so a refusal's report reaches the Mac.
+    - **`build.sh`** refuses to start unless it is root and `SOURCE_DATE_EPOCH`, `REPLICA`, `COMMIT`, `ImageOS` and `ImageVersion` are set and well formed, and `TMPDIR` is not under `/private/var/folders`. It also requires the installed e2fsprogs to be the fetched source's release, 1.47.0 (S2-R77 Q8).
+      - **Step 1, `fetch_inputs`**, the only networked step:
+        - `check-inputs` validates the inputs plan before any download;
+        - every input is fetched over https only, into `OUT/inputs/<id>/<file>`;
+        - each `PUBLISHER_SIGNED` input's signature is verified;
+        - `record-inputs` re-checks every pinned SHA-256 and size and writes `inputs-verified.json`.
+      - **Steps 2–10** each run as `unshare --net -- build.sh step NAME`:
+        - **2, kernel:** `allnoconfig` with `KCONFIG_ALLCONFIG` set to the fragment, then `olddefconfig`, then `check-config`, written to `checks/config.json` (its own summary, carrying `configSHA256`), before the `Image` is built and again after;
+        - **3, initramfs**;
+        - **4, CPython:** `configure --prefix=/opt/acceptance/runtime/python --without-ensurepip --disable-test-modules`, then `make install` with the epoch exported, then `check_pyc_flags 3`. The installed link `bin/python3 → python3.12` is replaced by a copy of the program, because the fixed member and installed path must be a regular file. ldd transcripts are named exactly `python3` and each `lib-dynload` module's file name;
+        - **5, samples:** `make headers_install`, then each C sample built with `-static -nostdlib -ffreestanding -fno-stack-protector …` against the tree's nolibc, the AArch32 sample generated, then `check-elf-exec`, which writes `exceptions.json`;
+        - **6, base:**
+          - the committed path-exact prune list is applied (`tar --delete`; it starts empty);
+          - the normalization's base pass writes `OUT/rootfs.tar`, the manifest's `rootfs` component (S2-R77 Q2);
+          - `admit-rootfs` runs; on a refusal, every refused member is copied to `OUT/rootfs-admission.json` before the step fails (S2-R78 (3));
+          - `$POP` is created 0755, owned 0:0, and the base is extracted into it;
+          - `check-ldd` runs;
+        - **7, populate:**
+          - the runtimes: node from its verified archive with the top folder stripped, chromium from the zip's `chrome-linux/` (INFERENCE), python from step 4;
+          - Playwright: both tarballs extracted with `package/` stripped, and no `npm`;
+          - every file of `guest/` at 0644, with `init.py` at 0755;
+          - the two probe modules the guest loads by path;
+          - `contracts/*.json`, the manifest schema, `helper-samples.json`, the 16 samples (0755), and `build-epoch.json`;
+          - an empty regular `/etc/resolv.conf`, and the `/proc`, `/sys`, `/run` and `/dev` directories;
+          - `chown -R 0:0`, then exactly the three marker lines, then every mtime set to the epoch;
+          - the check pass over a PAX tar of the population, with xattrs;
+          - the runtime tars `runtime/{python,node,chromium,playwright}.tar`: GNU format, uncompressed, sorted, owner 0, mtimes at the epoch, names relative to the tree;
+        - **8, `construct`**;
+        - **9, read-back:**
+          - the seven `debugfs -R "dump -p …"` calls and `readback`;
+          - the raw outputs: `debugfs -f` transcripts of `ls -p` for every directory and `ea_list` for every path, built from the population manifest plus `/lost+found`, each stdout and stderr kept in its own file (`debugfs/ls.txt`, `ls.stderr.txt`, `ea.txt`, `ea.stderr.txt`);
+          - an `rdump` of each top-level entry, tarred as `debugfs/contents.tar` (m8: kept exactly; the Mac derives the listing);
+        - **10, `build-record`**.
+    - **`inputs.json`** is `{version:1, inputs:[{id, file, url, sha256, sizeBytes, verification, signatureKind, signatureUrl, checksumUrl, signingKeyUrl, signingKeyFingerprint}]}` with exactly the ids `kernel`, `node`, `chromium`, `playwright`, `playwright-core`, `ubuntu-base`, `cpython`, `e2fsprogs`.
+      - **Pinned inputs** (`SHA256_PINNED`) copy the existing pins: `package.json` for node, chromium and the two Playwright tarballs, and `c969dea4…65f3` for the kernel, whose size is the reference bundle's. A size may be null beside a pinned `sha256` (S2-R77 Q5).
+      - **Signed inputs** (`PUBLISHER_SIGNED`; Ubuntu Base 24.04.3 by a signed `SHA256SUMS`, CPython 3.12.2 by a detached signature, e2fsprogs 1.47.0 by a signature over the uncompressed tar) have null `sha256` and size, a key URL and a 40-hex fingerprint. Their observed `sha256` and size are recorded in `inputs-verified.json` after verification.
+      - **`check-inputs`** refuses a null `sha256` unless the input is `PUBLISHER_SIGNED` with a fingerprint (`UNPINNED_INPUT`); any other deviation is `INPUTS_INVALID`.
+      - **The signature check** reads no gpg output. The key material is imported into a fresh home, and only the key with the pinned fingerprint is exported into the keyring `gpgv` uses (an empty export is `SIGNING_KEY_NOT_PINNED`), so a signature by any other key fails. For `CHECKSUM_FILE`, the one line naming the file is selected and checked by `sha256sum --check --strict`.
+    - **New construction subcommands:**
+      - `check-inputs INPUTS` prints the plan, one tab-separated line per input;
+      - `record-inputs INPUTS DIR OUT`;
+      - `admit-rootfs ROOTFS_TAR OUT` writes `{version:1, admitted, code, refused:[{member, code}]}`, exit 0 if admitted, else `REFUSED ROOTFS_ADMISSION`, exit 1.
+    - **The admission is unchanged** (P15). Task 18b only lets `_archive` collect: with a list it records each member refusal and goes on, then refuses with the first code. Every existing caller passes none, so the first refusal raises as before.
+    - **The build record** gains `checks.rootfsAdmission` from `checks/rootfs-admission.json`, which must be admitted with no refused member (`FACT_INVALID` otherwise).
+    - **The run directory** also holds, all recorded in `outputs` and none compared: `rootfs.tar`, `runtime/{node,chromium,playwright}.tar`, `inputs/<id>/…` (each verified input with its signature, checksum file and key), `logs/…`, `debugfs/*.stderr.txt` and `debugfs/rdump.*.txt`.
 - **Owning task:** Task 10 (samples), Task 18 (split by ruling S2-R76: 18a the fragment, initramfs, normalization, construction checks, `construct`, the build record and the comparison; 18b the recipe `build.sh`, `inputs.json` and the workflow; 18c `finalize`), Tasks 19 and 24 (the STOP constructions, A1–A3).
 
 ## S6. Boot line, appliance init, PID 1 and the bootstrap's native ports

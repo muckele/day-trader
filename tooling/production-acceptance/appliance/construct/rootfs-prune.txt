@@ -1,0 +1,2 @@
+# The path-exact prune list (ruling S2-R78): one archive member path per line, applied with tar --delete before the
+# base pass of the normalization. No patterns. Empty until an entry is certain.

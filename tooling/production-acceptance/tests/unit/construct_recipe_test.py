@@ -278,7 +278,8 @@ class RunFixture:
                                'populationManifestSHA256': hashlib.sha256(files['population-manifest.json']).hexdigest()},
             'checks/config.json': {'version': 1, 'configSHA256': hashlib.sha256(files['kernel.config']).hexdigest()},
             'checks/elf-exec.json': {'version': 1},
-            'checks/pyc.json': {'version': 1}, 'checks/ldd.json': {'version': 1}}
+            'checks/pyc.json': {'version': 1}, 'checks/ldd.json': {'version': 1},
+            'checks/rootfs-admission.json': {'version': 1, 'admitted': True, 'code': None, 'refused': []}}
         for path, text in fact.items():
             (facts / path).parent.mkdir(parents=True, exist_ok=True); (facts / path).write_text(text)
         for path, value in documents.items():
@@ -881,6 +882,492 @@ class CompareBuildsTests(unittest.TestCase):
         out = io.StringIO()
         self.assertEqual(assemble.compare_builds(run_a, run_b, out=out, err=io.StringIO()), 1)
         self.assertEqual(out.getvalue().split(), ['readback'])
+
+
+# --- Task 18b: build.sh, inputs.json and the workflow, as text (ruling S2-R76; task-18b-scope.md) -------------------
+# Nothing here runs build.sh or the workflow: both are read as text. The Python they call (check-inputs, record-inputs,
+# admit-rootfs) is run on fixtures.
+CONSTRUCT = ROOT / 'appliance/construct'
+BUILD_SH = (CONSTRUCT / 'build.sh').read_text()
+WORKFLOW_TEXT = (REPO / '.github/workflows/stage2-appliance.yml').read_text()
+INPUTS_JSON = (CONSTRUCT / 'inputs.json').read_bytes()
+PACKAGE = json.loads((ROOT / 'package.json').read_bytes())
+LOCAL_KERNEL = Path.home() / 'day-trader-references/m4-linux-aarch64-offline-repair-20261002T181543Z/linux-6.8.tar.xz'
+KERNEL_SHA = 'c969dea4e8bb6be991bbf7c010ba0e0a5643a3a8d8fb0a2aaa053406f1e965f3'
+BRANCH = 'claude/stage2-appliance-build'
+RUNNER_LABEL = 'ubuntu-24.04-arm'
+
+
+def workflow():
+    return json.loads(WORKFLOW_TEXT)
+
+
+def steps():
+    return workflow().get('jobs', {}).get('build', {}).get('steps', [])
+
+
+def uses():
+    return [step['uses'] for step in steps() if 'uses' in step]
+
+
+def step_with(prefix):
+    return next((step for step in steps() if step.get('uses', '').startswith(prefix)), {})
+
+
+def main_commands(src=BUILD_SH):
+    """The command lines of build.sh's main section, after its marker, without comments or blank lines."""
+    if '# --- main:' not in src: return []
+    section = src[src.index('# --- main:'):]
+    return [line.strip() for line in section.splitlines()[1:] if line.strip() and not line.strip().startswith('#')]
+
+
+def commands_after(src, name):
+    commands = main_commands(src)
+    return commands[commands.index(name) + 1:] if name in commands else []
+
+
+def function(name, src=BUILD_SH):
+    """The body of a top-level shell function NAME() { ... } (to the first line that is exactly "}")."""
+    if '\n' + name + '() {\n' not in src: return ''
+    start = src.index('\n' + name + '() {\n') + 1
+    return src[start:src.index('\n}\n', start) + 2]
+
+
+def marker_commands(src=BUILD_SH):
+    if '# BEGIN PRIVILEGE MARKERS\n' not in src or '# END PRIVILEGE MARKERS\n' not in src: return []
+    block = src[src.index('# BEGIN PRIVILEGE MARKERS\n'):src.index('# END PRIVILEGE MARKERS\n')]
+    return [line.strip() for line in block.splitlines()[1:] if line.strip()]
+
+
+def code(text):
+    """TEXT without its comment lines."""
+    return '\n'.join(line for line in text.splitlines() if not line.strip().startswith('#'))
+
+
+def pin(id):
+    return next((item for item in json.loads(INPUTS_JSON)['inputs'] if item['id'] == id), {}).get('sha256')
+
+
+def build_run_step():
+    return next((step['run'] for step in steps() if 'build.sh' in step.get('run', '')), '')
+
+
+class RecipeTextTests(unittest.TestCase):
+    def assertBefore(self, text, first, second):
+        """FIRST and SECOND both occur in TEXT, FIRST's first occurrence before SECOND's."""
+        self.assertIn(first, text); self.assertIn(second, text)
+        self.assertLess(text.index(first), text.index(second))
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='recipe-'); self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    # --- the brief's 18b tests ------------------------------------------------------------------------------------
+    def test_build_checks_generated_config_before_upload(self):
+        src = BUILD_SH + WORKFLOW_TEXT
+        self.assertIn('check_config', src); self.assertIn('upload', src)
+        self.assertLess(src.index('check_config'), src.index('upload'))
+        # Within build.sh: the check runs after olddefconfig and before (and after) the kernel build; in the workflow,
+        # the step that runs build.sh comes before the step that keeps the run directory.
+        body = function('build_kernel')
+        self.assertBefore(body, 'olddefconfig', 'check_config')
+        self.assertBefore(body, 'check_config', ' Image ')
+        self.assertIn('assemble check-config "$KSRC/.config" "$FRAGMENT" > "$FACTS/checks/config.json"',
+                      function('check_config'))
+        names = [step.get('uses', step.get('run', '')) for step in steps()]
+        self.assertLess(next((i for i, s in enumerate(names) if 'build.sh' in s), 99),
+                        next((i for i, s in enumerate(names) if s.startswith('actions/upload-artifact@')), -1))
+
+    def test_inputs_json_pins_match_package_json(self):
+        RT = PACKAGE['acceptanceRuntime']
+        self.assertEqual((pin('node'), pin('chromium'), pin('kernel')),
+                         (RT['node']['archiveSha256'], RT['chromium']['archiveSha256'], KERNEL_SHA))
+        self.assertEqual((pin('playwright'), pin('playwright-core')),
+                         (RT['playwright']['packageSha256'], RT['playwright']['coreSha256']))
+
+    def test_workflow_push_branch_only_pinned_label_and_sha_actions(self):
+        wf = workflow()
+        self.assertEqual(wf['on'], {'push': {'branches': [BRANCH]}})
+        self.assertTrue(all(re.fullmatch(r'[^@]+@[0-9a-f]{40}', u) for u in uses()))
+        self.assertEqual(sorted(u.split('@')[0] for u in uses()), ['actions/checkout', 'actions/upload-artifact'])
+        self.assertEqual(wf['permissions'], {'contents': 'read'})
+        self.assertEqual(wf['jobs']['build']['runs-on'], RUNNER_LABEL)
+        self.assertNotIn('secrets.', WORKFLOW_TEXT)
+        self.assertEqual(list(wf['jobs']), ['build'])
+
+    def test_build_steps_after_fetch_run_under_unshare_net(self):
+        self.assertIn('fetch_inputs', main_commands())
+        self.assertTrue(all(cmd.startswith('unshare --net') for cmd in commands_after(BUILD_SH, 'fetch_inputs')))
+        self.assertEqual([cmd.split()[5] for cmd in commands_after(BUILD_SH, 'fetch_inputs')],
+                         ['build_kernel', 'make_initramfs', 'build_python', 'build_samples', 'normalize_base',
+                          'populate', 'construct_image', 'read_back', 'write_record'])
+        self.assertEqual(main_commands()[:3], ['if [ "${1:-}" = step ]; then', 'STEP=$2; shift 2; setup "$@"; "$STEP"; exit 0',
+                                               'fi'])
+        self.assertEqual(main_commands()[3:6], ['setup "$@"', 'start', 'fetch_inputs'])
+        # Only step 1 reaches the network: curl appears in fetch() alone, called only by step 1's functions.
+        self.assertEqual([line for line in BUILD_SH.splitlines() if 'curl ' in line], [line for line in function('fetch').splitlines() if 'curl ' in line])
+        callers = {name for name in re.findall(r'^([a-z_]+)\(\) \{$', BUILD_SH, re.M) if 'fetch "' in function(name)}
+        self.assertEqual(callers, {'fetch_inputs', 'verify_signature'})
+
+    def test_population_runs_as_root_and_sets_exactly_two_markers(self):
+        self.assertEqual(marker_commands(BUILD_SH), ['chown 0:0 $POP/opt/acceptance/tests/fixtures/setuid-attempt', 'chmod 4755 $POP/opt/acceptance/tests/fixtures/setuid-attempt', 'setcap cap_net_raw+ep $POP/opt/acceptance/tests/fixtures/capability-attempt'])
+        self.assertIn('[ "$(id -u)" = 0 ] || refuse', function('setup'))
+        self.assertIn('sudo --preserve-env=SOURCE_DATE_EPOCH,REPLICA,COMMIT,ImageOS,ImageVersion,TMPDIR '
+                      'tooling/production-acceptance/appliance/construct/build.sh', build_run_step())
+        # No other setuid, setgid or capability is set anywhere.
+        outside = BUILD_SH.replace('\n'.join(['  # BEGIN PRIVILEGE MARKERS', *['  ' + c for c in marker_commands()], '  # END PRIVILEGE MARKERS']), '')
+        self.assertNotRegex(outside, r'setcap|chmod [ugoa]*\+[st]|(chmod|-m) [1-7][0-7]{3}\b')
+        # The markers come after the population's chown -R and before the mtimes are set.
+        body = function('populate')
+        self.assertBefore(body, 'chown -R 0:0 "$acc"', '# BEGIN PRIVILEGE MARKERS')
+        self.assertBefore(body, '# END PRIVILEGE MARKERS', 'touch -h -d @$SOURCE_DATE_EPOCH')
+
+    def test_two_parallel_jobs_on_one_commit(self):
+        wf = workflow()
+        self.assertEqual(wf['jobs']['build']['strategy']['matrix']['replica'], ['a', 'b']); self.assertNotIn('git commit', BUILD_SH + WORKFLOW_TEXT)
+        self.assertEqual(wf['jobs']['build']['strategy']['matrix'], {'replica': ['a', 'b']})
+        self.assertIs(wf['jobs']['build']['strategy']['fail-fast'], False)
+        # Scan X36: both jobs check out the pushed commit, and the build step refuses any other.
+        checkout = step_with('actions/checkout@')
+        self.assertEqual(checkout.get('with'), {'ref': '${{ github.sha }}', 'fetch-depth': 1, 'persist-credentials': False})
+        self.assertIn('[ "$COMMIT" = "$GITHUB_SHA" ]', build_run_step())
+        self.assertNotIn('needs', wf['jobs']['build'])
+
+    def test_epoch_constants_derived_from_commit_time(self):
+        # X34 (ruling S2-R1, upheld by S2-R77): computed in the workflow as the runner user, passed into sudo.
+        run = build_run_step()
+        self.assertIn('SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)', run)
+        self.assertBefore(run, 'SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)', 'sudo ')
+        self.assertNotIn('git log', BUILD_SH)
+        self.assertIn('BUILD_EPOCH_MS=$((SOURCE_DATE_EPOCH*1000))', BUILD_SH)
+        self.assertIn("case \"${SOURCE_DATE_EPOCH:-}\" in ''|*[!0-9]*) refuse 'SOURCE_DATE_EPOCH missing';; esac",
+                      function('setup'))
+        self.assertIn('export KBUILD_BUILD_TIMESTAMP="@$SOURCE_DATE_EPOCH" KBUILD_BUILD_USER=acceptance '
+                      'KBUILD_BUILD_HOST=acceptance', function('build_kernel'))
+        self.assertIn('printf \'{"buildEpochMs":%s,"version":1}\' "$BUILD_EPOCH_MS" > "$acc/guest/build-epoch.json"',
+                      function('populate'))
+
+    def test_pyc_checked_hash_and_mtimes_normalized(self):
+        self.assertIn('check_pyc_flags 3', BUILD_SH); self.assertIn('touch -h -d @$SOURCE_DATE_EPOCH', BUILD_SH)
+        self.assertIn('SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH make -C "$WORK/python-src/Python-3.12.2" install',
+                      function('build_python'))
+        self.assertIn('assemble check-pyc "$PY_ROOT$PY_PREFIX" > "$FACTS/checks/pyc.json"', function('check_pyc_flags'))
+        self.assertIn('find "$POP" -exec touch -h -d @$SOURCE_DATE_EPOCH {} +', function('populate'))
+
+    # --- carried items ------------------------------------------------------------------------------------------
+    def test_inputs_json_signed_inputs_are_exact_and_unsized(self):
+        """Carries C3-C5, S2-R77 Q5 and Q8: the three PUBLISHER_SIGNED inputs (an exact Ubuntu Base point release,
+        CPython 3.12.2, the e2fsprogs release the build checks against the installed one) carry a signature URL, a key
+        URL and a 40-hex fingerprint, and null sha256 and size; a pinned input may lack only its size, and the kernel
+        tarball's size is the local reference bundle's."""
+        value = json.loads(INPUTS_JSON)
+        rows = {item['id']: item for item in value['inputs']}
+        self.assertEqual(sorted(rows), sorted(assemble.INPUT_IDS))
+        for id in ('ubuntu-base', 'cpython', 'e2fsprogs'):
+            with self.subTest(input=id):
+                row = rows[id]
+                self.assertEqual((row['verification'], row['sha256'], row['sizeBytes']), ('PUBLISHER_SIGNED', None, None))
+                self.assertRegex(row['signingKeyFingerprint'], '^[0-9A-F]{40}$')
+                for key in ('url', 'signatureUrl', 'signingKeyUrl'):
+                    self.assertRegex(row[key], '^https://')
+        self.assertRegex(rows['ubuntu-base']['file'], r'^ubuntu-base-24\.04\.[0-9]+-base-arm64\.tar\.gz$')
+        self.assertEqual(rows['ubuntu-base']['signatureKind'], 'CHECKSUM_FILE')
+        self.assertEqual((rows['cpython']['file'], rows['cpython']['signatureKind']), ('Python-3.12.2.tar.xz', 'DETACHED'))
+        version = (re.search(r'^  E2FSPROGS_VERSION=([0-9.]+)$', BUILD_SH, re.M) or re.match('()', '')).group(1)
+        self.assertEqual(rows['e2fsprogs']['file'], 'e2fsprogs-%s.tar.xz' % version)
+        self.assertEqual(rows['e2fsprogs']['signatureKind'], 'DETACHED_UNCOMPRESSED')
+        for id in ('kernel', 'node', 'chromium', 'playwright', 'playwright-core'):
+            self.assertEqual(rows[id]['verification'], 'SHA256_PINNED')
+        if LOCAL_KERNEL.exists():
+            self.assertEqual(rows['kernel']['sizeBytes'], LOCAL_KERNEL.stat().st_size)
+        # build.sh refers to each input it unpacks by its committed file name; the e2fsprogs source is only fetched,
+        # verified and kept, for Task 19's transcription of the debugfs formats (ruling S2-R77 Q8).
+        for id, row in rows.items():
+            if id != 'e2fsprogs': self.assertIn('input %s %s' % (id, row['file']), BUILD_SH)
+        self.assertNotIn('input e2fsprogs', BUILD_SH)
+
+    def test_check_inputs_refuses_unpinned_inputs_before_any_download(self):
+        """Carry C6: an input whose sha256 is null is refused unless it is PUBLISHER_SIGNED with a fingerprint
+        (check-inputs, run first in step 1)."""
+        plan = assemble.input_plan(INPUTS_JSON)
+        lines = [line.split('\t') for line in plan.splitlines()]
+        self.assertEqual([line[0] for line in lines], [item['id'] for item in json.loads(INPUTS_JSON)['inputs']])
+        self.assertTrue(all(len(line) == 11 for line in lines))
+        good = json.loads(INPUTS_JSON)
+        def variant(id, **changes):
+            value = json.loads(json.dumps(good))
+            next(item for item in value['inputs'] if item['id'] == id).update(changes)
+            return json.dumps(value).encode()
+        for label, data, code in [
+                ('pinned without sha256', variant('node', sha256=None), 'UNPINNED_INPUT'),
+                ('signed without fingerprint', variant('cpython', signingKeyFingerprint=None), 'UNPINNED_INPUT'),
+                ('signed with an empty fingerprint', variant('cpython', signingKeyFingerprint=''), 'UNPINNED_INPUT'),
+                ('unknown verification', variant('node', verification='TRUST_ON_FIRST_USE'), 'INPUTS_INVALID'),
+                ('signed with a sha256', variant('cpython', sha256='a' * 64), 'INPUTS_INVALID'),
+                ('pinned with a signature', variant('node', signatureUrl='https://example.invalid/x.asc'), 'INPUTS_INVALID'),
+                ('http', variant('kernel', url='http://cdn.kernel.org/x'), 'INPUTS_INVALID'),
+                ('short fingerprint', variant('cpython', signingKeyFingerprint='A821E680E5FA6305'), 'INPUTS_INVALID'),
+                ('size of a signed input', variant('cpython', sizeBytes=1), 'INPUTS_INVALID'),
+                ('missing input', json.dumps({'version': 1, 'inputs': good['inputs'][1:]}).encode(), 'INPUTS_INVALID')]:
+            with self.subTest(case=label):
+                denied(self, code, assemble.input_plan, data)
+        self.assertIn('fetch_inputs', main_commands()); self.assertEqual(main_commands().index('fetch_inputs'), 5)
+        body = function('fetch_inputs')
+        self.assertBefore(body, 'assemble check-inputs "$HERE/inputs.json" > "$WORK/inputs.tsv"', 'fetch "$url"')
+        self.assertIn('SHA256_PINNED) [ "$sha" != - ] || refuse "UNPINNED_INPUT $id";;', body)
+
+    def test_signatures_verify_against_exactly_the_pinned_fingerprint(self):
+        """Carry C6: a signed input's signature must verify against exactly the pinned key: only the key with the
+        pinned fingerprint is exported into the keyring gpgv uses, an empty export refuses, and every signature kind
+        calls gpgv with that keyring alone."""
+        body = function('verify_signature')
+        self.assertIn('[ -n "$7" ] && [ "$7" != - ] || refuse "UNPINNED_INPUT $1"', body)
+        self.assertIn('gpg --batch --quiet --homedir "$home" --export "$7" > "$home/pinned.gpg"', body)
+        self.assertIn('[ -s "$home/pinned.gpg" ] || refuse "SIGNING_KEY_NOT_PINNED $1"', body)
+        self.assertBefore(code(body), '--export "$7"', 'gpgv')
+        gpgv = [line.strip() for line in code(body).splitlines() if 'gpgv' in line]
+        self.assertEqual(len(gpgv), 3)
+        self.assertTrue(all('gpgv --keyring "$home/pinned.gpg" ' in line and '|| refuse "SIGNATURE $1"' in line for line in gpgv))
+        self.assertNotIn('--keyring', code(body).replace('--keyring "$home/pinned.gpg"', ''))
+        self.assertIn('sha256sum --check --strict --status -) || refuse "CHECKSUM $1"', body)
+        self.assertIn('*) refuse "SIGNATURE_KIND $1";;', body)
+
+    def test_record_inputs_rechecks_the_pins_and_writes_the_verified_list(self):
+        """Step 1's last call: every pinned SHA-256 and size is checked again on the fetched bytes, and the list is the
+        build record's inputs-verified.json."""
+        value = json.loads(INPUTS_JSON)
+        directory = self.root / 'inputs'
+        for item in value['inputs']:
+            (directory / item['id']).mkdir(parents=True)
+            (directory / item['id'] / item['file']).write_bytes(b'fixture ' + item['id'].encode())
+            if item['verification'] == 'SHA256_PINNED':
+                item['sha256'] = hashlib.sha256(b'fixture ' + item['id'].encode()).hexdigest()
+                item['sizeBytes'] = None if item['id'] != 'kernel' else len(b'fixture kernel')
+        plan = json.dumps(value).encode()
+        record = json.loads(assemble.record_inputs(plan, directory))
+        self.assertEqual(assemble._verified_inputs(record), record['inputs'])
+        rows = {row['id']: row for row in record['inputs']}
+        self.assertEqual(rows['cpython']['sha256'], hashlib.sha256(b'fixture cpython').hexdigest())
+        self.assertEqual(rows['cpython']['signingKeyFingerprint'], next(i for i in value['inputs'] if i['id'] == 'cpython')['signingKeyFingerprint'])
+        self.assertEqual((rows['node']['signingKeyFingerprint'], rows['node']['sizeBytes']), (None, len(b'fixture node')))
+        (directory / 'node' / 'node-v24.21.0-linux-arm64.tar.xz').write_bytes(b'tampered')
+        denied(self, 'INPUT_MISMATCH', assemble.record_inputs, plan, directory)
+        (directory / 'node' / 'node-v24.21.0-linux-arm64.tar.xz').write_bytes(b'fixture node')
+        (directory / 'kernel' / 'linux-6.8.tar.xz').write_bytes(b'fixture kernel!')
+        denied(self, 'INPUT_MISMATCH', assemble.record_inputs, plan, directory)
+        self.assertIn('assemble record-inputs "$HERE/inputs.json" "$OUT/inputs" "$FACTS/inputs-verified.json"',
+                      function('fetch_inputs'))
+
+    def test_population_installs_every_guest_file_and_the_payload(self):
+        """Carries C12-C18: every file of guest/ (the derived set; GUEST_MODULES and storage.py, protocol.py and
+        observation.cjs among them), init.py 0755, the root's /proc, /sys, /run and /dev, the fixed empty
+        /etc/resolv.conf as a regular file, the manifest schema, helper-samples.json and the samples at their installed
+        paths, the build epoch's canonical body, and the two probe modules the guest loads by path."""
+        coverage = load('task18b_abi_coverage', 'tests/unit/abi_coverage_test.py')
+        guest = {path.name for path in (ROOT / 'guest').iterdir() if path.is_file()}
+        self.assertTrue(set(coverage.GUEST_MODULES) | {'storage.py', 'protocol.py', 'observation.cjs'} <= guest)
+        body = function('populate')
+        self.assertIn('for f in "$TP"/guest/*; do\n    [ -f "$f" ] && [ ! -L "$f" ] || refuse "PAYLOAD $f"\n'
+                      '    install -m 0644 -o 0 -g 0 "$f" "$acc/guest/"\n  done\n', body)
+        self.assertIn('chmod 0755 "$acc/guest/init.py"', body)
+        self.assertIn('install -d -m 0755 -o 0 -g 0 "$POP/proc" "$POP/sys" "$POP/run" "$POP/dev"', body)
+        self.assertIn('rm -f "$POP/etc/resolv.conf"\n  install -m 0644 -o 0 -g 0 /dev/null "$POP/etc/resolv.conf"', body)
+        self.assertIn('install -m 0644 -o 0 -g 0 "$APPLIANCE/manifest.schema.json" "$acc/appliance/manifest.schema.json"', body)
+        self.assertIn('install -m 0644 -o 0 -g 0 "$APPLIANCE/helper-samples.json" "$acc/tests/fixtures/helper-samples.json"', body)
+        self.assertIn('install -m 0755 -o 0 -g 0 "$WORK/samples"/* "$acc/tests/fixtures/"', body)
+        self.assertTrue(all(sample['installedPath'] == '/opt/acceptance/tests/fixtures/' + sample['id'] for sample in SAMPLES))
+        # The probe modules the guest loads by fixed path (topology.py, bootstrap_entry.py) are installed beside it.
+        loaded = set(re.findall(r"tests/guest/([a-z_]+\.py)", (ROOT / 'guest/topology.py').read_text() + (ROOT / 'guest/bootstrap_entry.py').read_text()))
+        self.assertEqual(loaded - {'topology_test.py'}, {'confinement_probe.py', 'probe_fixtures.py'})
+        self.assertIn('install -m 0644 -o 0 -g 0 "$TP/tests/guest/confinement_probe.py" "$TP/tests/guest/probe_fixtures.py"', body)
+        self.assertIn('install -m 0644 -o 0 -g 0 "$TP"/contracts/*.json "$acc/contracts/"', body)
+        # The build epoch's canonical body is what the guest reads.
+        epoch = 1764633600 * 1000
+        self.assertEqual(('{"buildEpochMs":%s,"version":1}' % epoch).encode(),
+                         json.dumps({'buildEpochMs': epoch, 'version': 1}, sort_keys=True, separators=(',', ':')).encode())
+
+    def test_population_root_is_created_0755_and_root_owned(self):
+        """18a re-review carry: normalization does not refuse a 0700 root, so build.sh creates it 0755, owned 0:0,
+        before extracting the base into it."""
+        body = function('normalize_base')
+        self.assertBefore(body, 'install -d -m 0755 -o 0 -g 0 "$POP"', 'tar --numeric-owner -xpf "$OUT/rootfs.tar" -C "$POP"')
+        self.assertNotIn('mkdir', BUILD_SH)
+
+    def test_helper_samples_built_static_without_stack_protector_and_checked(self):
+        """Carry C19: -static and -fno-stack-protector (nolibc's _start_c would otherwise call getrandom), the pinned
+        tree's nolibc and its make headers_install UAPI headers, the generated AArch32 sample, then check-elf-exec on
+        all 16, which writes the exceptions file the check pass reads."""
+        self.assertEqual((re.search(r"^  SAMPLE_CFLAGS='([^']*)'$", BUILD_SH, re.M) or re.match('()', '')).group(1).split()[:4],
+                         ['-static', '-nostdlib', '-ffreestanding', '-fno-stack-protector'])
+        body = function('build_samples')
+        self.assertBefore(body, 'headers_install INSTALL_HDR_PATH="$WORK/uapi"', 'gcc $SAMPLE_CFLAGS')
+        self.assertIn('gcc $SAMPLE_CFLAGS -include "$KSRC/tools/include/nolibc/nolibc.h" -I "$KSRC/tools/include/nolibc" \\\n'
+                      '             -I "$WORK/uapi/include" $defines -o "$WORK/samples/$id" "$TP/$source" -lgcc;;', body)
+        self.assertIn('appliance/make_aarch32_sample.py) python3 -I -B "$APPLIANCE/make_aarch32_sample.py" "$WORK/samples/$id";;', body)
+        self.assertIn('assemble check-elf-exec "$WORK/samples" "$FACTS/exceptions.json" > "$FACTS/checks/elf-exec.json"', body)
+        self.assertIn('--exceptions "$FACTS/exceptions.json"', function('populate'))
+        self.assertIn('printf \'%s\\n\' "$SAMPLE_CFLAGS" > "$FACTS/toolchain/sample-cflags"', function('start'))
+
+    def test_runner_tmpdir_and_runner_image_facts(self):
+        """Carry C29 and the runner-image equality: TMPDIR lies under the job's workspace (never /private/var/folders),
+        and the facts carry ImageOS, ImageVersion, /etc/os-release, gcc --version and dpkg-query -W."""
+        run = build_run_step()
+        self.assertIn('TMPDIR=$CONSTRUCT_ROOT/tmp', run)
+        self.assertEqual(workflow().get('jobs', {}).get('build', {}).get('env'), {'CONSTRUCT_ROOT': '${{ github.workspace }}/_construct'})
+        self.assertIn("case \"${TMPDIR:-}\" in /private/var/folders/*|'') refuse 'TMPDIR';; esac", function('setup'))
+        body = function('start')
+        for line in ['printf \'%s\\n\' "$ImageOS" > "$FACTS/runner/image-os"',
+                     'printf \'%s\\n\' "$ImageVersion" > "$FACTS/runner/image-version"',
+                     'cp /etc/os-release "$FACTS/runner/os-release"', 'gcc --version > "$FACTS/runner/gcc-version"',
+                     'dpkg-query -W > "$FACTS/runner/dpkg-query"']:
+            self.assertIn(line, body)
+
+    def test_build_record_facts_are_the_ones_the_writer_reads(self):
+        """Carry C11 (written): build.sh writes every fact build_record reads, checks/config.json from check-config's
+        own summary (it carries configSHA256), and the run's kernel.config, the .config M26 is compared with."""
+        root = Path(self.temp.name) / 'facts-run'; root.mkdir()
+        facts = root / 'facts-a'
+        RunFixture(root).make('a')
+        written = sorted(str(path.relative_to(facts)) for path in facts.rglob('*') if path.is_file() and 'toolchain' not in path.parts)
+        for name in written:
+            with self.subTest(fact=name):
+                self.assertIn('"$FACTS/%s"' % name, BUILD_SH)
+        self.assertIn('cp "$KSRC/.config" "$OUT/kernel.config"', function('build_kernel'))
+        self.assertIn('assemble build-record "$OUT" "$FACTS" "$OUT/build-record.json"', function('write_record'))
+        self.assertIn('debugfs -V > "$FACTS/toolchain/debugfs-V" 2>&1', function('start'))
+        self.assertIn('mke2fs -V > "$FACTS/toolchain/mke2fs-V" 2>&1', function('start'))
+
+    def test_runtime_tars_are_deterministic_and_python_uncompressed(self):
+        """Ruling S2-R77 Q1 and Q6: each installed runtime tree, and the installed Playwright packages, become a
+        sorted, uncompressed GNU tar with owner and group 0, mtimes at the epoch and member names relative to the
+        tree (bin/python3, not ./bin/python3)."""
+        body = function('runtime_tar')
+        self.assertIn("find . -mindepth 1 -printf '%P\\n' | sort", body)
+        self.assertIn('tar --create --format=gnu --no-recursion --numeric-owner --owner=0 --group=0 --mtime="@$SOURCE_DATE_EPOCH"', body)
+        self.assertNotRegex(body, r'--gzip|--xz|-z |-J |--zstd|--auto-compress')
+        populate = function('populate')
+        for tree, name in [('runtime/python', 'python'), ('runtime/node', 'node'), ('runtime/chromium', 'chromium'),
+                           ('node_modules', 'playwright')]:
+            self.assertIn('runtime_tar "$acc/%s" "$OUT/runtime/%s.tar"' % (tree, name), populate)
+        self.assertBefore(populate, 'find "$POP" -exec touch', 'runtime_tar ')
+        self.assertEqual(assemble.RUN_PYTHON, 'runtime/python.tar')
+        # bin/python3 must be a regular file (EXECUTABLE_MAPPING, the read-back): the install's link is replaced.
+        self.assertIn('cp -p "$PY_ROOT$PY_PREFIX/bin/python3.12" "$PY_ROOT$PY_PREFIX/bin/python3"', function('build_python'))
+
+    def test_playwright_is_extracted_with_no_install_scripts(self):
+        """Ruling S2-R77 Q6: the two verified npm tarballs are extracted under node_modules with their package/ prefix
+        stripped; npm (and so every install script) never runs."""
+        self.assertNotRegex(code(BUILD_SH) + WORKFLOW_TEXT, r'\bnpm\b|\bnpx\b|\byarn\b|postinstall')
+        body = function('populate')
+        self.assertIn('tar -xzf "$(input playwright playwright-1.58.2.tgz)" -C "$acc/node_modules/playwright" --strip-components=1', body)
+        self.assertIn('tar -xzf "$(input playwright-core playwright-core-1.58.2.tgz)" -C "$acc/node_modules/playwright-core" \\\n    --strip-components=1', body)
+
+    def test_debugfs_raw_outputs_kept_with_stderr_apart(self):
+        """Ruling S2-R77 Q8 and m8: the installed e2fsprogs must be the fetched source's release (else a stop); the
+        raw debugfs outputs are kept, stdout and stderr each in its own file; the listing is derived on the Mac
+        (compare-builds), never in CI."""
+        self.assertIn("case \"$(dpkg-query -W -f='${Version}' e2fsprogs)\" in \"$E2FSPROGS_VERSION\"-*) ;; *) refuse 'E2FSPROGS_VERSION';; esac",
+                      function('start'))
+        body = function('read_back')
+        for line in ['debugfs -f "$WORK/debugfs-ls.cmd" "$OUT/base" > "$OUT/debugfs/ls.txt" 2> "$OUT/debugfs/ls.stderr.txt"',
+                     'debugfs -f "$WORK/debugfs-ea.cmd" "$OUT/base" > "$OUT/debugfs/ea.txt" 2> "$OUT/debugfs/ea.stderr.txt"',
+                     '--file="$OUT/debugfs/contents.tar" .']:
+            self.assertIn(line, body)
+        self.assertEqual(tuple('debugfs/' + name for name in ('ls.txt', 'ea.txt', 'contents.tar')), assemble.RUN_DEBUGFS)
+        self.assertNotIn('debugfs-listing', BUILD_SH)
+        self.assertNotRegex(code(BUILD_SH), r'\bmount\b')
+
+    def test_readback_dumps_the_seven_installed_programs(self):
+        """Step 9 (S2-D20 B): each installed program is dumped by debugfs, with no mount, under the name
+        readback_record reads; then readback.json."""
+        body = function('read_back')
+        dumps = re.findall(r'debugfs -R "dump -p (\S+) \$OUT/readback/(\S+)" "\$OUT/base"', body)
+        self.assertEqual(dict(dumps), assemble.READBACK_NAMES)
+        self.assertIn('assemble readback "$OUT/base" "$OUT/readback"', body)
+
+    def test_ldd_transcripts_named_python3_and_the_lib_dynload_modules(self):
+        """18a re-review carry: the transcripts are named exactly python3 and each lib-dynload module's file name,
+        and check-ldd runs against the normalized root filesystem."""
+        body = function('build_python')
+        self.assertIn('ldd "$PY_ROOT$PY_PREFIX/bin/python3" > "$WORK/ldd/python3"', body)
+        self.assertIn('for module in "$PY_ROOT$PY_PREFIX"/lib/python3.12/lib-dynload/*.so; do\n'
+                      '    ldd "$module" > "$WORK/ldd/$(basename "$module")"', body)
+        self.assertIn('assemble check-ldd "$POP" "$PY_ROOT$PY_PREFIX" "$WORK/ldd"/* > "$FACTS/checks/ldd.json"',
+                      function('normalize_base'))
+
+    def test_prune_list_is_path_exact_and_admission_reports_every_refusal(self):
+        """Ruling S2-R78 (3): a committed path-exact prune list (no patterns; it starts empty) is applied before the
+        base pass; the unchanged admission's every refused member is written into the run directory before the step
+        fails."""
+        entries = [line for line in (CONSTRUCT / 'rootfs-prune.txt').read_text().splitlines()
+                   if line.strip() and not line.startswith('#')]
+        self.assertEqual(entries, [])
+        self.assertFalse(any(ch in line for line in entries for ch in '*?[]'))
+        body = function('normalize_base')
+        self.assertIn('tar --delete -f "$WORK/ubuntu-base.tar" -- "$member"', body)
+        self.assertBefore(body, 'tar --delete', 'normalize_rootfs.py" normalize')
+        self.assertIn('if ! assemble admit-rootfs "$OUT/rootfs.tar" "$FACTS/checks/rootfs-admission.json"; then\n'
+                      '    cp "$FACTS/checks/rootfs-admission.json" "$OUT/rootfs-admission.json"', body)
+        upload = step_with('actions/upload-artifact@')
+        self.assertEqual(upload.get('if'), '${{ always() }}')
+        self.assertEqual(upload.get('with', {}).get('path'), '${{ env.CONSTRUCT_ROOT }}/run-${{ matrix.replica }}')
+        self.assertEqual(upload.get('with', {}).get('name'), 'run-${{ matrix.replica }}')
+
+    def test_admit_rootfs_reports_every_refused_member(self):
+        """admit-rootfs runs assemble.py's own rootfs admission (_archive), collecting every member refusal instead of
+        stopping at the first; an admitted archive is admitted by the strict admission too."""
+        def tar(entries):
+            sink = io.BytesIO()
+            with tarfile.open(fileobj=sink, mode='w', format=tarfile.GNU_FORMAT) as archive:
+                for name, kind, mode, target in entries:
+                    info = tarfile.TarInfo(name); info.mode = mode; info.linkname = target
+                    info.type = {'dir': tarfile.DIRTYPE, 'file': tarfile.REGTYPE, 'sym': tarfile.SYMTYPE}[kind]
+                    archive.addfile(info, io.BytesIO(b'') if kind == 'file' else None)
+            path = self.root / ('t%d.tar' % len(list(self.root.iterdir())))
+            path.write_bytes(sink.getvalue())
+            return path
+        bad = tar([('etc', 'dir', 0o755, ''), ('etc/mtab', 'sym', 0o777, '../proc/self/mounts'),
+                   ('root', 'dir', 0o700, ''), ('root/.bashrc', 'file', 0o644, ''), ('root/.profile', 'file', 0o644, ''),
+                   ('usr', 'dir', 0o755, ''), ('usr/bin', 'dir', 0o755, ''), ('usr/bin/passwd', 'file', 0o4755, '')])
+        refused = []
+        with self.assertRaises(ApplianceError): assemble._archive(bad, 'rootfs', refused=refused)
+        self.assertEqual(refused, [('root/.bashrc', 'UNAUTHORIZED_INPUT'), ('root/.profile', 'UNAUTHORIZED_INPUT'),
+                                   ('usr/bin/passwd', 'ARCHIVE_UNSAFE'), ('etc/mtab', 'ARCHIVE_UNSAFE')])
+        with self.assertRaises(ApplianceError) as strict: assemble._archive(bad, 'rootfs')
+        self.assertEqual(strict.exception.code, 'UNAUTHORIZED_INPUT')
+        out = self.root / 'admission.json'
+        self.assertEqual(assemble.construction_cli(['admit-rootfs', str(bad), str(out)], out=io.StringIO(), err=io.StringIO()), 1)
+        self.assertEqual(json.loads(out.read_bytes()), {'version': 1, 'admitted': False, 'code': 'UNAUTHORIZED_INPUT', 'refused': [
+            {'member': 'root/.bashrc', 'code': 'UNAUTHORIZED_INPUT'}, {'member': 'root/.profile', 'code': 'UNAUTHORIZED_INPUT'},
+            {'member': 'usr/bin/passwd', 'code': 'ARCHIVE_UNSAFE'}, {'member': 'etc/mtab', 'code': 'ARCHIVE_UNSAFE'}]})
+        good = tar([('etc', 'dir', 0o755, ''), ('etc/os-release', 'file', 0o644, ''), ('bin', 'sym', 0o777, 'etc')])
+        out = self.root / 'admitted.json'
+        self.assertEqual(assemble.construction_cli(['admit-rootfs', str(good), str(out)], out=io.StringIO(), err=io.StringIO()), 0)
+        self.assertEqual(json.loads(out.read_bytes()), {'version': 1, 'admitted': True, 'code': None, 'refused': []})
+        assemble._archive(good, 'rootfs')
+
+    def test_build_record_keeps_the_rootfs_admission(self):
+        """The admission's result is a build-record check; a record whose admission did not admit is refused."""
+        root = Path(self.temp.name) / 'admission-run'; root.mkdir()
+        run = RunFixture(root).make('a')
+        record = assemble.read_build_record((run / 'build-record.json').read_bytes())
+        self.assertEqual(record['checks']['rootfsAdmission'], {'version': 1, 'admitted': True, 'code': None, 'refused': []})
+        facts = root / 'facts-a'
+        (facts / 'checks/rootfs-admission.json').write_text(json.dumps(
+            {'version': 1, 'admitted': False, 'code': 'UNAUTHORIZED_INPUT', 'refused': [{'member': 'root/.bashrc', 'code': 'UNAUTHORIZED_INPUT'}]}))
+        (run / 'build-record.json').unlink()
+        denied(self, 'FACT_INVALID', assemble.build_record, run, facts)
+
+    def test_workflow_installs_named_build_tools_and_keeps_the_run_directory(self):
+        """The tools come from the runner's apt archive by name (each version recorded by dpkg-query -W and compared
+        across replicas); the run directory is kept even when a step fails, so a refusal's report reaches the Mac."""
+        names = [line for line in (CONSTRUCT / 'apt-packages.txt').read_text().splitlines() if line and not line.startswith('#')]
+        self.assertTrue({'e2fsprogs', 'libcap2-bin', 'gnupg', 'libffi-dev', 'zlib1g-dev', 'unzip', 'bison', 'flex', 'bc'} <= set(names))
+        self.assertTrue(all(re.fullmatch(r'[a-z0-9][a-z0-9.+-]*', name) for name in names))
+        install = next((step['run'] for step in steps() if 'apt-get install' in step.get('run', '')), '')
+        self.assertIn('appliance/construct/apt-packages.txt', install)
+        self.assertLess(next((i for i, s in enumerate(steps()) if 'apt-get install' in s.get('run', '')), 99),
+                        next((i for i, s in enumerate(steps()) if 'build.sh' in s.get('run', '')), -1))
 
 
 if __name__ == '__main__':

@@ -261,40 +261,47 @@ def _reject_known_secret(stream, max_bytes):
         tail = window[-128:]
 
 
-def _archive(path, id):
+def _archive(path, id, refused=None):
+    """Bounded archive admission. With REFUSED None (every existing caller) the first refusal raises, as always. With
+    REFUSED a list (Stage 2 Task 18b, ruling S2-R78 (3); admit-rootfs), each member refusal is appended as (member,
+    code) and the walk goes on, so every refused member is reported; the archive is then refused with the first code.
+    The checks and their order are the same in both modes. Limits on the whole archive (member count, expanded size,
+    its bytes changing) and an unreadable archive refuse at once in both."""
+    def refuse(code, name):
+        if refused is None: _fail(code)
+        refused.append((name, code))
     source, before = _open_checked(path, 'UNAUTHORIZED_INPUT')
     entries = {}; total = 0
     try:
         with source, tarfile.open(fileobj=source,mode='r:*') as tf:
             for member in tf:
-                name = _member_name(member.name)
-                if len(entries) >= MAX_ARCHIVE_MEMBERS or name in entries: _fail('ARCHIVE_UNSAFE')
+                try: name = _member_name(member.name)
+                except ApplianceError as error:
+                    refuse(error.code, ascii(member.name)[1:-1]); continue
+                if len(entries) >= MAX_ARCHIVE_MEMBERS: _fail('ARCHIVE_UNSAFE')
+                if name in entries:
+                    refuse('ARCHIVE_UNSAFE', name); continue
                 total += member.size
-                if total > MAX_EXPANDED_BYTES or member.size < 0 or member.mode & 0o7000: _fail('ARCHIVE_UNSAFE')
-                if not (member.isfile() or member.isdir() or member.issym() or member.islnk()): _fail('ARCHIVE_UNSAFE')
-                if member.isfile() and member.mode & 0o022: _fail('ARCHIVE_UNSAFE')
-                lowered = name.lower(); pieces = lowered.split('/')
-                if any(p in {'.env','.aws','.ssh','id_rsa','id_ed25519','cookies.json','storagestate.json','credentials.json','credentials','secrets'} for p in pieces):
-                    _fail('SECRET_MATERIAL')
-                if id == 'rootfs' and (name == 'opt/acceptance' or name.startswith('opt/acceptance/') or (pieces[0] in ['root','home'] and not member.isdir())):
-                    _fail('UNAUTHORIZED_INPUT')
-                if member.isfile():
-                    # Reject recognizable private-key material, without treating
-                    # public CA certificates as secrets or exporting any bytes.
-                    stream = tf.extractfile(member)
-                    if stream is None: _fail('ARCHIVE_UNSAFE')
-                    with stream: _reject_known_secret(stream, member.size)
-                target = _link_target(name,member.linkname,member.islnk()) if member.issym() or member.islnk() else None
+                if total > MAX_EXPANDED_BYTES: _fail('ARCHIVE_UNSAFE')
+                code = _member_refusal(tf, member, name, id)
+                target = None
+                if code is None and (member.issym() or member.islnk()):
+                    try: target = _link_target(name,member.linkname,member.islnk())
+                    except ApplianceError as error: code = error.code
+                if code is not None: refuse(code, name)
                 entries[name] = (member, target)
             for name,(member,target) in entries.items():
+                code = None
                 for parent in PurePosixPath(name).parents:
-                    if str(parent) in entries and not entries[str(parent)][0].isdir(): _fail('ARCHIVE_UNSAFE')
+                    if str(parent) in entries and not entries[str(parent)][0].isdir(): code = 'ARCHIVE_UNSAFE'; break
                 seen = set(); cursor = name
-                while entries[cursor][1] is not None:
-                    if cursor in seen or len(seen)>32: _fail('ARCHIVE_UNSAFE')
+                while code is None and entries[cursor][1] is not None:
+                    if cursor in seen or len(seen)>32: code = 'ARCHIVE_UNSAFE'; break
                     seen.add(cursor); cursor=entries[cursor][1]
-                    if cursor not in entries: _fail('ARCHIVE_UNSAFE')
-                if member.islnk() and not entries[cursor][0].isfile(): _fail('ARCHIVE_UNSAFE')
+                    if cursor not in entries: code = 'ARCHIVE_UNSAFE'
+                if code is None and member.islnk() and not entries[cursor][0].isfile(): code = 'ARCHIVE_UNSAFE'
+                if code is not None: refuse(code, name)
+            if refused: _fail(refused[0][1])
             if id in REQUIRED_FILES:
                 member = entries.get(REQUIRED_FILES[id],(None,None))[0]
                 if member is None or not member.isfile() or not member.mode & 0o111: _fail('MISSING_RUNTIME')
@@ -302,6 +309,26 @@ def _archive(path, id):
     except ApplianceError: raise
     except (tarfile.TarError,OSError,ValueError): _fail('ARCHIVE_UNSAFE')
 
+
+def _member_refusal(tf, member, name, id):
+    """The first per-member refusal code of _archive's checks, in their original order, or None."""
+    if member.size < 0 or member.mode & 0o7000: return 'ARCHIVE_UNSAFE'
+    if not (member.isfile() or member.isdir() or member.issym() or member.islnk()): return 'ARCHIVE_UNSAFE'
+    if member.isfile() and member.mode & 0o022: return 'ARCHIVE_UNSAFE'
+    lowered = name.lower(); pieces = lowered.split('/')
+    if any(p in {'.env','.aws','.ssh','id_rsa','id_ed25519','cookies.json','storagestate.json','credentials.json','credentials','secrets'} for p in pieces):
+        return 'SECRET_MATERIAL'
+    if id == 'rootfs' and (name == 'opt/acceptance' or name.startswith('opt/acceptance/') or (pieces[0] in ['root','home'] and not member.isdir())):
+        return 'UNAUTHORIZED_INPUT'
+    if member.isfile():
+        # Reject recognizable private-key material, without treating
+        # public CA certificates as secrets or exporting any bytes.
+        stream = tf.extractfile(member)
+        if stream is None: return 'ARCHIVE_UNSAFE'
+        try:
+            with stream: _reject_known_secret(stream, member.size)
+        except ApplianceError as error: return error.code
+    return None
 
 def _kernel(path):
     source, _ = _open_checked(path,'UNAUTHORIZED_INPUT')
@@ -858,6 +885,97 @@ def _file_sha(path):
     return digest.hexdigest(),size
 
 
+# Stage 2 Task 18b (contract S5): the construction inputs. appliance/construct/inputs.json is
+# {version:1, inputs:[{id, file, url, sha256, sizeBytes, verification, signatureKind, signatureUrl, checksumUrl,
+# signingKeyUrl, signingKeyFingerprint}]}: exactly INPUT_IDS, each fetched over https into OUT/inputs/<id>/<file>.
+INPUT_IDS = ('kernel','node','chromium','playwright','playwright-core','ubuntu-base','cpython','e2fsprogs')
+_INPUT_FIELDS = ('id','file','url','sha256','sizeBytes','verification','signatureKind','signatureUrl','checksumUrl',
+                 'signingKeyUrl','signingKeyFingerprint')
+_SIGNATURE_KINDS = ('DETACHED','DETACHED_UNCOMPRESSED','CHECKSUM_FILE')
+_HTTPS = re.compile('https://[!-~]{1,2000}')
+_INPUT_FILE = re.compile('[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
+
+
+def read_inputs(data) -> list:
+    """The checked inputs plan. An input whose sha256 is null is refused unless it is PUBLISHER_SIGNED with a
+    non-empty fingerprint (UNPINNED_INPUT, carry C6); a PUBLISHER_SIGNED input has null sha256 and sizeBytes (both
+    recorded after the signature verifies), a signature kind, signature and key URLs (a checksum-file URL exactly for
+    CHECKSUM_FILE) and a 40-hex fingerprint; a SHA256_PINNED input has a sha256, an optional size (ruling S2-R77 Q5)
+    and no signature field. Anything else is INPUTS_INVALID."""
+    value=_strict_json(data,'INPUTS_INVALID',1<<20)
+    try:
+        items=value['inputs']
+        if set(value)!={'version','inputs'} or value['version']!=1 or type(items) is not list: raise ValueError
+        if [item['id'] for item in items]!=list(INPUT_IDS) or any(set(item)!=set(_INPUT_FIELDS) for item in items):
+            raise ValueError
+        for item in items:
+            if (type(item['file']) is not str or not _INPUT_FILE.fullmatch(item['file'])
+                    or type(item['url']) is not str or not _HTTPS.fullmatch(item['url'])
+                    or item['verification'] not in ('SHA256_PINNED','PUBLISHER_SIGNED')): raise ValueError
+            signed=item['verification']=='PUBLISHER_SIGNED'
+            if item['sha256'] is None and not (signed and type(item['signingKeyFingerprint']) is str
+                                               and item['signingKeyFingerprint']): _fail('UNPINNED_INPUT')
+            if signed:
+                if (item['sha256'] is not None or item['sizeBytes'] is not None
+                        or item['signatureKind'] not in _SIGNATURE_KINDS
+                        or not _FINGERPRINT.fullmatch(item['signingKeyFingerprint'])
+                        or any(type(item[key]) is not str or not _HTTPS.fullmatch(item[key])
+                               for key in ('signatureUrl','signingKeyUrl'))
+                        or (item['signatureKind']=='CHECKSUM_FILE')!=(item['checksumUrl'] is not None)
+                        or (item['checksumUrl'] is not None and (type(item['checksumUrl']) is not str
+                                                                 or not _HTTPS.fullmatch(item['checksumUrl'])))):
+                    raise ValueError
+            elif (type(item['sha256']) is not str or not _HEX64.fullmatch(item['sha256'])
+                    or not (item['sizeBytes'] is None or (type(item['sizeBytes']) is int and item['sizeBytes']>0))
+                    or any(item[key] is not None for key in ('signatureKind','signatureUrl','checksumUrl',
+                                                             'signingKeyUrl','signingKeyFingerprint'))):
+                raise ValueError
+        return items
+    except ApplianceError: raise
+    except (ValueError,TypeError,KeyError,AttributeError): _fail('INPUTS_INVALID')
+
+
+def input_plan(data) -> str:
+    """check-inputs: one tab-separated line per input for build.sh's fetch loop (id, file, url, sha256, sizeBytes,
+    verification, signatureKind, signatureUrl, checksumUrl, signingKeyUrl, signingKeyFingerprint; "-" for null)."""
+    return ''.join('\t'.join('-' if item[key] is None else str(item[key]) for key in _INPUT_FIELDS)+'\n'
+                   for item in read_inputs(data))
+
+
+def record_inputs(data, directory) -> bytes:
+    """record-inputs: the verified-inputs fact (build record inputs). Every fetched file DIRECTORY/<id>/<file> is
+    hashed; a pinned input's SHA-256, and its size when pinned, must match (INPUT_MISMATCH). A PUBLISHER_SIGNED input's
+    observed SHA-256 and size are recorded with its fingerprint (build.sh has already verified its signature)."""
+    rows=[]
+    for item in read_inputs(data):
+        path=Path(directory)/item['id']/item['file']
+        try:
+            if not stat.S_ISREG(os.lstat(path).st_mode): _fail('INPUT_MISMATCH')
+            sha,size=_file_sha(path)
+        except OSError: _fail('INPUT_MISMATCH')
+        if item['verification']=='SHA256_PINNED' and (sha!=item['sha256'] or
+                                                      (item['sizeBytes'] is not None and size!=item['sizeBytes'])):
+            _fail('INPUT_MISMATCH')
+        rows.append({'id':item['id'],'url':item['url'],'sha256':sha,'sizeBytes':size,'verification':item['verification'],
+                     'signingKeyFingerprint':item['signingKeyFingerprint']})
+    value={'version':1,'inputs':rows}
+    _verified_inputs(value)
+    return _sidecar(value)
+
+
+def rootfs_admission(path) -> dict:
+    """admit-rootfs: {version:1, admitted, code, refused:[{member, code}]} from assemble.py's own rootfs admission,
+    every member refusal collected (ruling S2-R78 (3)); admitted only if the strict admission admits it too."""
+    refused=[]
+    try:
+        _archive(path,'rootfs',refused=refused)
+        _archive(path,'rootfs')
+        code=None
+    except ApplianceError as error: code=error.code
+    return {'version':1,'admitted':code is None,'code':code,
+            'refused':[{'member':member,'code':reason} for member,reason in refused]}
+
+
 def construct_argv(tool, population, base):
     """The fixed mke2fs argv of assemble(), extended only by MKE2FS_EXTENSION (fixed UUID, root_owner=0:0, fixed hash
     seed); the fixed time is E2FSPROGS_FAKE_TIME in construct_environment."""
@@ -1035,6 +1153,9 @@ def build_record(run, facts) -> bytes:
     config_check=document('checks/config.json')
     if type(config_check) is not dict or config_check.get('configSHA256')!=outputs[RUN_CONFIG]['sha256']:
         _fail('FACT_INVALID')
+    admission=document('checks/rootfs-admission.json')
+    if type(admission) is not dict or admission.get('admitted') is not True or admission.get('refused')!=[]:
+        _fail('FACT_INVALID')
     construct_record=document('construct.json')
     if (type(construct_record) is not dict or construct_record.get('base')!=outputs[RUN_BASE]
             or construct_record.get('populationManifestSHA256')!=outputs[RUN_POPULATION]['sha256']): _fail('FACT_INVALID')
@@ -1050,7 +1171,7 @@ def build_record(run, facts) -> bytes:
             'normalize':{'base':document('normalize-base.json'),'check':document('normalize-check.json')},
             'construct':construct_record,
             'checks':{'config':config_check,'elfExec':document('checks/elf-exec.json'),
-                      'pyc':document('checks/pyc.json'),'ldd':document('checks/ldd.json')},
+                      'pyc':document('checks/pyc.json'),'ldd':document('checks/ldd.json'),'rootfsAdmission':admission},
             'kernelConfig':{'sha256':outputs[RUN_CONFIG]['sha256'],'sizeBytes':outputs[RUN_CONFIG]['sizeBytes'],
                             'text':config_text},
             'pythonConfigure':_text_fact(facts/'python-configure'),'toolchain':toolchain,'outputs':outputs}
@@ -1176,7 +1297,7 @@ def compare_builds(run_a, run_b, *, out=None, err=None) -> int:
 
 def _usage(err):
     print('usage: assemble.py construct|readback|build-record|compare-builds|check-config|check-elf-exec|check-pyc|'
-          'check-ldd|debugfs-listing ...',file=err)
+          'check-ldd|debugfs-listing|check-inputs|record-inputs|admit-rootfs ...',file=err)
     return 78
 
 
@@ -1197,7 +1318,16 @@ def construction_cli(argv, *, out=None, err=None, platform=None, euid=None):
             print('compare-builds',file=out); return 1
     checks=_construct_checks()
     try:
-        if command=='check-config' and len(args)==2:
+        if command=='check-inputs' and len(args)==1:
+            out.write(input_plan(Path(args[0]).read_bytes())); return 0
+        if command=='admit-rootfs' and len(args)==2:
+            report=rootfs_admission(args[0]); _write_new(args[1],_sidecar(report))
+            if not report['admitted']: _fail('ROOTFS_ADMISSION')
+            summary={'version':1,'admitted':True}
+        elif command=='record-inputs' and len(args)==3:
+            data=record_inputs(Path(args[0]).read_bytes(),args[1]); _write_new(args[2],data)
+            summary={'version':1,'inputsVerifiedSHA256':_sha(data)}
+        elif command=='check-config' and len(args)==2:
             summary=checks.check_config(Path(args[0]).read_bytes(),Path(args[1]).read_bytes())
         elif command=='check-elf-exec' and len(args)==2:
             digests=checks.check_elf_exec(args[0])

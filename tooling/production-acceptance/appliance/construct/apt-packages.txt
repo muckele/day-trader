@@ -1,0 +1,15 @@
+# The build tools the workflow installs from the runner's apt archive, by name (no versions: noble-updates retires a
+# superseded version, so a pinned one could vanish). Every installed version is recorded (dpkg-query -W, in the build
+# record) and the two replicas' must be equal; the A2 request lists each version for the owner's approval.
+bc
+bison
+build-essential
+curl
+e2fsprogs
+flex
+gnupg
+libcap2-bin
+libffi-dev
+unzip
+xz-utils
+zlib1g-dev

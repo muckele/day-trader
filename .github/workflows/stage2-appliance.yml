@@ -1,0 +1,57 @@
+{
+  "name": "stage2-appliance",
+  "on": {
+    "push": {
+      "branches": ["claude/stage2-appliance-build"]
+    }
+  },
+  "permissions": {
+    "contents": "read"
+  },
+  "jobs": {
+    "build": {
+      "name": "construct (replica ${{ matrix.replica }})",
+      "runs-on": "ubuntu-24.04-arm",
+      "timeout-minutes": 300,
+      "strategy": {
+        "fail-fast": false,
+        "matrix": {
+          "replica": ["a", "b"]
+        }
+      },
+      "env": {
+        "CONSTRUCT_ROOT": "${{ github.workspace }}/_construct"
+      },
+      "steps": [
+        {
+          "name": "Check out the pushed commit",
+          "uses": "actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8",
+          "with": {
+            "ref": "${{ github.sha }}",
+            "fetch-depth": 1,
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Install the build tools",
+          "run": "set -eu\nsudo apt-get update\nsudo apt-get install -y --no-install-recommends $(grep -v '^#' tooling/production-acceptance/appliance/construct/apt-packages.txt)\n"
+        },
+        {
+          "name": "Construct the appliance",
+          "run": "set -eu\nSOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)\nCOMMIT=$(git rev-parse HEAD)\n[ \"$COMMIT\" = \"$GITHUB_SHA\" ]\nREPLICA=${{ matrix.replica }}\nTMPDIR=$CONSTRUCT_ROOT/tmp\nmkdir -p \"$TMPDIR\"\nexport SOURCE_DATE_EPOCH COMMIT REPLICA TMPDIR\nsudo --preserve-env=SOURCE_DATE_EPOCH,REPLICA,COMMIT,ImageOS,ImageVersion,TMPDIR tooling/production-acceptance/appliance/construct/build.sh \"$CONSTRUCT_ROOT/run-$REPLICA\" \"$CONSTRUCT_ROOT/work\"\n"
+        },
+        {
+          "name": "Keep the run directory",
+          "if": "${{ always() }}",
+          "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+          "with": {
+            "name": "run-${{ matrix.replica }}",
+            "path": "${{ env.CONSTRUCT_ROOT }}/run-${{ matrix.replica }}",
+            "if-no-files-found": "error",
+            "retention-days": 30
+          }
+        }
+      ]
+    }
+  }
+}
