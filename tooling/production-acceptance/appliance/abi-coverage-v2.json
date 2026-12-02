@@ -662,6 +662,20 @@
     },
     {
       "conditions": [
+        "#ifndef _UAPI_LINUX_CAPABILITY_H"
+      ],
+      "declaration": "#define CAP_NET_RAW          13",
+      "firstLine": 210,
+      "id": "CAP_NET_RAW",
+      "lastLine": 210,
+      "memberPath": "linux-6.8/include/uapi/linux/capability.h",
+      "memberSHA256": "ee832adca0d6db0866ddbf1dd3426c5a0df63901bf255bde77e4d8305cf5b5e0",
+      "signed": true,
+      "value": 13,
+      "width": 32
+    },
+    {
+      "conditions": [
         "#ifndef _UAPI_LINUX_TIME_H"
       ],
       "declaration": "#define CLOCK_REALTIME\t\t\t0",
@@ -872,6 +886,34 @@
     },
     {
       "conditions": [
+        "#ifndef _UAPI_LINUX_ELF_H"
+      ],
+      "declaration": "#define\tELFCLASS64\t2",
+      "firstLine": 353,
+      "id": "ELFCLASS64",
+      "lastLine": 353,
+      "memberPath": "linux-6.8/include/uapi/linux/elf.h",
+      "memberSHA256": "314583fc5a9c1f9a4459fb327508c791ca06d76d0fd8bed07118e48f78ae18a0",
+      "signed": true,
+      "value": 2,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_ELF_H"
+      ],
+      "declaration": "#define ELFDATA2LSB\t1",
+      "firstLine": 357,
+      "id": "ELFDATA2LSB",
+      "lastLine": 357,
+      "memberPath": "linux-6.8/include/uapi/linux/elf.h",
+      "memberSHA256": "314583fc5a9c1f9a4459fb327508c791ca06d76d0fd8bed07118e48f78ae18a0",
+      "signed": true,
+      "value": 1,
+      "width": 32
+    },
+    {
+      "conditions": [
         "#ifndef _LINUX_ELF_EM_H"
       ],
       "declaration": "#define EM_AARCH64\t183\t/* ARM 64 bit */",
@@ -966,6 +1008,20 @@
       "memberSHA256": "2c148e92b8318deeb767fabd60822113e575ee664ff09a1873aed8f7a495793c",
       "signed": true,
       "value": 1,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_ELF_H"
+      ],
+      "declaration": "#define ET_EXEC   2",
+      "firstLine": 72,
+      "id": "ET_EXEC",
+      "lastLine": 72,
+      "memberPath": "linux-6.8/include/uapi/linux/elf.h",
+      "memberSHA256": "314583fc5a9c1f9a4459fb327508c791ca06d76d0fd8bed07118e48f78ae18a0",
+      "signed": true,
+      "value": 2,
       "width": 32
     },
     {
@@ -2751,6 +2807,48 @@
       "memberSHA256": "867644cd4a20815b7d8be14902b594bb6e30a81ea159aa5c67f24212c92cbab6",
       "signed": false,
       "value": 21516,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_CAPABILITY_H"
+      ],
+      "declaration": "#define VFS_CAP_FLAGS_EFFECTIVE\t0x000001",
+      "firstLine": 55,
+      "id": "VFS_CAP_FLAGS_EFFECTIVE",
+      "lastLine": 55,
+      "memberPath": "linux-6.8/include/uapi/linux/capability.h",
+      "memberSHA256": "ee832adca0d6db0866ddbf1dd3426c5a0df63901bf255bde77e4d8305cf5b5e0",
+      "signed": true,
+      "value": 1,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_CAPABILITY_H"
+      ],
+      "declaration": "#define VFS_CAP_REVISION_2\t0x02000000",
+      "firstLine": 61,
+      "id": "VFS_CAP_REVISION_2",
+      "lastLine": 61,
+      "memberPath": "linux-6.8/include/uapi/linux/capability.h",
+      "memberSHA256": "ee832adca0d6db0866ddbf1dd3426c5a0df63901bf255bde77e4d8305cf5b5e0",
+      "signed": true,
+      "value": 33554432,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_CAPABILITY_H"
+      ],
+      "declaration": "#define VFS_CAP_U32_2           2",
+      "firstLine": 62,
+      "id": "VFS_CAP_U32_2",
+      "lastLine": 62,
+      "memberPath": "linux-6.8/include/uapi/linux/capability.h",
+      "memberSHA256": "ee832adca0d6db0866ddbf1dd3426c5a0df63901bf255bde77e4d8305cf5b5e0",
+      "signed": true,
+      "value": 2,
       "width": 32
     },
     {

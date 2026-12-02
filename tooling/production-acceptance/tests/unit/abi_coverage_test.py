@@ -30,7 +30,7 @@ ARCHIVE = Path('/Users/Matt/day-trader-references/m4-linux-aarch64-offline-repai
 ARCHIVE_SHA = 'c969dea4e8bb6be991bbf7c010ba0e0a5643a3a8d8fb0a2aaa053406f1e965f3'
 INVENTORY = ROOT / 'appliance/abi-inventory.json'
 COVERAGE_V2 = ROOT / 'appliance/abi-coverage-v2.json'
-COVERAGE_V2_SHA = 'bf3438572a2cdc8ebbd6aa12001f1133c422f783c3fb4f5992d10d0362af8a26'
+COVERAGE_V2_SHA = '87e3de7556f04623d785ca22b840aeffdde5692fd49361a72e6bb233cf888de6'
 EVENT_REFERENCE = ROOT / 'appliance/bootstrap-event-reference.json'
 EVENT_REFERENCE_SHA = 'a2e1be5762976e07f270c6646ce5e4d94c48efcc2c78dacaf29ed3e32471be7d'
 # Stage 2 Task 2: the event reference v2 (contract S3), one of its five digest pins.
@@ -204,6 +204,21 @@ class DeriverTests(unittest.TestCase):
         self.assertEqual(out['records'][0]['value'], 1)
 
 
+# Stage 2 Task 18a (ruling S2-R79): the oracle ids that are not coverage v2 records. They are construction values the
+# deriver cannot derive: a string (ELFMAG), a sizeof expression (XATTR_CAPS_SZ_2), a function-like macro (CAP_TO_MASK),
+# the cpio writer's sprintf arguments and alignments, and CPython's .pyc header. Every one is bound by
+# ConstructionLiteralTests.test_construction_literals_match_the_oracles.
+CONSTRUCTION_ONLY_ORACLE_IDS = frozenset((
+    'ELFMAG', 'XATTR_CAPS_SZ_2', 'CAP_TO_MASK(CAP_NET_RAW)',
+    'CPIO_TRAILER_INO', 'CPIO_TRAILER_MODE', 'CPIO_TRAILER_UID', 'CPIO_TRAILER_GID', 'CPIO_TRAILER_NLINK',
+    'CPIO_TRAILER_MTIME', 'CPIO_TRAILER_FILESIZE', 'CPIO_TRAILER_MAJOR', 'CPIO_TRAILER_MINOR', 'CPIO_TRAILER_RMAJOR',
+    'CPIO_TRAILER_RMINOR', 'CPIO_TRAILER_NAMESIZE', 'CPIO_TRAILER_CHKSUM', 'CPIO_NAME_ALIGN', 'CPIO_TRAILER_BLOCK',
+    'PYC_HEADER_BYTES', 'PYC_FLAGS_OFFSET', 'PYC_CHECKED_HASH_FLAGS'))
+# The seven Task 18a construction defines that are coverage v2 records (ruling S2-R79), each also bound there.
+CONSTRUCTION_COVERAGE_IDS = frozenset(('ELFCLASS64', 'ELFDATA2LSB', 'ET_EXEC', 'VFS_CAP_REVISION_2',
+                                       'VFS_CAP_FLAGS_EFFECTIVE', 'VFS_CAP_U32_2', 'CAP_NET_RAW'))
+
+
 class CoverageTests(unittest.TestCase):
     """The committed coverage v2 is a new derivation from the retained archive; it never claims to be the lost file."""
 
@@ -219,8 +234,14 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(derived['sourceArchiveSHA256'], ARCHIVE_SHA)
 
     def test_coverage_values_match_independent_oracles(self):
+        """Exact over two named sets (ruling S2-R79): the oracle ids are the coverage v2 ids, with equal values, plus
+        exactly CONSTRUCTION_ONLY_ORACLE_IDS, which are never coverage records and are each bound by
+        ConstructionLiteralTests.test_construction_literals_match_the_oracles."""
         oracles = load_oracles()
-        self.assertEqual({r['id']: r['value'] for r in self.committed()['records']}, oracles)
+        coverage = {r['id']: r['value'] for r in self.committed()['records']}
+        self.assertEqual(coverage, {k: v for k, v in oracles.items() if k not in CONSTRUCTION_ONLY_ORACLE_IDS})
+        self.assertEqual(CONSTRUCTION_ONLY_ORACLE_IDS - set(oracles), set())
+        self.assertEqual(CONSTRUCTION_ONLY_ORACLE_IDS & set(coverage), set())
 
     def test_coverage_supersedes_lost_coverage_without_claiming_it(self):
         self.assertEqual(self.committed()['supersedesLostCoverageSHA256'], LOST)
@@ -4136,6 +4157,216 @@ class CodeBindingTests(unittest.TestCase):
                          for qual, node in self.scoped[MEASURE_FILE] if isinstance(node, ast.Call)
                          and isinstance(node.func, (ast.Attribute, ast.Name))})
         self.assertEqual([name for name in called if name in MEASURE_FORBIDDEN_CALLS], [])
+
+
+
+
+# --- Stage 2 Task 18a: the construction recipe's literals (contract S5; ruling S2-R77 Q8) ------------------------------
+# appliance/make_initramfs.py holds only these constants (the cpio newc trailer of linux-6.8/usr/gen_init_cpio.c, its
+# layout transcribed independently in task-18a-format-transcriber-report.md §3).
+INITRAMFS_PATH = ROOT / 'appliance/make_initramfs.py'
+INITRAMFS_LITERALS = {
+    '_MAGIC': (b'070701', 'linux-6.8/usr/gen_init_cpio.c:85 the newc magic without checksums, which '
+                          'init/initramfs.c:277-281 accepts'),
+    '_FIELD': ('%08X', 'linux-6.8/usr/gen_init_cpio.c:83-84 each of the thirteen header fields is %08X, eight '
+                       'upper-case hex digits, so the header is 110 bytes (push_hdr, :72-76)'),
+    '_TRAILER_NAME': (b'TRAILER!!!', 'linux-6.8/usr/gen_init_cpio.c:81 the end-of-archive name, which do_name compares '
+                                     'exactly (init/initramfs.c:361)'),
+    '_NAME_TERMINATOR': (b'\x00', 'linux-6.8/usr/gen_init_cpio.c:38-45 push_string writes the name then a NUL; the '
+                                  'namesize field counts it (:97)'),
+    '_INO': (0, 'linux-6.8/usr/gen_init_cpio.c:86 cpio_trailer passes 0 for ino'),
+    '_MODE': (0, 'linux-6.8/usr/gen_init_cpio.c:87 cpio_trailer passes 0 for mode'),
+    '_UID': (0, 'linux-6.8/usr/gen_init_cpio.c:88 cpio_trailer passes (long) 0 for uid'),
+    '_GID': (0, 'linux-6.8/usr/gen_init_cpio.c:89 cpio_trailer passes (long) 0 for gid'),
+    '_NLINK': (1, 'linux-6.8/usr/gen_init_cpio.c:90 cpio_trailer passes 1 for nlink'),
+    '_MTIME': (0, 'linux-6.8/usr/gen_init_cpio.c:91 cpio_trailer passes (long) 0 for mtime'),
+    '_FILESIZE': (0, 'linux-6.8/usr/gen_init_cpio.c:92 cpio_trailer passes 0 for filesize'),
+    '_DEVMAJOR': (0, 'linux-6.8/usr/gen_init_cpio.c:93 cpio_trailer passes 0 for major'),
+    '_DEVMINOR': (0, 'linux-6.8/usr/gen_init_cpio.c:94 cpio_trailer passes 0 for minor'),
+    '_RDEVMAJOR': (0, 'linux-6.8/usr/gen_init_cpio.c:95 cpio_trailer passes 0 for rmajor'),
+    '_RDEVMINOR': (0, 'linux-6.8/usr/gen_init_cpio.c:96 cpio_trailer passes 0 for rminor'),
+    '_CHECK': (0, 'linux-6.8/usr/gen_init_cpio.c:98 cpio_trailer passes 0 for chksum'),
+    '_NAME_ALIGN': (4, 'linux-6.8/usr/gen_init_cpio.c:47-53 push_pad pads the offset to a multiple of 4 after the name '
+                       '(the reader\'s N_ALIGN, init/initramfs.c:68)'),
+    '_BLOCK': (512, 'linux-6.8/usr/gen_init_cpio.c:102-105 after the trailer, zero bytes to a multiple of 512'),
+}
+# appliance/construct_checks.py: the named constants of its ELF and .pyc checks. ET_EXEC, ELFMAG and ELFDATA2LSB are
+# the AArch32 generator's own bound objects (AARCH32_SAMPLE_LITERALS); EM_AARCH64 is a coverage v2 symbol.
+CONSTRUCT_CHECKS_PATH = ROOT / 'appliance/construct_checks.py'
+CONSTRUCT_CHECK_LITERALS = {
+    '_ELFCLASS64': (2, 'linux-6.8/include/uapi/linux/elf.h:353 ELFCLASS64, at e_ident[EI_CLASS] (EI_CLASS 4, :338), '
+                       'right after ELFMAG (SELFMAG 4, :349)'),
+    '_EM_AARCH64': (183, 'linux-6.8/include/uapi/linux/elf-em.h:46 EM_AARCH64 (coverage v2 symbol EM_AARCH64)'),
+    '_ELF64_HEAD': ('<16sHH', 'linux-6.8/include/uapi/linux/elf.h:226-229 struct elf64_hdr begins e_ident[EI_NIDENT] '
+                              '(16, :207), then Elf64_Half e_type and Elf64_Half e_machine (two bytes each, :19), '
+                              'little-endian (ELFDATA2LSB)'),
+    '_PYC_HEADER_BYTES': (16, 'CPython 3.12.2 Lib/importlib/_bootstrap_external.py:687-690 _classify_pyc needs the first '
+                              '16 bytes'),
+    '_PYC_HEAD': ('<4sI', 'CPython 3.12.2 Lib/importlib/_bootstrap_external.py:682, :691 the magic is data[:4] and the '
+                          'flags word _unpack_uint32(data[4:8]), little-endian'),
+    '_PYC_CHECKED_HASH': (3, 'CPython 3.12.2 Lib/importlib/_bootstrap_external.py:777 _code_to_hash_pyc writes flags '
+                             '0b1 | checked << 1: hash-based and checked'),
+}
+CONSTRUCT_CHECK_SCOPED = ('_elf_exec', '_pyc_flags')
+# appliance/normalize_rootfs.py: cap_net_raw+ep (the FILE_CAPABILITY exception) and two policy values.
+NORMALIZE_PATH = ROOT / 'appliance/normalize_rootfs.py'
+NORMALIZE_LITERALS = {
+    '_VFS_CAP_REVISION_2': (0x02000000, 'linux-6.8/include/uapi/linux/capability.h:61 VFS_CAP_REVISION_2, in the '
+                                        'revision byte of magic_etc (VFS_CAP_REVISION_MASK, :52)'),
+    '_VFS_CAP_FLAGS_EFFECTIVE': (0x000001, 'linux-6.8/include/uapi/linux/capability.h:55 VFS_CAP_FLAGS_EFFECTIVE, the '
+                                           '"e" of cap_net_raw+ep'),
+    '_CAP_NET_RAW': (13, 'linux-6.8/include/uapi/linux/capability.h:210 CAP_NET_RAW'),
+    '_CAP_MASK_BIT': (1, 'linux-6.8/include/uapi/linux/capability.h:430 CAP_TO_MASK(x) is 1U << (x & 31), in data[0] '
+                         'for x < 32 (CAP_TO_INDEX, :429)'),
+    '_EMPTY_SET': (0, 'linux-6.8/include/uapi/linux/capability.h:75-78 no inheritable bit and no data[1] bit; also no '
+                      'extra mode bit for the FILE_CAPABILITY sample'),
+    '_VFS_CAP_DATA_V2': ('<5I', 'linux-6.8/include/uapi/linux/capability.h:73-79 struct vfs_cap_data: __le32 magic_etc '
+                                'then data[VFS_CAP_U32_2] (2, :62) of {__le32 permitted, __le32 inheritable}: five '
+                                'little-endian words, XATTR_CAPS_SZ_2 (:63) 20 bytes'),
+    '_SAMPLE_PERMISSIONS': (0o755, 'policy, not ABI: the permission bits build.sh installs every helper sample with '
+                                   '(Task 18b)'),
+    '_ROOT_ID': (0, 'policy, not ABI: the two marked samples are owned by root, uid and gid 0 (chown 0:0, step 7)'),
+}
+NORMALIZE_SCOPED = ('capability_value', '_exception')
+
+
+def _module_constants(tree):
+    """{name: ast.Constant} of the module-level NAME = constant assignments."""
+    assigned = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
+            if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                assigned[node.targets[0].id] = node.value
+    return assigned
+
+
+def _stray_literals(nodes, named):
+    return [n.value for root in nodes for n in ast.walk(root)
+            if isinstance(n, ast.Constant) and type(n.value) in (int, bytes) and id(n) not in named]
+
+
+class ConstructionLiteralTests(unittest.TestCase):
+    """Stage 2 Task 18a binds every Linux value the construction recipe's Python half writes or checks: the empty
+    initramfs's cpio newc trailer (every constant of make_initramfs.py), the ELF and .pyc constants of
+    construct_checks.py, and the cap_net_raw+ep value of normalize_rootfs.py. Each is justified from the pinned archive
+    (CPython's own standard library for the .pyc header); the oracle transcriber's values for the new ids are checked
+    in test_construction_literals_match_the_oracles."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cov, cls.V = _coverage()
+
+    def load(self, name, path):
+        spec_ = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec_)
+        spec_.loader.exec_module(module)
+        return module
+
+    def justified(self, table, pattern=r'linux-6\.8/[A-Za-z0-9_/.-]+:\d+'):
+        for name, (value, reason) in table.items():
+            with self.subTest(literal=name):
+                self.assertGreater(len(reason), 30)
+                if not reason.startswith('policy, not ABI'):
+                    self.assertRegex(reason, pattern)
+
+    def test_initramfs_literals_are_justified(self):
+        tree = ast.parse(INITRAMFS_PATH.read_text())
+        assigned = _module_constants(tree)
+        self.assertEqual({name: node.value for name, node in assigned.items()},
+                         {name: value for name, (value, _) in INITRAMFS_LITERALS.items()})
+        self.assertEqual(_stray_literals([tree], {id(node) for node in assigned.values()}), [])
+        self.justified(INITRAMFS_LITERALS)
+        L = {name: value for name, (value, _) in INITRAMFS_LITERALS.items()}
+        fields = [L[name] for name in ('_INO', '_MODE', '_UID', '_GID', '_NLINK', '_MTIME', '_FILESIZE', '_DEVMAJOR',
+                                       '_DEVMINOR', '_RDEVMAJOR', '_RDEVMINOR')]
+        name = L['_TRAILER_NAME'] + L['_NAME_TERMINATOR']
+        header = L['_MAGIC'] + ''.join(L['_FIELD'] % value for value in fields + [len(name), L['_CHECK']]).encode()
+        self.assertEqual(len(header), 110)
+        body = header + name
+        body += bytes(-len(body) % L['_NAME_ALIGN'])
+        self.assertEqual(self.load('task18a_initramfs_binding', INITRAMFS_PATH).initramfs(),
+                         body + bytes(-len(body) % L['_BLOCK']))
+
+    def test_construct_check_literals_are_justified(self):
+        tree = ast.parse(CONSTRUCT_CHECKS_PATH.read_text())
+        assigned = _module_constants(tree)
+        for name, (value, _) in CONSTRUCT_CHECK_LITERALS.items():
+            with self.subTest(literal=name):
+                self.assertIn(name, assigned)
+                self.assertEqual(assigned[name].value, value)
+        functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+        self.assertEqual(_stray_literals([functions[name] for name in CONSTRUCT_CHECK_SCOPED], set()), [])
+        self.justified({k: v for k, v in CONSTRUCT_CHECK_LITERALS.items() if not k.startswith('_PYC')})
+        self.justified({k: v for k, v in CONSTRUCT_CHECK_LITERALS.items() if k.startswith('_PYC')},
+                       r'CPython 3\.12\.2 Lib/importlib/_bootstrap_external\.py:\d+')
+        self.assertEqual(CONSTRUCT_CHECK_LITERALS['_EM_AARCH64'][0], self.V['EM_AARCH64'])
+        self.assertEqual(struct.calcsize(CONSTRUCT_CHECK_LITERALS['_ELF64_HEAD'][0]), 20)
+        checks = self.load('task18a_checks_binding', CONSTRUCT_CHECKS_PATH)
+        aarch32 = checks._aarch32
+        self.assertEqual((checks._ELFMAG, checks._ELFDATA2LSB, checks._ET_EXEC),
+                         (aarch32._ELFMAG, aarch32._ELFDATA2LSB, aarch32._ET_EXEC))
+        self.assertEqual((checks._ELFMAG, checks._ELFDATA2LSB, checks._ET_EXEC),
+                         tuple(AARCH32_SAMPLE_LITERALS[name][0] for name in ('_ELFMAG', '_ELFDATA2LSB', '_ET_EXEC')))
+
+    def test_normalize_literals_are_justified(self):
+        tree = ast.parse(NORMALIZE_PATH.read_text())
+        assigned = _module_constants(tree)
+        for name, (value, _) in NORMALIZE_LITERALS.items():
+            with self.subTest(literal=name):
+                self.assertIn(name, assigned)
+                self.assertEqual(assigned[name].value, value)
+        functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+        self.assertEqual(_stray_literals([functions[name] for name in NORMALIZE_SCOPED], set()), [])
+        self.justified(NORMALIZE_LITERALS)
+        L = {name: value for name, (value, _) in NORMALIZE_LITERALS.items()}
+        expected = struct.pack(L['_VFS_CAP_DATA_V2'], L['_VFS_CAP_REVISION_2'] | L['_VFS_CAP_FLAGS_EFFECTIVE'],
+                               L['_CAP_MASK_BIT'] << L['_CAP_NET_RAW'], 0, 0, 0)
+        self.assertEqual(len(expected), 20)
+        self.assertEqual(self.load('task18a_normalize_binding', NORMALIZE_PATH).capability_value(), expected)
+
+    def test_construction_literals_match_the_oracles(self):
+        """ABI-PIPELINE (c): each construction value the modules use equals the oracle transcriber's independent value
+        (abi_oracles.py, Task 18a's 28 ids, appended without seeing the code), and every one of those ids is bound."""
+        O = load_oracles()
+        initramfs = self.load('task18a_initramfs_oracle', INITRAMFS_PATH)
+        checks = self.load('task18a_checks_oracle', CONSTRUCT_CHECKS_PATH)
+        normalize = self.load('task18a_normalize_oracle', NORMALIZE_PATH)
+        flags_offset = struct.calcsize(checks._PYC_HEAD) - struct.calcsize('<I')
+        bound = {
+            'ELFCLASS64': checks._ELFCLASS64, 'ELFDATA2LSB': checks._ELFDATA2LSB, 'ET_EXEC': checks._ET_EXEC,
+            'ELFMAG': checks._ELFMAG,
+            'VFS_CAP_REVISION_2': normalize._VFS_CAP_REVISION_2,
+            'VFS_CAP_FLAGS_EFFECTIVE': normalize._VFS_CAP_FLAGS_EFFECTIVE,
+            # struct vfs_cap_data v2: magic_etc then VFS_CAP_U32_2 pairs {permitted, inheritable} of __le32.
+            'VFS_CAP_U32_2': (struct.calcsize(normalize._VFS_CAP_DATA_V2) // struct.calcsize('<I') - 1) // 2,
+            'XATTR_CAPS_SZ_2': struct.calcsize(normalize._VFS_CAP_DATA_V2),
+            'CAP_NET_RAW': normalize._CAP_NET_RAW,
+            'CAP_TO_MASK(CAP_NET_RAW)': normalize._CAP_MASK_BIT << normalize._CAP_NET_RAW,
+            'CPIO_TRAILER_INO': initramfs._INO, 'CPIO_TRAILER_MODE': initramfs._MODE, 'CPIO_TRAILER_UID': initramfs._UID,
+            'CPIO_TRAILER_GID': initramfs._GID, 'CPIO_TRAILER_NLINK': initramfs._NLINK,
+            'CPIO_TRAILER_MTIME': initramfs._MTIME, 'CPIO_TRAILER_FILESIZE': initramfs._FILESIZE,
+            'CPIO_TRAILER_MAJOR': initramfs._DEVMAJOR, 'CPIO_TRAILER_MINOR': initramfs._DEVMINOR,
+            'CPIO_TRAILER_RMAJOR': initramfs._RDEVMAJOR, 'CPIO_TRAILER_RMINOR': initramfs._RDEVMINOR,
+            'CPIO_TRAILER_NAMESIZE': len(initramfs._TRAILER_NAME + initramfs._NAME_TERMINATOR),
+            'CPIO_TRAILER_CHKSUM': initramfs._CHECK, 'CPIO_NAME_ALIGN': initramfs._NAME_ALIGN,
+            'CPIO_TRAILER_BLOCK': initramfs._BLOCK,
+            'PYC_HEADER_BYTES': checks._PYC_HEADER_BYTES, 'PYC_FLAGS_OFFSET': flags_offset,
+            'PYC_CHECKED_HASH_FLAGS': checks._PYC_CHECKED_HASH,
+        }
+        for oracle, value in bound.items():
+            with self.subTest(oracle=oracle):
+                self.assertIn(oracle, O)
+                self.assertEqual(value, O[oracle])
+        self.assertEqual(len(bound), 28)
+        self.assertEqual(set(bound), CONSTRUCTION_ONLY_ORACLE_IDS | CONSTRUCTION_COVERAGE_IDS)
+        self.assertEqual(len(CONSTRUCTION_ONLY_ORACLE_IDS), 21)
+        for symbol in sorted(CONSTRUCTION_COVERAGE_IDS):
+            with self.subTest(coverage=symbol):
+                self.assertEqual(self.V[symbol], bound[symbol])
+        # The .pyc flags word is little-endian (_unpack_uint32) and four bytes long, right after the magic.
+        self.assertEqual((checks._PYC_HEAD[0], struct.calcsize(checks._PYC_HEAD)), ('<', O['PYC_FLAGS_OFFSET'] + 4))
+        # EM_AARCH64, the one construction value already in coverage v2, agrees with its oracle too.
+        self.assertEqual(checks._EM_AARCH64, O['EM_AARCH64'])
 
 
 if __name__ == '__main__':

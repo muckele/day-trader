@@ -2545,6 +2545,76 @@
       "memberPath": "linux-6.8/kernel/auditsc.c",
       "signed": true,
       "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_ELF_H"
+      ],
+      "id": "ELFCLASS64",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/elf.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_ELF_H"
+      ],
+      "id": "ELFDATA2LSB",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/elf.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_ELF_H"
+      ],
+      "id": "ET_EXEC",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/elf.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_CAPABILITY_H"
+      ],
+      "id": "VFS_CAP_REVISION_2",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/capability.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_CAPABILITY_H"
+      ],
+      "id": "VFS_CAP_FLAGS_EFFECTIVE",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/capability.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_CAPABILITY_H"
+      ],
+      "id": "VFS_CAP_U32_2",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/capability.h",
+      "signed": true,
+      "width": 32
+    },
+    {
+      "conditions": [
+        "#ifndef _UAPI_LINUX_CAPABILITY_H"
+      ],
+      "id": "CAP_NET_RAW",
+      "kind": "define",
+      "memberPath": "linux-6.8/include/uapi/linux/capability.h",
+      "signed": true,
+      "width": 32
     }
   ],
   "version": 1

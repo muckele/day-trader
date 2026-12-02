@@ -464,6 +464,7 @@
               "CONFIG_AUDIT",
               "CONFIG_AUDITSYSCALL",
               "CONFIG_INOTIFY_USER",
+              "CONFIG_IPC_NS",
               "CONFIG_NAMESPACES",
               "CONFIG_PID_NS",
               "CONFIG_PROC_CHILDREN",
@@ -479,7 +480,7 @@
             ]
           },
           "min": 11,
-          "max": 15
+          "max": 16
         },
         "compatibility": {
           "type": "object",

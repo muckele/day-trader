@@ -266,4 +266,32 @@ ORACLES = {
     'CLOCK_REALTIME': 0,  # linux-6.8/include/uapi/linux/time.h:49 #define CLOCK_REALTIME 0; inside #ifndef _UAPI_LINUX_TIME_H (:2); no arm64 override
     '__NR_clock_settime': 112,  # linux-6.8/include/uapi/asm-generic/unistd.h:316 #define __NR_clock_settime 112; inside #if defined(__ARCH_WANT_TIME32_SYSCALLS) || __BITS_PER_LONG != 32 (:315), true on arm64 (64-bit, and uapi/asm/unistd.h defines __ARCH_WANT_TIME32_SYSCALLS); no arm64 override
     'MAX_PROCTITLE_AUDIT_LEN': 128,  # linux-6.8/kernel/auditsc.c:81 #define MAX_PROCTITLE_AUDIT_LEN 128; file scope, no condition; whole-archive grep finds only this #define (other hits are uses at auditsc.c:1616 and :1620), no override
+    'ELFCLASS64': 2,  # linux-6.8/include/uapi/linux/elf.h:353 #define	ELFCLASS64	2; inside #ifndef _UAPI_LINUX_ELF_H (:2); no arm64 uapi override (arm64 has no uapi/asm/elf.h); whole-archive grep of uapi finds only this #define
+    'ELFDATA2LSB': 1,  # linux-6.8/include/uapi/linux/elf.h:357 #define ELFDATA2LSB	1; inside #ifndef _UAPI_LINUX_ELF_H (:2); no arm64 uapi override; unique in uapi
+    'ET_EXEC': 2,  # linux-6.8/include/uapi/linux/elf.h:72 #define ET_EXEC   2; inside #ifndef _UAPI_LINUX_ELF_H (:2); no arm64 uapi override; unique in uapi
+    'ELFMAG': b'\x7fELF',  # linux-6.8/include/uapi/linux/elf.h:348 #define	ELFMAG		"\177ELF" (octal 177 = 0x7f; SELFMAG 4 at :349); inside #ifndef _UAPI_LINUX_ELF_H (:2); no arm64 uapi override; unique in uapi
+    'VFS_CAP_REVISION_2': 0x02000000,  # linux-6.8/include/uapi/linux/capability.h:61 #define VFS_CAP_REVISION_2	0x02000000 (= 33554432); inside #ifndef _UAPI_LINUX_CAPABILITY_H (:14); no arm64 override; unique in uapi
+    'VFS_CAP_FLAGS_EFFECTIVE': 1,  # linux-6.8/include/uapi/linux/capability.h:55 #define VFS_CAP_FLAGS_EFFECTIVE	0x000001; inside #ifndef _UAPI_LINUX_CAPABILITY_H (:14); no arm64 override; unique in uapi
+    'VFS_CAP_U32_2': 2,  # linux-6.8/include/uapi/linux/capability.h:62 #define VFS_CAP_U32_2           2; inside #ifndef _UAPI_LINUX_CAPABILITY_H (:14); no arm64 override; unique in uapi
+    'XATTR_CAPS_SZ_2': 20,  # linux-6.8/include/uapi/linux/capability.h:63 #define XATTR_CAPS_SZ_2         (sizeof(__le32)*(1 + 2*VFS_CAP_U32_2)) = 4*(1+2*2) = 20; inside #ifndef _UAPI_LINUX_CAPABILITY_H (:14); no arm64 override; unique in uapi
+    'CAP_NET_RAW': 13,  # linux-6.8/include/uapi/linux/capability.h:210 #define CAP_NET_RAW          13; inside #ifndef _UAPI_LINUX_CAPABILITY_H (:14); no arm64 override; unique in uapi
+    'CAP_TO_MASK(CAP_NET_RAW)': 8192,  # linux-6.8/include/uapi/linux/capability.h:430 #define CAP_TO_MASK(x)      (1U << ((x) & 31)); x = CAP_NET_RAW = 13 -> 1U << (13 & 31) = 1 << 13 = 8192 (0x2000); inside #ifndef _UAPI_LINUX_CAPABILITY_H (:14); no arm64 override; unique in uapi
+    'CPIO_TRAILER_INO': 0,  # linux-6.8/usr/gen_init_cpio.c:86 cpio_trailer sprintf argument `0,			/* ino */`
+    'CPIO_TRAILER_MODE': 0,  # linux-6.8/usr/gen_init_cpio.c:87 cpio_trailer argument `0,			/* mode */`
+    'CPIO_TRAILER_UID': 0,  # linux-6.8/usr/gen_init_cpio.c:88 cpio_trailer argument `(long) 0,		/* uid */`
+    'CPIO_TRAILER_GID': 0,  # linux-6.8/usr/gen_init_cpio.c:89 cpio_trailer argument `(long) 0,		/* gid */`
+    'CPIO_TRAILER_NLINK': 1,  # linux-6.8/usr/gen_init_cpio.c:90 cpio_trailer argument `1,			/* nlink */`
+    'CPIO_TRAILER_MTIME': 0,  # linux-6.8/usr/gen_init_cpio.c:91 cpio_trailer argument `(long) 0,		/* mtime */`
+    'CPIO_TRAILER_FILESIZE': 0,  # linux-6.8/usr/gen_init_cpio.c:92 cpio_trailer argument `0,			/* filesize */`
+    'CPIO_TRAILER_MAJOR': 0,  # linux-6.8/usr/gen_init_cpio.c:93 cpio_trailer argument `0,			/* major */`
+    'CPIO_TRAILER_MINOR': 0,  # linux-6.8/usr/gen_init_cpio.c:94 cpio_trailer argument `0,			/* minor */`
+    'CPIO_TRAILER_RMAJOR': 0,  # linux-6.8/usr/gen_init_cpio.c:95 cpio_trailer argument `0,			/* rmajor */`
+    'CPIO_TRAILER_RMINOR': 0,  # linux-6.8/usr/gen_init_cpio.c:96 cpio_trailer argument `0,			/* rminor */`
+    'CPIO_TRAILER_NAMESIZE': 11,  # linux-6.8/usr/gen_init_cpio.c:97 cpio_trailer argument `(unsigned)strlen(name)+1, /* namesize */` with name = "TRAILER!!!" (:81, 10 characters) -> 10 + 1 = 11
+    'CPIO_TRAILER_CHKSUM': 0,  # linux-6.8/usr/gen_init_cpio.c:98 cpio_trailer argument `0);			/* chksum */`
+    'CPIO_NAME_ALIGN': 4,  # linux-6.8/usr/gen_init_cpio.c:49 push_pad `while (offset & 3)` pads the offset to a multiple of 4 (mask 3 = alignment 4)
+    'CPIO_TRAILER_BLOCK': 512,  # linux-6.8/usr/gen_init_cpio.c:102 cpio_trailer `while (offset % 512)` pads the offset to a multiple of 512 after the trailer
+    'PYC_HEADER_BYTES': 16,  # CPython 3.12.2 importlib/_bootstrap_external.py:_classify_pyc (def :666) `if len(data) < 16:` raises EOFError; docstring says only the first 16 bytes are required
+    'PYC_FLAGS_OFFSET': 4,  # CPython 3.12.2 importlib/_bootstrap_external.py:_classify_pyc `flags = _unpack_uint32(data[4:8])`; flags word begins at byte 4 (after the 4-byte magic); _unpack_uint32 (:84-87) is little-endian
+    'PYC_CHECKED_HASH_FLAGS': 3,  # CPython 3.12.2 importlib/_bootstrap_external.py:_code_to_hash_pyc (def :774) `flags = 0b1 | checked << 1` with checked=True -> 0b1 | (1 << 1) = 0b11 = 3; packed little-endian via _pack_uint32
 }

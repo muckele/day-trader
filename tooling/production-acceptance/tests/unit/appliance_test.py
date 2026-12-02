@@ -27,7 +27,7 @@ FEATURES = ['CONFIG_NAMESPACES', 'CONFIG_PID_NS', 'CONFIG_SECCOMP', 'CONFIG_SECC
 PAYLOAD = ['controller', 'guestBootstrap', 'guestProbes', 'proxy', 'rolePolicy', 'routePolicy', 'seccompPolicy', 'verifier']
 LEGACY_FEATURES = FEATURES[:]
 LEGACY_PAYLOAD = PAYLOAD[:]
-FEATURES = sorted(FEATURES + ['CONFIG_AUDIT', 'CONFIG_AUDITSYSCALL', 'CONFIG_INOTIFY_USER', 'CONFIG_PROC_CHILDREN'])
+FEATURES = sorted(FEATURES + ['CONFIG_AUDIT', 'CONFIG_AUDITSYSCALL', 'CONFIG_INOTIFY_USER', 'CONFIG_IPC_NS', 'CONFIG_PROC_CHILDREN'])
 PAYLOAD = sorted(PAYLOAD + ['browserWorker'])
 REFERENCE_DIGEST = 'a2e1be5762976e07f270c6646ce5e4d94c48efcc2c78dacaf29ed3e32471be7d'
 # Stage 2 Task 2: the event reference v2 digest (one of its five pins; contract S3).
@@ -612,6 +612,23 @@ class ApplianceTests(unittest.TestCase):
         for feature in ['CONFIG_AUDIT','CONFIG_AUDITSYSCALL','CONFIG_INOTIFY_USER','CONFIG_PROC_CHILDREN']:
             m=copy.deepcopy(self.f.manifest); m['policy']['kernelFeatures'].remove(feature)
             self.denied('KERNEL_FEATURE',lambda:a.decode_inputs(wire(m)))
+
+    def test_ipc_ns_required_in_v2_features(self):
+        """Stage 2 Task 18a (contract S5, "CONFIG_IPC_NS joins the manifest feature list"): a v2 manifest must list
+        CONFIG_IPC_NS and its kernel config must set it; the v1 list never has it."""
+        self.assertIn('CONFIG_IPC_NS',a.FEATURES)
+        self.assertNotIn('CONFIG_IPC_NS',a.LEGACY_FEATURES)
+        self.assertEqual(list(a.FEATURES),sorted(a.FEATURES))
+        self.assertEqual(self.f.manifest['policy']['kernelFeatures'],list(a.FEATURES))
+        self.assertEqual(a.decode_inputs(wire(self.f.manifest)),self.f.manifest)
+        m=copy.deepcopy(self.f.manifest); m['policy']['kernelFeatures'].remove('CONFIG_IPC_NS')
+        self.denied('KERNEL_FEATURE',lambda:a.decode_inputs(wire(m)))
+        (self.root/'legacy').mkdir(); legacy=Fixture(self.root/'legacy',version=1)
+        self.assertNotIn('CONFIG_IPC_NS',legacy.manifest['policy']['kernelFeatures'])
+        m=copy.deepcopy(legacy.manifest); m['policy']['kernelFeatures']=sorted(LEGACY_FEATURES+['CONFIG_IPC_NS'])
+        self.denied('INVALID_MANIFEST',lambda:a.decode_inputs(wire(m)))
+        self.f.replace('kernelConfig',''.join(k+'=y\n' for k in FEATURES if k!='CONFIG_IPC_NS').encode())
+        self.denied('KERNEL_FEATURE',self.f.validate)
 
     def test_v1_proc_children_required_for_composition_only(self):
         self.assertIn('CONFIG_PROC_CHILDREN',self.f.manifest['policy']['kernelFeatures'])
