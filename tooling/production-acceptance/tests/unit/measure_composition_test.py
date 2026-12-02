@@ -726,7 +726,7 @@ class MeasurementCompositionTests(unittest.TestCase):
         recorded."""
         run = mt.measure(composition=mt.CannedComposition(mt.canned_record()), devices=mt.CannedDevices())
         status = mt.CANNED_STATUS
-        self.assertEqual(run.value_of('M06'), {'beforeSet': dict(status, pidSet=False),
+        self.assertEqual(run.value_of('M06'), {'beforeSet': dict(status, pidSet=False), 'beforeSetMs': 2,
                                                'atInstall': dict(status, failure=0, backlogLimit=256,
                                                                  pidIsReceiver=True), 'latched': 'STOPPED'})
         m07 = run.value_of('M07')
@@ -745,7 +745,8 @@ class MeasurementCompositionTests(unittest.TestCase):
                                                             ['OBSERVED', 7, None]]})
         m11 = run.value_of('M11')
         self.assertEqual((m11['maxIntervalMs'], m11['holdMs'], m11['lockHolds'][1]), (51, 2000, ['barrier', 3, 9, 20]))
-        self.assertEqual(run.value_of('M25'), {'records': [{'syscall': 221, 'per': None, 'items': 2}]})
+        self.assertEqual(run.value_of('M25'), {'records': [{'syscall': 221, 'per': None, 'items': 2, 'admitted': True,
+                                                            'refusal': None}]})
         self.assertEqual(m07['records'][0]['parse'], None)
         unsafe = mt.canned_events(held=[mt.canned_held(1701, 4, exe='/proc/7/exe')])
         self.assertEqual(mt.measure(composition=mt.CannedComposition(mt.canned_record(events=unsafe)))

@@ -2537,6 +2537,14 @@
       "memberPath": "linux-6.8/include/uapi/asm-generic/unistd.h",
       "signed": true,
       "width": 32
+    },
+    {
+      "conditions": [],
+      "id": "MAX_PROCTITLE_AUDIT_LEN",
+      "kind": "define",
+      "memberPath": "linux-6.8/kernel/auditsc.c",
+      "signed": true,
+      "width": 32
     }
   ],
   "version": 1

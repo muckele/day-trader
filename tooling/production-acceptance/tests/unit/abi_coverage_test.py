@@ -30,7 +30,7 @@ ARCHIVE = Path('/Users/Matt/day-trader-references/m4-linux-aarch64-offline-repai
 ARCHIVE_SHA = 'c969dea4e8bb6be991bbf7c010ba0e0a5643a3a8d8fb0a2aaa053406f1e965f3'
 INVENTORY = ROOT / 'appliance/abi-inventory.json'
 COVERAGE_V2 = ROOT / 'appliance/abi-coverage-v2.json'
-COVERAGE_V2_SHA = '272d58b469dda430bad8411c983b3d9cbbd8f063738cdfa04d1e7eb5f21071e7'
+COVERAGE_V2_SHA = 'bf3438572a2cdc8ebbd6aa12001f1133c422f783c3fb4f5992d10d0362af8a26'
 EVENT_REFERENCE = ROOT / 'appliance/bootstrap-event-reference.json'
 EVENT_REFERENCE_SHA = 'a2e1be5762976e07f270c6646ce5e4d94c48efcc2c78dacaf29ed3e32471be7d'
 # Stage 2 Task 2: the event reference v2 (contract S3), one of its five digest pins.
@@ -743,9 +743,15 @@ COMPARE_SITES = {
         ('Eq', ('AUDIT_ANOM_ABEND',)),
         ('Eq', ('AUDIT_SECCOMP',)),
         ('NotEq', ('AUDIT_ANOM_ABEND',)),
+        ('Eq', ('AUDIT_SYSCALL',)),                          # fix round 1 (S2-R71 I2): an M25 record is held
         ('In', ('AUDIT_SYSCALL', 'AUDIT_PROCTITLE')),
         ('Eq', ('AUDIT_SYSCALL',)),
         ('Eq', ('AUDIT_PROCTITLE',)),
+    ]),
+    # Task 16b-2 fix round 1 (S2-R71 I2): an M25 record is a task-exit SYSCALL record other than exit and exit_group
+    # (those are the gate's own case).
+    'event_measure_syscalls': ('topology.py', 'BootstrapEventOwner._measure_held', ('number',), [
+        ('NotIn', ('__NR_exit', '__NR_exit_group')),
     ]),
     # Stage 2 Task 16b-2 (M06): the pre-registration AUDIT_GET reply's kind.
     'event_measure_status': ('topology.py', 'BootstrapEventOwner._measure_status_before', ('replies[0][0]',), [
@@ -886,6 +892,14 @@ TOPOLOGY_ABI_CONSTANTS = {
     '_SIGSYS': 'SIGSYS',
     # Stage 2 Task 6 (scan X1, X21): the native observation port's open flags (TOPOLOGY_PORT_STRUCTURAL).
     '_O_RDONLY': 'O_RDONLY', '_O_CLOEXEC': 'O_CLOEXEC', '_O_NOFOLLOW': 'O_NOFOLLOW',
+    # Task 16b-2 fix round 1 (S2-R71 I3): M09's PROCTITLE byte cap (kernel/auditsc.c:81), bound in both patterns.
+    '_MAX_PROCTITLE_AUDIT_LEN': 'MAX_PROCTITLE_AUDIT_LEN',
+}
+# Task 16b-2 fix round 1 (S2-R71 I3): each PROCTITLE pattern is re.compile(FORMAT % _MAX_PROCTITLE_AUDIT_LEN), and its
+# format's only bound is that cap (hex: 1 to cap byte pairs; quoted: 0 to cap printable bytes).
+PROCTITLE_PATTERNS = {
+    '_MEASURE_PROCTITLE_HEX': r'(?:[0-9A-F]{2}){1,%d}',
+    '_MEASURE_PROCTITLE_TEXT': r'"([\x21\x23-\x7e]{0,%d})"',
 }
 # Stage 2 Task 4 (scan X1; S2-D4 A, contract S2 and S4): every comparison in the kill-pair and marker record checks,
 # in source order, as (left, operator, comparator). The values compared come from the parent-registered expectation,
@@ -2595,6 +2609,31 @@ class CodeBindingTests(unittest.TestCase):
         pre-registration AUDIT_GET reply (M06), each by its named symbol, exact and in source order."""
         self.check_compare_site('event_measure_kinds')
         self.check_compare_site('event_measure_status')
+        self.check_compare_site('event_measure_syscalls')
+
+    def test_topology_proctitle_bounds_match_named_symbol(self):
+        """Task 16b-2 fix round 1 (S2-R71 I3): M09's two PROCTITLE patterns take their byte cap from
+        _MAX_PROCTITLE_AUDIT_LEN (TOPOLOGY_ABI_CONSTANTS: MAX_PROCTITLE_AUDIT_LEN, kernel/auditsc.c:81); neither format
+        holds the value, and each format compiled with the cap accepts exactly cap bytes and refuses one more."""
+        module = {ast.unparse(n.targets[0]): n.value for n in self.nodes('topology.py', '<module>', ast.Assign)
+                  if len(n.targets) == 1}
+        cap = self.resolve(TOPOLOGY_ABI_CONSTANTS['_MAX_PROCTITLE_AUDIT_LEN'])
+        for name, form in PROCTITLE_PATTERNS.items():
+            with self.subTest(name):
+                value = module[name]
+                self.assertIsInstance(value, ast.Call)
+                self.assertEqual((ast.unparse(value.func), len(value.args), value.keywords), ('re.compile', 1, []))
+                arg = value.args[0]
+                self.assertIsInstance(arg, ast.BinOp)
+                self.assertIsInstance(arg.op, ast.Mod)
+                self.assertEqual((type(arg.left), getattr(arg.left, 'value', None)), (ast.Constant, form))
+                self.assertEqual(ast.unparse(arg.right), '_MAX_PROCTITLE_AUDIT_LEN')
+                self.assertNotIn(str(cap), form)
+        hexed, quoted = (re.compile(form % cap) for form in PROCTITLE_PATTERNS.values())
+        self.assertIsNotNone(hexed.fullmatch('41' * cap))
+        self.assertIsNone(hexed.fullmatch('41' * (cap + 1)))
+        self.assertIsNotNone(quoted.fullmatch('"' + 'a' * cap + '"'))
+        self.assertIsNone(quoted.fullmatch('"' + 'a' * (cap + 1) + '"'))
 
     def test_topology_unix_table_flags_and_types_match_named_symbols(self):
         """/proc/net/unix in _abstract: Flags (column 3) and Type (column 4) are bound; Protocol (2) and St (5) are

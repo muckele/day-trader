@@ -8,12 +8,14 @@ a standalone AUDIT_ANOM_ABEND, the AUDIT_KERNEL record, a SYSCALL record with ne
 recorded instead of terminating; every other site stays terminal, and a latch is measured as its code. Each held-record
 test runs the gate owner on the same records as its control.
 """
+import ast
 import importlib.util
 import inspect
 import json
 from pathlib import Path
 import struct
 import sys
+import textwrap
 import time
 import types
 import unittest
@@ -37,14 +39,16 @@ tf = mt.tt                       # topology_test: NativeKernel, native_owner and
 T = tf.topology                  # topology_test's own topology instance (its TopologyError, its MeasureSeal)
 ef = tf.event_port_fixture       # event_port_test: the syscall recorder and netlink builders
 DENIED = '^MEASURE_DENIED$'
-# The pre-registration AUDIT_GET reply these tests make the kernel give (test values): Linux 6.8's values before any
-# AUDIT_SET with boot audit=1 (enabled 1, failure AUDIT_FAIL_PRINTK 1, no receiver, rate 0, backlog limit 64).
+# The pre-registration AUDIT_GET reply these tests make the kernel give: test values only, never a claim about Linux's
+# values (the transcription gives the layout, and pid 0 with no receiver; it does not give the initial failure, backlog
+# limit, feature bitmap or backlog wait time).
 BEFORE = (0, 1, 1, 0, 0, 64, 0, 0, 127, 60000, 0)
 
 
-def measured_owner(kernel=None, *, expected=None, measure=True, before=BEFORE):
+def measured_owner(kernel=None, *, expected=None, measure=True, before=BEFORE, before_ms=0):
     """(owner, kernel), as topology_test.native_owner builds it, with MEASURE the owner's seal (True: a fresh one) and
-    the first AUDIT_GET (the one before the owner's AUDIT_SET) answered with BEFORE's status words."""
+    the first AUDIT_GET (the one before the owner's AUDIT_SET) answered with BEFORE's status words, BEFORE_MS later on
+    the kernel's clock."""
     if 'measure' not in inspect.signature(T.LinuxBootstrapEventSource.install).parameters:
         raise AssertionError('the event owner measurement hook is absent')
     kernel = kernel or tf.NativeKernel()
@@ -54,6 +58,7 @@ def measured_owner(kernel=None, *, expected=None, measure=True, before=BEFORE):
             if sent.type == ef.cov('AUDIT_GET') and not any(kind == 'setup' for kind, _ in kernel.sequences):
                 kernel.sequences.append(('owner', sent.seq))
                 kernel.order.append('health-before')
+                kernel.advance(before_ms)
                 kernel.queue(sent.fd, ef.nlmsg(ef.cov('AUDIT_GET'), sent.seq, struct.pack('<11I', *before)))
                 return
             return answer(rec, sent)
@@ -93,7 +98,8 @@ def held_row(kind, order, **changes):
     row = {'kind': kind, 'order': order, 'installed': False, 'fields': fields, 'values': values,
            'commDigits': None if kind == 2000 else 1,
            'exe': None if kind == 2000 else '/opt/acceptance/tests/fixtures/alternate-entry',
-           'exeKind': 'OTHER' if kind == 2000 else 'PATH', 'parse': None, 'admitted': True, 'refusal': None}
+           'exeKind': None if kind == 2000 else 'PATH', 'parse': None, 'pairDropped': None, 'admitted': True,
+           'refusal': None}
     row.update(changes)
     return row
 
@@ -183,7 +189,8 @@ class EventHookTests(unittest.TestCase):
         owner, code = install_failure(tf.NativeKernel(held=held))
         value = owner.observe_measurement()
         self.assertEqual(code, 'EVENT_INSTALL_INCOMPLETE')
-        self.assertEqual(value['held'], [held_row(2000, 1), held_row(1326, 2),
+        # The 1701 is refused; the open pair stays until the next record, whose pair check drops it (recorded, I1).
+        self.assertEqual(value['held'], [held_row(2000, 1), held_row(1326, 2, pairDropped='ROLE_ABNORMAL_END'),
                                          held_row(1701, 3, admitted=False, refusal='ROLE_ABNORMAL_END')])
         self.assertEqual((value['pairSamePid'], value['latched']), ([False], 'EVENT_INSTALL_INCOMPLETE'))
 
@@ -265,9 +272,10 @@ class EventHookTests(unittest.TestCase):
         self.assertTrue(all(len(row) == 4 and row[2] <= row[3] for row in value['lockHolds']))
 
     def test_m25_a_syscall_record_with_neither_success_nor_exit_is_recorded_not_terminal(self):
-        """M25 (C10-29): a role's SYSCALL record with neither success= nor exit= (a task killed inside an audited
-        syscall) ends the gate's run (control); measuring, it is recorded (its number and field names) and kept as a
-        failed syscall, so its group closes and the barrier completes."""
+        """M25 (C10-29): a role's SYSCALL record with neither success= nor exit= (logged on the task-exit path) ends the
+        gate's run (control); measuring, it is recorded (its syscall number, per= and items, and the gate's verdict on
+        the rest of its handling: admitted) and kept as a failed syscall, so its group closes and the barrier
+        completes."""
         def records(kernel):
             native = types.SimpleNamespace(message=lambda source, raw: raw)
             return tf.audit_group(native, 960, 201, pid=500, ppid=1, success=None)
@@ -278,7 +286,8 @@ class EventHookTests(unittest.TestCase):
         owner, kernel = measured_owner()
         kernel.queue(kernel.audit_fd(), *records(kernel))
         self.assertIs(type(owner.barrier()), T.EventCheckpoint)
-        self.assertEqual(owner.observe_measurement()['killedInSyscall'], [{'syscall': 201, 'per': None, 'items': 0}])
+        self.assertEqual(owner.observe_measurement()['killedInSyscall'],
+                         [{'syscall': 201, 'per': None, 'items': 0, 'admitted': True, 'refusal': None}])
 
     # --- the 16b-2 audit-format transcription (R13 rows in contract S11; ruling S2-R70) ----------------------------
     def test_m07_reads_a_held_record_as_transcribed(self):
@@ -295,7 +304,7 @@ class EventHookTests(unittest.TestCase):
         rows = owner.observe_measurement()['held']
         self.assertEqual((rows[1].get('parse'), rows[1]['values'], rows[1]['exe'], rows[1]['admitted']),
                          ('SUBJ_UNTRANSCRIBED', {}, None, False))
-        self.assertIn('subj', rows[1]['fields'])
+        self.assertEqual(rows[1]['fields'], ['auid', 'uid', 'gid', 'ses'])   # only the names before subj (m1)
         self.assertEqual(owner.observe_measurement()['pairSamePid'], [])
         hexed = '"/opt/acceptance/tests/fixtures/alternate entry"'.encode('ascii').hex().upper()
         for exe, kind in ((hexed, 'HEX'), ('(null)', 'NULL'), ('"<too_long>"', 'OTHER')):
@@ -349,7 +358,111 @@ class EventHookTests(unittest.TestCase):
             owner.barrier()
         except T.TopologyError as error:
             self.fail('the measuring barrier failed: %s' % error)
-        self.assertEqual(owner.observe_measurement()['killedInSyscall'], [{'syscall': 201, 'per': '8', 'items': 0}])
+        self.assertEqual(owner.observe_measurement()['killedInSyscall'],
+                         [{'syscall': 201, 'per': '8', 'items': 0, 'admitted': True, 'refusal': None}])
+
+    # --- fix round 1 (ruling S2-R71) -------------------------------------------------------------------------------
+    def test_m07_a_record_between_a_kill_pairs_halves_is_the_gates_refusal(self):
+        """I1: while a kill pair is open the gate's own pair check runs first, so `admitted` is the gate's verdict. The
+        reviewer's probe (AUDIT_KERNEL, AUDIT_SECCOMP pid 812, AUDIT_SECCOMP pid 813, AUDIT_ANOM_ABEND pid 813) is
+        ROLE_ABNORMAL_END for the gate (control); measuring, the second AUDIT_SECCOMP is refused with that code, the
+        open pair's row records the drop (pairDropped), and the AUDIT_ANOM_ABEND, finding no pair open, is refused too.
+        A non-held record between the halves (the install groups) is ROLE_ABNORMAL_END for the gate (control);
+        measuring, the drop is recorded and the groups are handled as with no pair open. The unmet expectation then
+        fails the drain's close (measured as its code)."""
+        held = [tf.audit_kernel_record(1), tf.seccomp_record(700, pid=812), tf.seccomp_record(702, pid=813),
+                tf.abend_record(703, pid=813)]
+        self.assertEqual(tf.native_install_code(held=held), 'ROLE_ABNORMAL_END')
+        owner, code = install_failure(tf.NativeKernel(held=held))
+        value = owner.observe_measurement()
+        self.assertEqual([(row['kind'], row['order'], row['admitted'], row['refusal'], row.get('pairDropped'))
+                          for row in value['held']],
+                         [(2000, 1, True, None, None), (1326, 2, True, None, 'ROLE_ABNORMAL_END'),
+                          (1326, 3, False, 'ROLE_ABNORMAL_END', None), (1701, 4, False, 'ROLE_ABNORMAL_END', None)])
+        self.assertEqual((code, value['latched']), ('EVENT_INSTALL_INCOMPLETE', 'EVENT_INSTALL_INCOMPLETE'))
+        groups = list(tf.kernel_install_records(tf.RECEIVER_PID)) + [tf.abend_record(701, pid=812)]
+        held = [tf.audit_kernel_record(1), tf.seccomp_record(700, pid=812)]
+        self.assertEqual(tf.native_install_code(held=held, groups=groups), 'ROLE_ABNORMAL_END')
+        owner, code = install_failure(tf.NativeKernel(held=held, groups=groups))
+        value = owner.observe_measurement()
+        self.assertEqual([(row['kind'], row['admitted'], row['refusal'], row.get('pairDropped'))
+                          for row in value['held']],
+                         [(2000, True, None, None), (1326, True, None, 'ROLE_ABNORMAL_END'),
+                          (1701, False, 'ROLE_ABNORMAL_END', None)])
+        self.assertEqual([group['install'] for group in value['installGroups']], [0, 1])
+        self.assertEqual(value['latched'], 'EVENT_INSTALL_INCOMPLETE')
+
+    def test_m25_record_refused_with_the_gates_code_when_its_handling_would_latch(self):
+        """I2 (S2-R70, S2-R71): every check in an M25 record's handling is non-latching and recorded with the gate's
+        code. The reviewer's case, a task-exit SYSCALL record from pid 999 (no role), is EVENT_SOURCE_TERMINAL for the
+        gate (control); measuring, its M25 row is refused with that code. Its group then closes with no syscall, which
+        is not a held-record site, so the EOE latches (measured as its code)."""
+        native = types.SimpleNamespace(message=lambda source, raw: raw)
+        records = tf.audit_group(native, 963, 201, pid=999, ppid=1, success=None)
+        gate, kernel = tf.native_owner()
+        kernel.queue(kernel.audit_fd(), *records)
+        with self.assertRaisesRegex(T.TopologyError, '^EVENT_SOURCE_TERMINAL$'):
+            gate.barrier()
+        owner, kernel = measured_owner()
+        kernel.queue(kernel.audit_fd(), *records)
+        with self.assertRaisesRegex(T.TopologyError, '^EVENT_SOURCE_TERMINAL$'):
+            owner.barrier()
+        value = owner.observe_measurement()
+        self.assertEqual([(row['syscall'], row.get('admitted'), row.get('refusal'))
+                          for row in value['killedInSyscall']], [(201, False, 'EVENT_SOURCE_TERMINAL')])
+        self.assertEqual(value['latched'], 'EVENT_SOURCE_TERMINAL')
+
+    def test_m08_excludes_the_measure_only_audit_get(self):
+        """m2: M06's extra AUDIT_GET is timed on its own (statusBeforeMs) and left out of M08's install and drain-close
+        times, which are the gate's. Here the early exchange takes 5 ms more on the event clock (test values)."""
+        def run(delay):
+            owner, _ = measured_owner(before_ms=delay)
+            return owner.observe_measurement()
+        quick, slow = run(0), run(5)
+        self.assertEqual((slow.get('statusBeforeMs'), quick.get('statusBeforeMs')), (5, 0))
+        self.assertEqual((slow['installMs'], slow['drainCloseMs']), (quick['installMs'], quick['drainCloseMs']))
+
+    def test_an_absent_field_reports_null(self):
+        """m3: an adjacent kill pair whose records carry no pid= reports null in pairSamePid, never True; a held record
+        with no exe= (AUDIT_KERNEL) reports exeKind null, apart from an unrecognised exe (OTHER)."""
+        def without_pid(record):
+            return tf.audit_nlmsg(int.from_bytes(record[4:6], 'little'), record[16:].replace(b' pid=812', b''))
+        held = [tf.audit_kernel_record(1), without_pid(tf.seccomp_record(700, pid=812)),
+                without_pid(tf.abend_record(701, pid=812))]
+        owner, _ = install_failure(tf.NativeKernel(held=held))
+        value = owner.observe_measurement()
+        self.assertEqual(value['pairSamePid'], [None])
+        self.assertEqual([row['exeKind'] for row in value['held']], [None, 'PATH', 'PATH'])
+
+    def test_the_retry_after_a_dropped_pair_repeats_no_state_change(self):
+        """I1's retry (fix round 1 concern 1): after the gate's pair check refuses a non-held record, _measure_audit
+        handles it once more with only _audit_records restored. That is sound only while nothing before the pair check
+        changes state but that count. So _audit_record's statements before the check store only self._audit_records
+        and call only the parse, its terminal exits, the serial's reading and the measuring hook. _measure_held's
+        non-held path before its pair-check return stores only measure.last_kill (reset, so idempotent) and calls only
+        the field split. An edit there fails this test, so its effect on the retry is reviewed."""
+        def before(method, check, held_test=None):
+            body = ast.parse(textwrap.dedent(inspect.getsource(method))).body[0].body
+            index = [i for i, stmt in enumerate(body) if isinstance(stmt, ast.If) and ast.unparse(stmt.test) == check]
+            self.assertEqual(len(index), 1, check)
+            kept = []
+            for stmt in body[:index[0]]:
+                if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+                    continue                                          # the docstring
+                kept.extend(stmt.orelse if held_test and isinstance(stmt, ast.If)
+                            and ast.unparse(stmt.test) == held_test else [stmt])
+            nodes = [node for stmt in kept for node in ast.walk(stmt)]
+            stores = [ast.unparse(node) for node in nodes
+                      if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, ast.Store)]
+            calls = sorted({ast.unparse(node.func) for node in nodes if isinstance(node, ast.Call)})
+            return stores, calls
+        self.assertEqual(before(T.BootstrapEventOwner._audit_record, 'self._kill_open is not None and kind != 1701'),
+                         (['self._audit_records'], ['_parse_event_nlmsg', 'int', 'match.end', 'match.group',
+                                                    'payload.decode', 're.search', 'self._measure_held',
+                                                    'self._terminate']))
+        self.assertEqual(before(T.BootstrapEventOwner._measure_held, 'kind != 1701 and self._kill_open is not None',
+                                'kind in (1326, 1701, 2000)'),
+                         (['measure.last_kill'], ['_AUDIT_FIELD.findall', 'dict']))
 
     def test_other_sites_stay_terminal_in_measure_mode_and_the_latch_is_measured(self):
         """R6: drift, loss, the rule list, a missing marker, a configuration change after install and a record from an

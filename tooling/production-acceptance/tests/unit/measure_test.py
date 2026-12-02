@@ -224,7 +224,7 @@ def canned_held(kind, order, **changes):
            'values': {'auid': '4294967295', 'uid': '10002', 'gid': '10002', 'ses': '4294967295', 'sig': '31',
                       'res': '1'},
            'commDigits': 1, 'exe': '/opt/acceptance/tests/fixtures/alternate-entry', 'exeKind': 'PATH',
-           'parse': None, 'admitted': True, 'refusal': None}
+           'parse': None, 'pairDropped': None, 'admitted': True, 'refusal': None}
     row.update(changes)
     return row
 
@@ -232,10 +232,10 @@ def canned_held(kind, order, **changes):
 def canned_events(**changes):
     """A measuring event owner's exported record (topology._EventMeasure.export): test values only."""
     record = {
-        'statusBefore': dict(CANNED_STATUS, pidSet=False),
+        'statusBefore': dict(CANNED_STATUS, pidSet=False), 'statusBeforeMs': 2,
         'statusInstall': dict(CANNED_STATUS, failure=0, backlogLimit=256, pidIsReceiver=True),
         'held': [canned_held(2000, 1, fields=['state', 'audit_enabled', 'res'], values={'res': '1'}, commDigits=None,
-                             exe=None, exeKind='OTHER'),
+                             exe=None, exeKind=None),
                  canned_held(1326, 2, fields=['auid', 'uid', 'gid', 'ses', 'pid', 'comm', 'exe', 'sig', 'arch',
                                               'syscall', 'compat', 'ip', 'code'],
                              values={'auid': '4294967295', 'uid': '10002', 'gid': '10002', 'ses': '4294967295',
@@ -255,7 +255,7 @@ def canned_events(**changes):
         'barriers': 3,
         'health': [['INSTALL', None], ['BARRIER', 30], ['CADENCE', 50], ['CADENCE', 51], ['FINAL', 20]],
         'lockHolds': [['_cadence_tick', 40, 1, 6], ['barrier', 3, 9, 20], ['stop_owned', 1, 12, 12]],
-        'killedInSyscall': [{'syscall': 221, 'per': None, 'items': 2}],
+        'killedInSyscall': [{'syscall': 221, 'per': None, 'items': 2, 'admitted': True, 'refusal': None}],
         'latched': 'STOPPED'}
     record.update(changes)
     return record

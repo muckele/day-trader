@@ -761,15 +761,17 @@ _MEASURE_UNTRUSTED_HEX = re.compile(r'(?:[0-9A-F]{2}){1,4096}')
 # Only this prefix is read: audit_log_task_info's ppid= and pid= (audit.c:2256-2259), its raw tty=%s, the raw subj=%s
 # and key= after it are never read, so no pid is kept and no untranscribed text can shift a value.
 _MEASURE_SYSCALL_PREFIX = re.compile(
-    r'arch=[0-9a-f]{1,8} syscall=-?[0-9]{1,20}(?: per=(?P<per>[0-9a-f]{1,16}))?'
+    r'arch=[0-9a-f]{1,8} syscall=(?P<syscall>-?[0-9]{1,20})(?: per=(?P<per>[0-9a-f]{1,16}))?'
     r'(?: success=(?P<success>yes|no) exit=(?P<exit>-?[0-9]{1,20}))?'
     r' a0=(?P<a0>[0-9a-f]{1,16}) a1=(?P<a1>[0-9a-f]{1,16}) a2=(?P<a2>[0-9a-f]{1,16}) a3=(?P<a3>[0-9a-f]{1,16})'
     r' items=(?P<items>[0-9]{1,10})(?= |$)')
 _MEASURE_ARGUMENTS = ('a0', 'a1', 'a2', 'a3')
-# M09: PROCTITLE (auditsc.c:1599-1636): at most MAX_PROCTITLE_AUDIT_LEN 128 cmdline bytes (:81), as an untrusted
-# string: quoted printable bytes (a single argument), else UPPERCASE hex (several arguments: their NUL separators).
-_MEASURE_PROCTITLE_HEX = re.compile(r'(?:[0-9A-F]{2}){1,128}')
-_MEASURE_PROCTITLE_TEXT = re.compile(r'"([\x21\x23-\x7e]{0,128})"')
+# M09: PROCTITLE (auditsc.c:1599-1636): at most MAX_PROCTITLE_AUDIT_LEN cmdline bytes (kernel/auditsc.c:81, bound
+# through the ABI coverage, ruling S2-R71 I3), as an untrusted string: quoted printable bytes (a single argument), else
+# UPPERCASE hex (several arguments: their NUL separators).
+_MAX_PROCTITLE_AUDIT_LEN = 128
+_MEASURE_PROCTITLE_HEX = re.compile(r'(?:[0-9A-F]{2}){1,%d}' % _MAX_PROCTITLE_AUDIT_LEN)
+_MEASURE_PROCTITLE_TEXT = re.compile(r'"([\x21\x23-\x7e]{0,%d})"' % _MAX_PROCTITLE_AUDIT_LEN)
 # M06: an AUDIT_GET reply's struct audit_status, eleven u32 words in this order (R13).
 _AUDIT_STATUS_LAYOUT = '<11I'
 _AUDIT_STATUS_WORDS = ('mask', 'enabled', 'failure', 'pid', 'rateLimit', 'backlogLimit', 'lost', 'backlog',
@@ -790,10 +792,12 @@ class _EventMeasure:
     groups' facts by serial) is never exported."""
     __slots__ = ('holding', 'current', 'status_before', 'status_install', 'held', 'pair_same_pid', 'last_kill',
                  'install_ms', 'drain_close_ms', 'install_groups', 'group_facts', 'markers', 'marker_sent',
-                 'barriers', 'health', 'lock_holds', 'killed_in_syscall')
+                 'barriers', 'health', 'lock_holds', 'killed_in_syscall', 'pair_check', 'task_exit', 'open_row',
+                 'status_before_ms')
 
     def __init__(self):
         self.holding, self.current, self.last_kill, self.marker_sent = False, None, None, None
+        self.pair_check, self.task_exit, self.open_row, self.status_before_ms = False, False, None, None
         self.status_before = self.status_install = self.install_ms = self.drain_close_ms = None
         self.held, self.pair_same_pid, self.install_groups, self.markers = [], [], [], []
         self.health, self.lock_holds, self.killed_in_syscall, self.group_facts = [], {}, [], {}
@@ -808,7 +812,8 @@ class _EventMeasure:
         """A plain, copied record of everything measured, and the owner's latched code (S2-R67 R6: a latch is measured
         as its code)."""
         return json.loads(json.dumps({
-            'statusBefore': self.status_before, 'statusInstall': self.status_install, 'held': self.held,
+            'statusBefore': self.status_before, 'statusBeforeMs': self.status_before_ms,
+            'statusInstall': self.status_install, 'held': self.held,
             'pairSamePid': self.pair_same_pid, 'installMs': self.install_ms, 'drainCloseMs': self.drain_close_ms,
             'installGroups': self.install_groups, 'markers': self.markers, 'barriers': self.barriers,
             'health': self.health, 'lockHolds': [[name] + values for name, values in sorted(self.lock_holds.items())],
@@ -1015,7 +1020,7 @@ class BootstrapEventOwner:
             # in the drain, bounded by the 1000 ms pending bound.
             self._install_done = True
             if self._measure is not None:
-                self._measure.install_ms = self._measure_since(self._install_started)
+                self._measure.install_ms = self._measure_install_since()
             if self._native_fence:
                 # P92 option (b), S2-D16: _install returns only after marker 1 has
                 # arrived. Held records pass through kauditd's hold queue before
@@ -1526,7 +1531,7 @@ class BootstrapEventOwner:
                 if 'success' in fields or 'exit' in fields:
                     self._terminate('EVENT_SOURCE_TERMINAL')
                 success, exit_code = True, None
-            elif self._measure is not None and self._measure_killed_in_syscall(text[match.end() + 1:], number):
+            elif self._measure is not None and self._measure.task_exit:
                 success, exit_code = False, None
             else:
                 try: exit_code = int(fields['exit'])
@@ -1704,7 +1709,7 @@ class BootstrapEventOwner:
         if self._kill_expected:
             self._terminate('EVENT_INSTALL_INCOMPLETE')
         if self._measure is not None:
-            self._measure.drain_close_ms = self._measure_since(self._install_started)
+            self._measure.drain_close_ms = self._measure_install_since()
         self._installed = True
 
     def _record(self, value):
@@ -1963,11 +1968,18 @@ class BootstrapEventOwner:
         value['pidSet' if before else 'pidIsReceiver'] = pid != 0 if before else pid == self._port.audit_receiver_pid
         return value
 
+    def _measure_install_since(self):
+        """M08 (C10-26): ms since _install's start on the event clock, without M06's measure-only AUDIT_GET (timed on
+        its own, statusBeforeMs), so it is the gate's install time (fix round 1, review m2)."""
+        elapsed, extra = self._measure_since(self._install_started), self._measure.status_before_ms
+        return None if elapsed is None else elapsed - extra if type(extra) is int else elapsed
+
     def _measure_status_before(self):
         """M06 (C10-22, C10-23): one AUDIT_GET after the audit socket opens and before the owner's AUDIT_SET registers
         it, so the status as found: any earlier receiver or configuration shows here. A refused exchange is recorded
-        as its kind and latches nothing."""
+        as its kind and latches nothing. The exchange is timed on its own (statusBeforeMs)."""
         self._measure.holding = True
+        began = self._measure_now()
         try:
             replies = self._audit_exchange('HEALTH', self._next_audit_sequence(), 'AUDIT_GET_DENIED')
             if (len(replies) != 1 or replies[0][0] != 1000 or replies[0][1] != 0
@@ -1979,62 +1991,107 @@ class BootstrapEventOwner:
             self._measure.status_before = {'kind': str(refused)}
         finally:
             self._measure.holding = False
+            self._measure.status_before_ms = self._measure_since(began)
 
     def _measure_audit(self, raw, observed):
-        """One AUDIT record of a measuring owner: the gate's own handling (_audit_record). A held record it would have
-        latched is kept as refused, with the gate's code, and latches nothing (S2-R67 R6)."""
+        """One AUDIT record of a measuring owner: the gate's own handling (_audit_record), so `admitted` is always the
+        gate's verdict (S2-R67 R6, S2-R70, S2-R71). A held record (M07's three kinds, or M25's task-exit SYSCALL) it
+        would have latched is kept as refused, with the gate's code, and latches nothing. While a kill pair is open,
+        the gate's own pair check runs first on any record but the pair's AUDIT_ANOM_ABEND: its refusal is recorded on
+        the open AUDIT_SECCOMP row (pairDropped) and the pair is dropped; a held record so refused keeps its refusal,
+        and any other record is then handled again, as the gate would with no pair open. Only _audit_records is
+        restored for that retry: nothing before the gate's pair check changes any other state (measure_events_test
+        guards it)."""
         measure = self._measure
-        outer, measure.holding, measure.current = (measure.holding, measure.current), False, None
+        outer = (measure.holding, measure.current, measure.pair_check, measure.task_exit)
+        counted = self._audit_records
         try:
-            self._audit_record(raw, observed)
-            if measure.current is not None:
-                measure.current['admitted'] = True
-        except _HeldRecordRefused as refused:
-            if measure.current is None:
-                raise
-            measure.current.update(admitted=False, refusal=str(refused))
+            for attempt in (1, 2):
+                measure.holding, measure.current, measure.pair_check, measure.task_exit = False, None, False, False
+                try:
+                    self._audit_record(raw, observed)
+                except _HeldRecordRefused as refused:
+                    if measure.pair_check:
+                        self._measure_drop_pair(str(refused))
+                        if measure.current is None and attempt == 1:
+                            self._audit_records = counted   # the same record, handled once more with no pair open
+                            continue
+                    if measure.current is None:
+                        raise
+                    measure.current.update(admitted=False, refusal=str(refused))
+                else:
+                    if measure.current is not None:
+                        measure.current['admitted'] = True
+                        if self._kill_open is not None and measure.current.get('kind') == 1326:
+                            measure.open_row = measure.current
+                break
         finally:
-            measure.holding, measure.current = outer
+            if self._kill_open is None:
+                measure.open_row = None
+            measure.holding, measure.current, measure.pair_check, measure.task_exit = outer
+
+    def _measure_drop_pair(self, code):
+        """I1 (S2-R71): the gate's pair check refused a record between a kill pair's halves. The drop is recorded with
+        the gate's code on the open AUDIT_SECCOMP row, and the open pair goes, so the order goes on being measured."""
+        if self._measure.open_row is not None:
+            self._measure.open_row['pairDropped'] = code
+        self._measure.open_row, self._kill_open = None, None
 
     def _measure_held(self, kind, body, serial):
-        """M07, M09 (before the gate handles the record): a held record (AUDIT_SECCOMP, AUDIT_ANOM_ABEND, AUDIT_KERNEL)
-        is recorded as a sanitized row, in arrival order, and its handling becomes non-latching; adjacent AUDIT_SECCOMP
-        and AUDIT_ANOM_ABEND records add whether they share a pid (never the pid). A held record carrying subj= (raw,
-        its character set not transcribed) or a repeated field name keeps its field names only, with that fixed kind
-        as `parse`. Any other record while a kill record awaits its pair drops that open pair, so the order is
-        measured instead of ending the run. During install the install groups' SYSCALL prefix and PROCTITLE facts are
-        kept by serial (M09)."""
+        """M07, M09, M25 (before the gate handles the record):
+        - a held record (AUDIT_SECCOMP, AUDIT_ANOM_ABEND, AUDIT_KERNEL) is recorded as a sanitized row, in arrival
+          order, and its handling becomes non-latching; adjacent AUDIT_SECCOMP and AUDIT_ANOM_ABEND records add whether
+          they share a pid (never the pid; null when either has none). A held record carrying subj= (raw, its character
+          set not transcribed) keeps only the field names before it, and one with a repeated field name its names, each
+          with that fixed kind as `parse` and no value;
+        - any other record while a kill pair is open has its handling made non-latching too, so the gate's pair check
+          is recorded (_measure_audit);
+        - a task-exit SYSCALL record (its fixed prefix without success=/exit=, not exit or exit_group) is M25's: its
+          row is recorded and every check of its handling becomes non-latching (S2-R71 I2);
+        - during install the install groups' SYSCALL prefix and PROCTITLE facts are kept by serial (M09)."""
         measure, order = self._measure, self._audit_records
         pairs = _AUDIT_FIELD.findall(body)
         fields = dict(pairs)
         # The held-record kinds whose handling measure mode records instead of terminating (S2-R67 R6): AUDIT_SECCOMP,
         # AUDIT_ANOM_ABEND and AUDIT_KERNEL (abi_coverage_test COMPARE_SITES 'event_measure_kinds').
         if kind in (1326, 1701, 2000):
+            names = [name for name, _ in pairs]
             parse = ('SUBJ_UNTRANSCRIBED' if 'subj' in fields
                      else 'DUPLICATE_FIELD' if len(fields) != len(pairs) else None)
             if parse is not None:
-                fields = {}
+                names, fields = names[:names.index('subj')] if 'subj' in fields else names, {}
             comm = _MEASURE_COMM.fullmatch(fields.get('comm', ''))
             exe = _MEASURE_EXE.fullmatch(fields.get('exe', ''))
             path = exe.group(1) if exe is not None and not exe.group(1).startswith('/proc/') else None
-            row = {'kind': kind, 'order': order, 'installed': self._installed, 'fields': [name for name, _ in pairs],
+            row = {'kind': kind, 'order': order, 'installed': self._installed, 'fields': names,
                    'values': {name: fields[name] for name in _MEASURE_LITERAL_FIELDS
                               if _MEASURE_LITERAL.fullmatch(fields.get(name, '')) is not None},
                    'commDigits': None if comm is None else len(comm.group(1)), 'exe': path,
-                   'exeKind': ('PATH' if path is not None else 'NULL' if fields.get('exe') == '(null)'
-                               else 'HEX' if _MEASURE_UNTRUSTED_HEX.fullmatch(fields.get('exe', '')) is not None
+                   'exeKind': (None if 'exe' not in fields else 'PATH' if path is not None
+                               else 'NULL' if fields['exe'] == '(null)'
+                               else 'HEX' if _MEASURE_UNTRUSTED_HEX.fullmatch(fields['exe']) is not None
                                else 'OTHER'),
-                   'parse': parse, 'admitted': None, 'refusal': None}
+                   'parse': parse, 'pairDropped': None, 'admitted': None, 'refusal': None}
             measure.append(measure.held, row)
             measure.current, measure.holding = row, True
             last = measure.last_kill
             if kind == 1701 and last is not None and last[0] == order - 1 and parse is None:
-                measure.append(measure.pair_same_pid, fields.get('pid') == last[1])
+                pid = fields.get('pid')
+                measure.append(measure.pair_same_pid, None if None in (pid, last[1]) else pid == last[1])
             measure.last_kill = (order, fields.get('pid')) if kind == 1326 and parse is None else None
         else:
             measure.last_kill = None
         if kind != 1701 and self._kill_open is not None:
-            self._kill_open = None
+            measure.pair_check, measure.holding = True, True
+            return   # the gate's pair check refuses it; _measure_audit then handles it again
+        if kind == 1300:
+            prefix = _MEASURE_SYSCALL_PREFIX.match(body)
+            number = None if prefix is None else int(prefix['syscall'])
+            if prefix is not None and prefix['success'] is None and number not in (93, 94):
+                row = {'syscall': number, 'per': prefix['per'], 'items': int(prefix['items']), 'admitted': None,
+                       'refusal': None}
+                measure.append(measure.killed_in_syscall, row)
+                measure.current, measure.holding, measure.task_exit = row, True, True
         if not self._installed and kind in (1300, 1327) and (serial in measure.group_facts
                                                              or len(measure.group_facts) < _MEASURE_ROWS):
             facts = measure.group_facts.setdefault(serial, {})
@@ -2065,19 +2122,6 @@ class BootstrapEventOwner:
             'items': facts.get('items'), 'per': facts.get('per'), 'success': facts.get('success'),
             'exit': facts.get('exit'), 'parse': facts.get('parse'),
             'proctitleBytes': facts.get('proctitleBytes'), 'proctitleHex': facts.get('proctitleHex')})
-
-    def _measure_killed_in_syscall(self, body, number):
-        """M25 (C10-29, R-KILL-IN-SYSCALL-UNPARSEABLE): a SYSCALL record whose fixed prefix has neither success= nor
-        exit= (return_valid AUDITSC_INVALID: logged by __audit_free on the task-exit path, auditsc.c:1843-1850, so a
-        task that ended inside an audited syscall) is recorded, its syscall number, its per= and its items, and kept in
-        its group as a failed syscall with no exit. One whose prefix carries them, or does not parse, stays the gate's
-        (True only for neither). Only the prefix is read (_MEASURE_SYSCALL_PREFIX)."""
-        prefix = _MEASURE_SYSCALL_PREFIX.match(body)
-        if prefix is None or prefix['success'] is not None:
-            return False
-        self._measure.append(self._measure.killed_in_syscall,
-                             {'syscall': number, 'per': prefix['per'], 'items': int(prefix['items'])})
-        return True
 
     def _measure_marker(self, number):
         """M10 (C10-34): marker NUMBER's round trip, its send to its record's consumption on the event clock, and

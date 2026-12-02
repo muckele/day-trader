@@ -510,34 +510,36 @@ def _status(status):
 
 def _m06(composed):
     """M06 (C10-22, C10-23): the AUDIT_GET reply before the event owner's AUDIT_SET registers it (the status as found:
-    any earlier receiver or configuration) and at install (the owner's first health check), and the owner's latched
-    code."""
+    any earlier receiver or configuration), that measure-only exchange's own ms (beforeSetMs; M08 excludes it), the
+    status at install (the owner's first health check), and the owner's latched code."""
     events = _events_of(composed)
-    return {'beforeSet': _status(events['statusBefore']), 'atInstall': _status(events['statusInstall']),
-            'latched': _optional_token(events['latched'])}
+    return {'beforeSet': _status(events['statusBefore']), 'beforeSetMs': events['statusBeforeMs'],
+            'atInstall': _status(events['statusInstall']), 'latched': _optional_token(events['latched'])}
 
 
 def _m07(composed):
     """M07 (X1; C10-18, C10-24): the held records in arrival order: kind, stream position, whether the install drain
     had closed, field names, the fixed-literal values of uid gid auid ses sig arch syscall compat code res, the comm
-    digit count, exe as a literal path (or its kind: PATH, NULL, HEX, OTHER), a record the measurement could not read
-    (`parse`: SUBJ_UNTRANSCRIBED, DUPLICATE_FIELD; then field names only), and whether the gate's handling admitted
-    it (else its code);
-    and for each adjacent AUDIT_SECCOMP/AUDIT_ANOM_ABEND pair whether it shares a pid, never the pids."""
+    digit count, exe as a literal path (or its kind: PATH, NULL, HEX, OTHER; null with no exe), a record the
+    measurement could not read (`parse`: SUBJ_UNTRANSCRIBED, DUPLICATE_FIELD; then field names only), whether the
+    gate's handling admitted it (else its code), and on an AUDIT_SECCOMP row whose pair the gate's pair check dropped,
+    that check's code (pairDropped); and for each adjacent AUDIT_SECCOMP/AUDIT_ANOM_ABEND pair whether it shares a pid
+    (null when either has none), never the pids."""
     events = _events_of(composed)
     rows = [{'kind': row['kind'], 'order': row['order'], 'installed': row['installed'],
              'fields': [_token(name) for name in row['fields']],
              'values': {name: _token(value) for name, value in row['values'].items()},
-             'commDigits': row['commDigits'], 'exe': _path(row['exe']), 'exeKind': _token(row['exeKind']),
-             'parse': _optional_token(row['parse']), 'admitted': row['admitted'],
-             'refusal': _optional_token(row['refusal'])} for row in events['held']]
-    return {'records': rows, 'pairSamePid': [value is True for value in events['pairSamePid']],
+             'commDigits': row['commDigits'], 'exe': _path(row['exe']), 'exeKind': _optional_token(row['exeKind']),
+             'parse': _optional_token(row['parse']), 'pairDropped': _optional_token(row['pairDropped']),
+             'admitted': row['admitted'], 'refusal': _optional_token(row['refusal'])} for row in events['held']]
+    return {'records': rows, 'pairSamePid': [None if value is None else value is True
+                                             for value in events['pairSamePid']],
             'latched': _optional_token(events['latched'])}
 
 
 def _m08(composed):
     """M08 (C10-26): install's steps and the install drain's close, each in ms from _install's start (the P87 bound
-    counts from there), on the event clock."""
+    counts from there), on the event clock, less M06's measure-only AUDIT_GET (timed on its own: beforeSetMs)."""
     events = _events_of(composed)
     return {'installMs': events['installMs'], 'drainCloseMs': events['drainCloseMs'],
             'latched': _optional_token(events['latched'])}
@@ -577,8 +579,10 @@ def _m11(composed):
 
 def _m25(composed):
     """M25 (C10-29; R-KILL-IN-SYSCALL-UNPARSEABLE): each SYSCALL record whose fixed prefix has neither success= nor
-    exit= (logged on the task-exit path) the owner saw: its syscall number, per= and items."""
-    return {'records': [{'syscall': row['syscall'], 'per': _optional_token(row['per']), 'items': row['items']}
+    exit= (logged on the task-exit path) the owner saw: its syscall number, per= and items, and whether the gate's
+    handling of the rest of it admitted it (else its code: an unknown pid, the syscall list, arch, a bound)."""
+    return {'records': [{'syscall': row['syscall'], 'per': _optional_token(row['per']), 'items': row['items'],
+                         'admitted': row['admitted'], 'refusal': _optional_token(row['refusal'])}
                         for row in _events_of(composed)['killedInSyscall']]}
 
 

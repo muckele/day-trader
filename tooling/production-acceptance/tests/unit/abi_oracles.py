@@ -265,4 +265,5 @@ ORACLES = {
     'TIOCEXCL': 0x540C,  # linux-6.8/include/uapi/asm-generic/ioctls.h:31 #define TIOCEXCL 0x540C (= 21516); inside #ifndef __ASM_GENERIC_IOCTLS_H (:2); arm64 has no uapi/asm/ioctls.h, so asm-generic applies
     'CLOCK_REALTIME': 0,  # linux-6.8/include/uapi/linux/time.h:49 #define CLOCK_REALTIME 0; inside #ifndef _UAPI_LINUX_TIME_H (:2); no arm64 override
     '__NR_clock_settime': 112,  # linux-6.8/include/uapi/asm-generic/unistd.h:316 #define __NR_clock_settime 112; inside #if defined(__ARCH_WANT_TIME32_SYSCALLS) || __BITS_PER_LONG != 32 (:315), true on arm64 (64-bit, and uapi/asm/unistd.h defines __ARCH_WANT_TIME32_SYSCALLS); no arm64 override
+    'MAX_PROCTITLE_AUDIT_LEN': 128,  # linux-6.8/kernel/auditsc.c:81 #define MAX_PROCTITLE_AUDIT_LEN 128; file scope, no condition; whole-archive grep finds only this #define (other hits are uses at auditsc.c:1616 and :1620), no override
 }

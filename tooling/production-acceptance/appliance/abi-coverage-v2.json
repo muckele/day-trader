@@ -1450,6 +1450,18 @@
       "width": 32
     },
     {
+      "conditions": [],
+      "declaration": "#define MAX_PROCTITLE_AUDIT_LEN 128",
+      "firstLine": 81,
+      "id": "MAX_PROCTITLE_AUDIT_LEN",
+      "lastLine": 81,
+      "memberPath": "linux-6.8/kernel/auditsc.c",
+      "memberSHA256": "69a9c1422b91ed9d687cc9a369255497b803b7726a894a10412d009e21b39794",
+      "signed": true,
+      "value": 128,
+      "width": 32
+    },
+    {
       "conditions": [
         "#ifndef _LINUX_FS_H"
       ],
