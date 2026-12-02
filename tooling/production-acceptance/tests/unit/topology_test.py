@@ -4609,6 +4609,17 @@ class NativeTopologyPortTests(unittest.TestCase):
         port, rec, _ = native_topology()
         source = port.devices
         rec.virtio_drivers = EXPECTED_DRIVERS + ('virtio_net',); self.assertRaisesRegex(topology.TopologyError, 'DEVICE_DENIED', source.observe, authority())
+        # Task 17 checkpoint review I1 (F1): the driver set is exactly the pinned one, not a superset of it. A second
+        # entropy, console or vsock device carries a pinned driver and maps to the HOST_DEVICES labels already
+        # observed, so only the exact-set comparison refuses it (a second block device, below, would otherwise be
+        # refused by its `ro` read). Each is refused before the `ro` read opens anything: the driver set's refusal.
+        for name, extra in (('a second entropy device', 'virtio_rng'), ('a second console', 'virtio_console'),
+                            ('a second vsock device', 'vmw_vsock_virtio_transport')):
+            with self.subTest(case=name):
+                del rec.opens[:]
+                rec.virtio_drivers = EXPECTED_DRIVERS + (extra,)
+                self.assertRaisesRegex(topology.TopologyError, '^DEVICE_DENIED$', source.observe, authority())
+                self.assertEqual(rec.opens, [])
         for name, drivers in (('a second block device', EXPECTED_DRIVERS + ('virtio_blk',)),
                               ('a balloon', EXPECTED_DRIVERS + ('virtio_balloon',)),
                               ('a device with no driver bound', EXPECTED_DRIVERS + (None,)),
