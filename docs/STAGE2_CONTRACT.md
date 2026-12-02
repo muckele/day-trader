@@ -1134,7 +1134,13 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
       - A host clock failure at any supervision instant, the stop's included, fails supervision; it is never logged as an instant (M7).
     - `SupervisionOutcome` carries the checks issued and verified, the window, the guest's TERMINAL, whether every owned cleanup is proven, and how the guest stopped. Task 15 builds the receipt's supervision fields from it.
   - **Initial challenge.** It keeps C2's 120000 ms deadline on host monotonic time. An overrun during the probe epoch or role start is a distinct terminal, never widened (CONTRACT C2, R4). M15 measures the probe epoch and `begin()` durations.
-  - **Window length** is a plan choice. The owner may lengthen it by changing one constant (`SupervisionSchedule.standard`), with no other code change. A longer window means a longer run and more exposure to the 20-minute run cap (S2-D21 option B).
+  - **Window length** is a plan choice. The owner may lengthen it, but not by changing one constant (Task 17 checkpoint review m6, ruling S2-R74; corrects "by changing one constant (`SupervisionSchedule.standard`), with no other code change"). The number of checks lives in four places that change together:
+    - `SupervisionSchedule.standard` (the host's schedule, with its `intervalMs` and `windowMs`);
+    - `GateReceipt.requiredChecks` (the receipt writer's rule);
+    - `REQUIRED_CHECKS` in `appliance/verify_gate_receipt.py` (the verifier's rule);
+    - S12's verdict rule (`verified == currentChecks == 15`) and this clause's schedule line.
+
+    `the_required_check_count_is_one_number_in_every_place` (`GateReceiptTests`) binds the four, so changing one alone fails that test, not only every run (`SUPERVISION_INCOMPLETE`, or the verifier's `VERDICT`). The Python reference writer (`tests/unit/gate_receipt_reference.py`) spells the number as well, and the GATE_RECEIPT vectors bind it to the Swift writer. A longer window means a longer run and more exposure to the 20-minute run cap (S2-D21 option B).
   - **Effect on the residual:** it narrows `R-INFLIGHT-PRODUCER` (S2); it does not close it.
 - **Owning task:** Task 4 (fenced stop), Task 12 (guest side), Task 13 (host schedule), Task 14b (every terminal path; the drift path's wait), Task 15 (verdict).
 

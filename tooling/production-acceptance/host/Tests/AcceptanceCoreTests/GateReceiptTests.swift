@@ -453,6 +453,36 @@ private func freshDirectory() throws -> URL {
         }
     }
 
+    // Task 17 checkpoint review m6 (ruling S2-R74; contract S12, S13): the number of supervised checks lives in more places
+    // than SupervisionSchedule.standard: GateReceipt.requiredChecks (the writer's rule), the verifier's REQUIRED_CHECKS,
+    // S12's verdict rule and S13's schedule line. They must be one number, so a change to one alone fails this test, not
+    // only every run (SUPERVISION_INCOMPLETE or the verifier's VERDICT).
+    @Test func the_required_check_count_is_one_number_in_every_place() throws {
+        var root = URL(fileURLWithPath:#filePath)
+        for _ in 0..<6 { root = root.deletingLastPathComponent() }
+        let verifier = try String(contentsOf:root.appendingPathComponent("tooling/production-acceptance/appliance/verify_gate_receipt.py"),
+                                  encoding:.utf8)
+        let contract = try String(contentsOf:root.appendingPathComponent("docs/STAGE2_CONTRACT.md"),encoding:.utf8)
+        // The decimal right after each occurrence of PREFIX in TEXT (a line prefix when LINE is set).
+        func numbers(_ text:String, after prefix:String, line:Bool = false) -> [Int] {
+            text.components(separatedBy:"\n").flatMap { row -> [Int] in
+                let parts = row.components(separatedBy:prefix)
+                return parts.indices.dropFirst().compactMap { index -> Int? in
+                    guard !line || (index == 1 && parts[0].isEmpty) else { return nil }
+                    return Int(String(parts[index].prefix { "0123456789".contains($0) }))
+                }
+            }
+        }
+        let standard = SupervisionSchedule.standard
+        #expect(standard.valid)
+        #expect(GateReceipt.requiredChecks == standard.checks)
+        #expect(numbers(verifier,after:"REQUIRED_CHECKS = ",line:true) == [standard.checks])
+        let rule = numbers(contract,after:"`supervision.verified == supervision.currentChecks == ")
+        #expect(!rule.isEmpty && rule.allSatisfy { $0 == standard.checks })
+        #expect(contract.contains("(`SupervisionSchedule { checks: \(standard.checks), intervalMs: \(standard.intervalMs), "
+                                  + "windowMs: \(standard.windowMs) }`)"))
+    }
+
     // Review M5: an admission proof is this run's: its runID is the identity's runId, its manifest identity the
     // appliance's manifest digest. Another run's or another manifest's proof is never recorded.
     @Test func an_admission_proof_of_another_run_or_manifest_is_refused() throws {
