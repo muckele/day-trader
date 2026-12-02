@@ -642,35 +642,126 @@ class MeasurementCompositionTests(unittest.TestCase):
         return port
 
     def test_measurement_composition_takes_begins_acquisitions_then_stops(self):
-        """Q1, R7, R8: probe, roles, proxy, runtime in begin()'s order, each timed on the composition's clock (M15);
-        READY and the TERMINAL of the PROXY child's stop timed (M18); then the stop: the event owner never installed,
-        no current source bound, no capture; the roles stopped. It runs once."""
+        """Q1, R5, R7, R8 (Task 16b-2 completes it): probe, roles, proxy, runtime, event and current-source in
+        begin()'s order, each timed on the composition's clock (M15's acquisitions complete); READY and the TERMINAL of
+        the PROXY child's stop timed (M18); then R5: two barriers back to back, the 2000 ms hold, one more barrier, and
+        the stop: the event owner first (STOPPED, its record read), the PROXY child, the roles. The current source
+        refuses every current check; there is no capture. It runs once."""
         h, seal, captured = ct.BootstrapOwnedCompositionTests.Harness(self), c.measure_seal(), []
         qualify, ready, stop = p.qualify_probe_epoch, HT.ProxyChildAuthority._ready, HT.ProxyChildAuthority.stop_owned
-        def timed(advance, original):
+        barrier, owner_stop = HT.BootstrapEventOwner.barrier, HT.BootstrapEventOwner.stop_owned
+        def timed(advance, original, name=None):
             def call(*args, **kwargs):
-                value = original(*args, **kwargs); h.clock.mono += advance; return value
+                value = original(*args, **kwargs); h.clock.mono += advance
+                if name: h.timeline.append(name)
+                return value
             return call
         with mock.patch.object(p, 'qualify_probe_epoch', timed(50, qualify)), \
                 mock.patch.object(HT.ProxyChildAuthority, '_ready', timed(7, ready)), \
-                mock.patch.object(HT.ProxyChildAuthority, 'stop_owned', timed(9, stop)), \
+                mock.patch.object(HT.ProxyChildAuthority, 'stop_owned', timed(9, stop, 'proxy-stop')), \
+                mock.patch.object(HT.BootstrapEventOwner, 'barrier', timed(3, barrier, 'barrier')), \
+                mock.patch.object(HT.BootstrapEventOwner, 'stop_owned', timed(0, owner_stop, 'event-stop')), \
                 mock.patch.object(HT.BootstrapComposition, '_capture', lambda *args: captured.append(args)):
             composition, stack = h.measurement(seal)
             with stack:
                 record = composition.run()
         self.assertEqual([row[:2] for row in record['acquisitions']],
-                         [['probe', 'OBSERVED'], ['roles', 'OBSERVED'], ['proxy', 'OBSERVED'], ['runtime', 'OBSERVED']])
+                         [['probe', 'OBSERVED'], ['roles', 'OBSERVED'], ['proxy', 'OBSERVED'], ['runtime', 'OBSERVED'],
+                          ['event', 'OBSERVED'], ['current-source', 'OBSERVED']])
+        self.assertTrue(all(type(row[2]) is int for row in record['acquisitions']))
         self.assertEqual(record['acquisitions'][0][2], 50)
         self.assertEqual(record['proxy'], {'ready': True, 'readyMs': 7, 'readyKind': None, 'stop': 'STOPPED',
                                            'terminalMs': 9})
-        self.assertEqual((record['stop'], record['ended']), ('STOPPED', None))
+        self.assertEqual(record['barriers'], [['OBSERVED', 3, None]] * 3)
+        self.assertEqual((record['eventStop'], record['events']['latched'], record['stop'], record['ended']),
+                         ('STOPPED', 'STOPPED', 'STOPPED', None))
         self.assertIs(type(record['epoch']), p.MeasuredProbeEpoch)
-        self.assertEqual((h.timeline[:2], sorted(h.timeline[2:])), (['probes', 'roles'], ['proxy', 'proxy-loop-owner']))
-        self.assertEqual((h.event_native.opened, captured, h.roles._source), ([], [], None))
+        tail = [step for step in h.timeline if step in ('barrier', ('hold', 2000), 'event-stop', 'proxy-stop')]
+        self.assertEqual(tail, ['barrier', 'barrier', ('hold', 2000), 'barrier', 'event-stop', 'proxy-stop'])
+        self.assertEqual(h.timeline[:2], ['probes', 'roles'])
+        self.assertEqual(captured, [])
+        with self.assertRaisesRegex(HT.TopologyError, DENIED):
+            h.roles._source.require_current()
         self.assertEqual(sorted(h.role_finite.stopped), sorted(handoff.attestation.pid
                                                                for handoff in h.roles._handoffs.values()))
         with self.assertRaisesRegex(HT.TopologyError, DENIED):
             composition.run()
+
+    def test_no_fork_after_install_until_the_event_owner_records_stopped(self):
+        """Global constraint (S2-R60 Q1): every fork of the run (the probe families and the role spawns, through both
+        kernel ports) comes before the event owner is installed, and none comes until it has recorded STOPPED."""
+        h, seal, timeline = ct.BootstrapOwnedCompositionTests.Harness(self), c.measure_seal(), []
+        install, owner_stop = HT.LinuxBootstrapEventSource.install, HT.BootstrapEventOwner.stop_owned
+        def installing(*args, **kwargs):
+            owner = install(*args, **kwargs)
+            timeline.append('installed')
+            return owner
+        def stopping(owner, *args):
+            receipt = owner_stop(owner, *args)
+            timeline.append('stopped:' + owner.latched_code())
+            return receipt
+        def forking(kernel):
+            spawn = kernel.spawn_waiting
+            def call(*args, **kwargs):
+                timeline.append('fork')
+                return spawn(*args, **kwargs)
+            return call
+        with mock.patch.object(HT.LinuxBootstrapEventSource, 'install', staticmethod(installing)), \
+                mock.patch.object(HT.BootstrapEventOwner, 'stop_owned', stopping), \
+                mock.patch.object(h.fixture.kernel, 'spawn_waiting', forking(h.fixture.kernel)), \
+                mock.patch.object(h.role_kernel, 'spawn_waiting', forking(h.role_kernel)):
+            composition, stack = h.measurement(seal)
+            with stack:
+                record = composition.run()
+        self.assertIn('installed', timeline, 'the event owner was never installed')
+        self.assertEqual(record['eventStop'], 'STOPPED')
+        self.assertGreater(timeline.count('fork'), len(CATALOGUE))
+        installed, stopped = timeline.index('installed'), timeline.index('stopped:STOPPED')
+        self.assertEqual(timeline[installed:stopped + 1], ['installed', 'stopped:STOPPED'])
+        self.assertNotIn('fork', timeline[installed:])
+
+    def test_event_items_report_the_owners_record(self):
+        """M06-M11 and M25 from the composition record's event owner record, each sanitized; an event acquisition that
+        never ran fails them all with the kind that ended the run; one that failed still reports what the owner
+        recorded."""
+        run = mt.measure(composition=mt.CannedComposition(mt.canned_record()), devices=mt.CannedDevices())
+        status = mt.CANNED_STATUS
+        self.assertEqual(run.value_of('M06'), {'beforeSet': dict(status, pidSet=False),
+                                               'atInstall': dict(status, failure=0, backlogLimit=256,
+                                                                 pidIsReceiver=True), 'latched': 'STOPPED'})
+        m07 = run.value_of('M07')
+        self.assertEqual([(row['kind'], row['order'], row['admitted']) for row in m07['records']],
+                         [(2000, 1, True), (1326, 2, True), (1701, 3, True)])
+        self.assertEqual(m07['records'][1]['values']['syscall'], '1073741996')
+        self.assertEqual((m07['pairSamePid'], m07['records'][2]['exe']),
+                         ([True], '/opt/acceptance/tests/fixtures/alternate-entry'))
+        self.assertEqual(run.value_of('M08'), {'installMs': 12, 'drainCloseMs': 15, 'latched': 'STOPPED'})
+        self.assertEqual(run.value_of('M09')['groups'][1], {'install': 1, 'configs': 1, 'a0': '3', 'a1': 'ffffd8a0',
+                                                           'a2': '420', 'a3': '0', 'items': 0, 'per': None,
+                                                           'success': 'yes', 'exit': 1056, 'parse': None,
+                                                           'proctitleBytes': 9, 'proctitleHex': True})
+        self.assertEqual(run.value_of('M10'), {'markers': mt.canned_events()['markers'],
+                                               'barriers': [['OBSERVED', 6, None], ['OBSERVED', 5, None],
+                                                            ['OBSERVED', 7, None]]})
+        m11 = run.value_of('M11')
+        self.assertEqual((m11['maxIntervalMs'], m11['holdMs'], m11['lockHolds'][1]), (51, 2000, ['barrier', 3, 9, 20]))
+        self.assertEqual(run.value_of('M25'), {'records': [{'syscall': 221, 'per': None, 'items': 2}]})
+        self.assertEqual(m07['records'][0]['parse'], None)
+        unsafe = mt.canned_events(held=[mt.canned_held(1701, 4, exe='/proc/7/exe')])
+        self.assertEqual(mt.measure(composition=mt.CannedComposition(mt.canned_record(events=unsafe)))
+                         .value_of('M07')['records'][0]['exe'], None)
+        failed = mt.canned_record(acquisitions=mt.canned_record()['acquisitions'][:4]
+                                  + [['event', 'FAILED', 30, 'EVENT_INSTALL_INCOMPLETE']],
+                                  events=mt.canned_events(latched='EVENT_INSTALL_INCOMPLETE'), barriers=[],
+                                  holdMs=None, ended='EVENT_INSTALL_INCOMPLETE')
+        run = mt.measure(composition=mt.CannedComposition(failed))
+        self.assertEqual([run.status_of(item) for item in mt.EVENT_ITEMS], ['OBSERVED'] * 7)
+        self.assertEqual(run.value_of('M08')['latched'], 'EVENT_INSTALL_INCOMPLETE')
+        early = mt.canned_record(acquisitions=mt.canned_record()['acquisitions'][:3], events=None, barriers=[],
+                                 holdMs=None, ended='BOOTSTRAP_FAILED')
+        run = mt.measure(composition=mt.CannedComposition(early))
+        self.assertEqual({item: run.value_of(item) for item in mt.EVENT_ITEMS},
+                         dict.fromkeys(mt.EVENT_ITEMS, {'kind': 'BOOTSTRAP_FAILED'}))
 
     def test_measurement_composition_is_sealed_and_mints_nothing(self):
         """Q1 (no-mint): it is built only under a MeasureSeal; it keeps no authority, capability or key; a run builds no
@@ -680,7 +771,7 @@ class MeasurementCompositionTests(unittest.TestCase):
             with self.subTest(seal=seal), self.assertRaisesRegex(HT.TopologyError, DENIED):
                 HT.MeasurementComposition(seal, binding=h.binding, role_config=h.role_config, fixtures=h.fixture,
                                           proxy_entry=lambda *args: None, proxy_policy=h.child_admission,
-                                          cleanup_budget=h.budget)
+                                          cleanup_budget=h.budget, events=h.events)
         self.assertEqual([name for name in HT.MeasurementComposition.__slots__
                           if any(word in name for word in ('expected', 'authority', 'capability', 'key', 'proof'))], [])
         made = []
@@ -817,7 +908,8 @@ class MeasurementCompositionTests(unittest.TestCase):
         self.assertEqual(m14['rows'], mt.canned_rows())
         self.assertEqual(run.value_of('M15'), {
             'acquisitions': [['probe', 'OBSERVED', 900, None], ['roles', 'OBSERVED', 120, None],
-                             ['proxy', 'OBSERVED', 30, None], ['runtime', 'OBSERVED', 8, None]],
+                             ['proxy', 'OBSERVED', 30, None], ['runtime', 'OBSERVED', 8, None],
+                             ['event', 'OBSERVED', 25, None], ['current-source', 'OBSERVED', 1, None]],
             'epochMs': 900, 'operationMs': list(range(1, len(CATALOGUE) + 1)), 'rehashMs': [40] * 6})
         self.assertEqual(run.value_of('M18'), {'ready': True, 'readyMs': 12, 'readyKind': None, 'stop': 'STOPPED',
                                                'terminalMs': 20, 'exitCode': 0})
@@ -826,9 +918,11 @@ class MeasurementCompositionTests(unittest.TestCase):
         failed = mt.canned_record(acquisitions=[['probe', 'OBSERVED', 900, None], ['roles', 'FAILED', 3, 'BOOTSTRAP_FAILED']],
                                   ended='BOOTSTRAP_FAILED', proxy=None)
         run = mt.measure(composition=mt.CannedComposition(failed))
-        self.assertEqual([run.status_of(item) for item in mt.COMPOSED_ITEMS],
+        self.assertEqual([run.status_of(item) for item in ('M12', 'M13', 'M14', 'M15', 'M18', 'M21', 'M22')],
                          ['OBSERVED', 'OBSERVED', 'OBSERVED', 'OBSERVED', 'FAILED', 'OBSERVED', 'OBSERVED'])
         self.assertEqual(run.value_of('M18'), {'kind': 'BOOTSTRAP_FAILED'})
+        self.assertEqual({item: run.value_of(item) for item in mt.EVENT_ITEMS},   # Task 16b-2: never reached
+                         dict.fromkeys(mt.EVENT_ITEMS, {'kind': 'BOOTSTRAP_FAILED'}))
         no_epoch = mt.canned_record(acquisitions=[['probe', 'FAILED', 1, 'PROBE_EPOCH_UNAVAILABLE']], epoch=None,
                                     ended='PROBE_EPOCH_UNAVAILABLE')
         run = mt.measure(composition=mt.CannedComposition(no_epoch))
@@ -899,7 +993,7 @@ class MeasurementCompositionTests(unittest.TestCase):
             return Started()
         composition = HT.MeasurementComposition(seal, binding=h.binding, role_config=h.role_config, fixtures=h.fixture,
                                                 proxy_entry=entry, proxy_policy=h.child_admission,
-                                                cleanup_budget=h.budget)
+                                                cleanup_budget=h.budget, events=h.events)
         with stack:
             record = composition.run()
         self.assertEqual([row[:2] + row[3:] for row in record['acquisitions']],
@@ -1016,11 +1110,14 @@ class SealTests(unittest.TestCase):
                                 calls.setdefault(name, set()).add((path.name, owner.name))
                             if any(keyword.arg == 'measure' for keyword in node.keywords):
                                 calls.setdefault('measure=', set()).add((path.name, owner.name))
-        # measure= is passed by the measurement composition's run (to the epoch and the roles), and, as the decode mode
-        # the sealed epoch chose, by the probe fixtures' own run (S2-R67 R1).
+        # measure= is passed by the measurement composition's run (to the epoch and the roles) and its event install
+        # (Task 16b-2), by the event source's install (to the owner it builds), and, as the decode mode the sealed epoch
+        # chose, by the probe fixtures' own run (S2-R67 R1).
         self.assertEqual(calls, {'measure_seal': {('measure.py', 'main'), ('topology.py', 'measure_seal')},
                                  'MeasureSeal': {('confinement.py', 'measure_seal')},
                                  'measure=': {('topology.py', 'MeasurementComposition'), ('topology.py', 'run'),
+                                              ('topology.py', '_install_events'),
+                                              ('topology.py', 'LinuxBootstrapEventSource'), ('topology.py', 'install'),
                                               ('confinement_probe.py', '_ProbeFixturesCore'),
                                               ('confinement_probe.py', '_run_confined')}})
 

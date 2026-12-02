@@ -1534,7 +1534,7 @@ class BootstrapOwnedCompositionTests(unittest.TestCase):
             stack=self.patches()
             return t.MeasurementComposition(seal,binding=self.binding,role_config=self.role_config,
                 fixtures=self.fixture,proxy_entry=self.stand_in_entry(stack),proxy_policy=self.child_admission,
-                cleanup_budget=self.budget),stack
+                cleanup_budget=self.budget,events=self.events),stack
 
         def patches(self):
             stack=contextlib.ExitStack()
@@ -1553,6 +1553,9 @@ class BootstrapOwnedCompositionTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(proxy_fixture,'proxy',t._PROXY))
             stack.enter_context(mock.patch.object(topology_fixture,'topology',t))
             stack.enter_context(mock.patch.object(topology_fixture,'confinement',c))
+            # Task 16b-2 (S2-R67 R5): the measurement composition's 2000 ms hold is recorded, never slept.
+            stack.enter_context(mock.patch.object(t,'_measurement_hold',
+                                                  lambda ms:self.timeline.append(('hold',ms))))
             return stack
 
         def stand_in_entry(self,stack):

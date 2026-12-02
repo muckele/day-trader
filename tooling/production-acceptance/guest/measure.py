@@ -484,6 +484,104 @@ def _m18(composed):
             'exitCode': codes[-1] if codes else None}
 
 
+# --- the event owner's items (Task 16b-2; S2-R67 R5, R6) ------------------------------------------------------------
+def _events_of(composed):
+    """The measuring event owner's record, when the event acquisition was taken (installed, or failed with the owner it
+    carried); else MeasureError with the kind that ended the run first."""
+    record = _composed(composed, 'event')
+    if record['events'] is None:
+        raise MeasureError(record['ended'] or 'EVENTS_UNAVAILABLE')
+    return record['events']
+
+
+def _path(text):
+    """A literal absolute path (the kill records' exe), or None: never a /proc/<pid> path."""
+    return (text if type(text) is str and text.startswith('/') and len(text) <= _LITERAL_LIMIT
+            and _LITERAL.fullmatch(text) is not None and _PROC_PID.search(text) is None else None)
+
+
+def _status(status):
+    """One M06 status: the struct audit_status words by name (the pid word as a boolean), or a refused exchange's
+    kind."""
+    if status is None or 'kind' in status:
+        return None if status is None else {'kind': _token(status['kind'])}
+    return dict(status)
+
+
+def _m06(composed):
+    """M06 (C10-22, C10-23): the AUDIT_GET reply before the event owner's AUDIT_SET registers it (the status as found:
+    any earlier receiver or configuration) and at install (the owner's first health check), and the owner's latched
+    code."""
+    events = _events_of(composed)
+    return {'beforeSet': _status(events['statusBefore']), 'atInstall': _status(events['statusInstall']),
+            'latched': _optional_token(events['latched'])}
+
+
+def _m07(composed):
+    """M07 (X1; C10-18, C10-24): the held records in arrival order: kind, stream position, whether the install drain
+    had closed, field names, the fixed-literal values of uid gid auid ses sig arch syscall compat code res, the comm
+    digit count, exe as a literal path (or its kind: PATH, NULL, HEX, OTHER), a record the measurement could not read
+    (`parse`: SUBJ_UNTRANSCRIBED, DUPLICATE_FIELD; then field names only), and whether the gate's handling admitted
+    it (else its code);
+    and for each adjacent AUDIT_SECCOMP/AUDIT_ANOM_ABEND pair whether it shares a pid, never the pids."""
+    events = _events_of(composed)
+    rows = [{'kind': row['kind'], 'order': row['order'], 'installed': row['installed'],
+             'fields': [_token(name) for name in row['fields']],
+             'values': {name: _token(value) for name, value in row['values'].items()},
+             'commDigits': row['commDigits'], 'exe': _path(row['exe']), 'exeKind': _token(row['exeKind']),
+             'parse': _optional_token(row['parse']), 'admitted': row['admitted'],
+             'refusal': _optional_token(row['refusal'])} for row in events['held']]
+    return {'records': rows, 'pairSamePid': [value is True for value in events['pairSamePid']],
+            'latched': _optional_token(events['latched'])}
+
+
+def _m08(composed):
+    """M08 (C10-26): install's steps and the install drain's close, each in ms from _install's start (the P87 bound
+    counts from there), on the event clock."""
+    events = _events_of(composed)
+    return {'installMs': events['installMs'], 'drainCloseMs': events['drainCloseMs'],
+            'latched': _optional_token(events['latched'])}
+
+
+def _m09(composed):
+    """M09 (C10-28): each install group as it closed: which request (0 AUDIT_SET, 1 AUDIT_ADD_RULE), its
+    CONFIG_CHANGE count, its SYSCALL's fixed prefix (a0-a3 as %lx text, items, per, success, exit; `parse` when it
+    did not parse), and its PROCTITLE's length."""
+    groups = _events_of(composed)['installGroups']
+    return {'groups': [dict({name: _optional_token(row[name]) for name in ('a0', 'a1', 'a2', 'a3', 'per', 'success',
+                                                                           'parse')},
+                            install=row['install'], configs=row['configs'], items=row['items'], exit=row['exit'],
+                            proctitleBytes=row['proctitleBytes'], proctitleHex=row['proctitleHex'])
+                       for row in groups]}
+
+
+def _m10(composed):
+    """M10 (C10-34, F3): each owner marker's round trip, where it ran (INSTALL, BARRIER and its index, FINAL), and
+    each R5 barrier's own duration and outcome."""
+    record = _composed(composed, 'event')
+    events = _events_of(composed)
+    return {'markers': [dict(row, during=_token(row['during'])) for row in events['markers']],
+            'barriers': [[_token(row[0]), row[1], _optional_token(row[2])] for row in record['barriers']]}
+
+
+def _m11(composed):
+    """M11 (C10-33; Task 4 M5): each health check's caller and interval since the previous one, the largest interval,
+    the hold's length, and the owner lock's holds per method: [holds, the longest, their sum] in ms."""
+    record = _composed(composed, 'event')
+    events = _events_of(composed)
+    intervals = [row[1] for row in events['health'] if row[1] is not None]
+    return {'health': [[_token(row[0]), row[1]] for row in events['health']],
+            'maxIntervalMs': max(intervals, default=None), 'holdMs': record['holdMs'],
+            'lockHolds': [[_token(row[0])] + row[1:] for row in events['lockHolds']]}
+
+
+def _m25(composed):
+    """M25 (C10-29; R-KILL-IN-SYSCALL-UNPARSEABLE): each SYSCALL record whose fixed prefix has neither success= nor
+    exit= (logged on the task-exit path) the owner saw: its syscall number, per= and items."""
+    return {'records': [{'syscall': row['syscall'], 'per': _optional_token(row['per']), 'items': row['items']}
+                        for row in _events_of(composed)['killedInSyscall']]}
+
+
 def _m21(composed):
     """M21 (C10-04): the forks the bootstrap made while its own threads were alive: each spawn's live thread count at
     its fork, how many forks had another thread alive, and the most."""
@@ -503,8 +601,9 @@ def _m22(composed):
 # Task 16a's items, and M20 (Task 16b-1); every other id is UNAVAILABLE here (Task 16b-2's and the host's M24, M27, M28).
 _ITEMS = {'M01': _m01, 'M02': _m02, 'M03': _m03, 'M04': _m04, 'M05': _m05, 'M16': _m16, 'M17': _m17, 'M19': _m19,
           'M20': _m20, 'M23': _m23, 'M26': _m26}
-# Task 16b-1's items from the measurement composition's record.
-_COMPOSED_ITEMS = {'M12': _m12, 'M13': _m13, 'M14': _m14, 'M15': _m15, 'M18': _m18, 'M21': _m21, 'M22': _m22}
+# Task 16b-1's and 16b-2's items from the measurement composition's record.
+_COMPOSED_ITEMS = {'M06': _m06, 'M07': _m07, 'M08': _m08, 'M09': _m09, 'M10': _m10, 'M11': _m11, 'M12': _m12,
+                   'M13': _m13, 'M14': _m14, 'M15': _m15, 'M18': _m18, 'M21': _m21, 'M22': _m22, 'M25': _m25}
 
 
 def _observe(item, ports, seal):

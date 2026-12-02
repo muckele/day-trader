@@ -744,6 +744,119 @@ def select_native_bootstrap_event_source(reference, platform_name, machine, *, k
     return NativeEventFactory(kernel, seal=_NATIVE_EVENT_FACTORY_SEAL)
 
 
+# --- the event owner's measurement hook (Stage 2 Task 16b-2; contract S11; rulings S2-R3, S2-R67 R5, R6) ----------
+# M07 (R13 rows in contract S11, from the Task 16b-2 audit-format transcription): the fields whose values are kept, each
+# only as a fixed literal (decimal, 0x-hex or bare hex text). audit_log_task prints auid uid gid ses, an optional raw
+# " subj=%s", then pid comm exe (auditsc.c:2955-2963): subj's character set is not transcribed, so a record carrying it
+# is kept refused SUBJ_UNTRANSCRIBED, with no value read. An untrusted string (comm, exe, key, proctitle) is quoted, or
+# UPPERCASE hex when any byte is '"', below 0x21 or above 0x7e (audit.c:2098, :2052, :2081-2084), so it holds no space;
+# exe may also be the unquoted "(null)" (audit.c:2225).
+_MEASURE_LITERAL_FIELDS = ('uid', 'gid', 'auid', 'ses', 'sig', 'arch', 'syscall', 'compat', 'code', 'res')
+_MEASURE_LITERAL = re.compile(r'-?[0-9]{1,20}|0x[0-9a-f]{1,16}|[0-9a-f]{1,16}')
+_MEASURE_COMM = re.compile(r'"([0-9]{1,16})"')
+_MEASURE_EXE = re.compile(r'"((?:/[A-Za-z0-9_.+-]{1,255}){1,32})"')
+_MEASURE_UNTRUSTED_HEX = re.compile(r'(?:[0-9A-F]{2}){1,4096}')
+# M09, M25: audit_log_exit's fixed SYSCALL prefix (auditsc.c:1693-1708): arch, syscall, the optional " per=%lx"
+# (:1695-1696), " success=%s exit=%ld" unless return_valid is AUDITSC_INVALID (:1697-1701), then a0-a3 (%lx) and items.
+# Only this prefix is read: audit_log_task_info's ppid= and pid= (audit.c:2256-2259), its raw tty=%s, the raw subj=%s
+# and key= after it are never read, so no pid is kept and no untranscribed text can shift a value.
+_MEASURE_SYSCALL_PREFIX = re.compile(
+    r'arch=[0-9a-f]{1,8} syscall=-?[0-9]{1,20}(?: per=(?P<per>[0-9a-f]{1,16}))?'
+    r'(?: success=(?P<success>yes|no) exit=(?P<exit>-?[0-9]{1,20}))?'
+    r' a0=(?P<a0>[0-9a-f]{1,16}) a1=(?P<a1>[0-9a-f]{1,16}) a2=(?P<a2>[0-9a-f]{1,16}) a3=(?P<a3>[0-9a-f]{1,16})'
+    r' items=(?P<items>[0-9]{1,10})(?= |$)')
+_MEASURE_ARGUMENTS = ('a0', 'a1', 'a2', 'a3')
+# M09: PROCTITLE (auditsc.c:1599-1636): at most MAX_PROCTITLE_AUDIT_LEN 128 cmdline bytes (:81), as an untrusted
+# string: quoted printable bytes (a single argument), else UPPERCASE hex (several arguments: their NUL separators).
+_MEASURE_PROCTITLE_HEX = re.compile(r'(?:[0-9A-F]{2}){1,128}')
+_MEASURE_PROCTITLE_TEXT = re.compile(r'"([\x21\x23-\x7e]{0,128})"')
+# M06: an AUDIT_GET reply's struct audit_status, eleven u32 words in this order (R13).
+_AUDIT_STATUS_LAYOUT = '<11I'
+_AUDIT_STATUS_WORDS = ('mask', 'enabled', 'failure', 'pid', 'rateLimit', 'backlogLimit', 'lost', 'backlog',
+                       'featureBitmap', 'backlogWaitTime', 'backlogWaitTimeActual')
+# A policy bound on each measured list (M07, M09, M10, M11, M25): measure.py's list bound, so a long run cannot grow
+# the record past what a MEASUREMENT value may hold.
+_MEASURE_ROWS = 256
+
+
+class _HeldRecordRefused(Exception):
+    """Measure mode only: the code the gate would have latched for a held record (or for the measure-only AUDIT_GET);
+    the record is kept as refused and nothing latches (S2-R67 R6)."""
+
+
+class _EventMeasure:
+    """The event owner's measurement record (Task 16b-2). It holds integers, fixed literals, kinds and booleans only:
+    never a pid, raw record text, nonce or non-literal path. Private state (the open kill record's pid, the install
+    groups' facts by serial) is never exported."""
+    __slots__ = ('holding', 'current', 'status_before', 'status_install', 'held', 'pair_same_pid', 'last_kill',
+                 'install_ms', 'drain_close_ms', 'install_groups', 'group_facts', 'markers', 'marker_sent',
+                 'barriers', 'health', 'lock_holds', 'killed_in_syscall')
+
+    def __init__(self):
+        self.holding, self.current, self.last_kill, self.marker_sent = False, None, None, None
+        self.status_before = self.status_install = self.install_ms = self.drain_close_ms = None
+        self.held, self.pair_same_pid, self.install_groups, self.markers = [], [], [], []
+        self.health, self.lock_holds, self.killed_in_syscall, self.group_facts = [], {}, [], {}
+        self.barriers = 0
+
+    @staticmethod
+    def append(rows, row):
+        if len(rows) < _MEASURE_ROWS:
+            rows.append(row)
+
+    def export(self, latched):
+        """A plain, copied record of everything measured, and the owner's latched code (S2-R67 R6: a latch is measured
+        as its code)."""
+        return json.loads(json.dumps({
+            'statusBefore': self.status_before, 'statusInstall': self.status_install, 'held': self.held,
+            'pairSamePid': self.pair_same_pid, 'installMs': self.install_ms, 'drainCloseMs': self.drain_close_ms,
+            'installGroups': self.install_groups, 'markers': self.markers, 'barriers': self.barriers,
+            'health': self.health, 'lockHolds': [[name] + values for name, values in sorted(self.lock_holds.items())],
+            'killedInSyscall': self.killed_in_syscall,
+            'latched': latched}))
+
+
+class _MeasuredLock:
+    """Measure mode only (M11, Task 4 M5): the owner's RLock, timing each outermost hold on the event clock, per name of
+    the owner method that took it: [holds, the longest, their sum] in ms (a hold whose clock could not be read counts,
+    untimed). Reentrant holds are not timed again."""
+    __slots__ = ('_lock', '_measure', '_clock', '_depth', '_entered')
+
+    def __init__(self, lock, measure, clock):
+        self._lock, self._measure, self._clock, self._depth, self._entered = lock, measure, clock, 0, None
+
+    def _now(self):
+        try:
+            value = self._clock()
+        except Exception:
+            return None
+        return value if type(value) is int else None
+
+    def __enter__(self):
+        self._lock.acquire()
+        self._depth += 1
+        if self._depth == 1:
+            self._entered = (sys._getframe(1).f_code.co_name, self._now())
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            if self._depth == 1 and self._entered is not None:
+                name, began = self._entered
+                ended = self._now()
+                holds = self._measure.lock_holds
+                if name in holds or len(holds) < _MEASURE_ROWS:
+                    row = holds.setdefault(name, [0, 0, 0])
+                    row[0] += 1
+                    if None not in (began, ended):
+                        row[1], row[2] = max(row[1], ended - began), row[2] + ended - began
+                self._entered = None
+        finally:
+            self._depth -= 1
+            self._lock.release()
+        return False
+
+
 class BootstrapEventOwner:
     """One finite original event owner with sticky failure and cleanup.
 
@@ -753,8 +866,18 @@ class BootstrapEventOwner:
     receiver: none of its own syscalls is ever audited (the receiver exemption, kernel/auditsc.c:2031-2036, :867-871;
     auditd_test_task, kernel/audit.c:216-224), and for the same reason a process it forked would be outside that
     exemption and terminal, so nothing forks between install and STOPPED (global constraint).
+
+    MEASURE (Task 16b-2; contract S11; rulings S2-R3, S2-R67 R6) is None for the gate. A MeasureSeal makes a measuring
+    owner: only its held-record handling changes (the drain's AUDIT_SECCOMP / AUDIT_ANOM_ABEND kill records, a
+    standalone AUDIT_ANOM_ABEND, the AUDIT_KERNEL record, and a SYSCALL record with neither success= nor exit=), which
+    records instead of terminating; every other site stays terminal, and a latch is measured as its code. It also
+    takes one AUDIT_GET before its AUDIT_SET (M06) and times install, the drain, markers, health checks and lock holds
+    (M08, M10, M11). It mints no proof: a barrier still returns only an EventCheckpoint. Every measuring statement in
+    the gate's methods is under `if self._measure is not None`, so the gate path is the gate's.
     """
-    def __init__(self, binding, native, budget, seal=None, *, expected_kills):
+    def __init__(self, binding, native, budget, seal=None, *, expected_kills, measure=None):
+        if measure is not None and not _measure_sealed(measure):
+            _fail('MEASURE_DENIED')
         native_fence = type(native) is _NativeEventNative
         if native_fence:
             sealed = (seal is _NATIVE_EVENT_OWNER_SEAL and native._seal is _NATIVE_EVENT_SEAL
@@ -804,9 +927,21 @@ class BootstrapEventOwner:
         if not _browser_executable(self._browser_executable):
             _fail('AUTHORITY_LOST')
         self._lock = threading.RLock()
+        self._measure = None
+        if measure is not None:
+            self._measure = _EventMeasure()
+            self._lock = _MeasuredLock(self._lock, self._measure, self._port.current_monotonic_ms)
 
     @property
     def descriptor_count(self): return len(self._sources)
+
+    def observe_measurement(self):
+        """Task 16b-2 (M06-M11, M25): a copy of what this measuring owner recorded, with its latched code. Only a
+        measuring owner answers (MEASURE_DENIED otherwise); it returns no key, proof, pid or record text."""
+        if self._measure is None:
+            _fail('MEASURE_DENIED')
+        with self._lock._lock:   # the plain RLock: reading the record is not itself a measured hold
+            return self._measure.export(self._terminal if type(self._terminal) is str else None)
 
     def latched_code(self):
         """S2-R38 m1: the owner's latched code, read under its lock: None while healthy, STOPPED after a clean stop,
@@ -837,6 +972,8 @@ class BootstrapEventOwner:
                 self._terminate('EVENT_SOURCE_TERMINAL')
             self._install_started = started  # P87: the drain bound counts from here
             self._sources['AUDIT'] = self._acquire('AUDIT', self._port.open_audit)
+            if self._measure is not None:
+                self._measure_status_before()
             self._port.install_audit_rule(self._sources['AUDIT'], _FIXED_AUDIT_RULE)
             self._sources['ROUTE'] = self._acquire(
                 'ROUTE', lambda: self._port.open_route(_ROUTE_GROUPS))
@@ -877,6 +1014,8 @@ class BootstrapEventOwner:
             # window closes) once both expected groups are consumed, here or later
             # in the drain, bounded by the 1000 ms pending bound.
             self._install_done = True
+            if self._measure is not None:
+                self._measure.install_ms = self._measure_since(self._install_started)
             if self._native_fence:
                 # P92 option (b), S2-D16: _install returns only after marker 1 has
                 # arrived. Held records pass through kauditd's hold queue before
@@ -953,6 +1092,8 @@ class BootstrapEventOwner:
     def _verify_health_and_rules(self):
         now = self._port.current_monotonic_ms()
         if type(now) is not int or now < 0: self._terminate('EVENT_SOURCE_TERMINAL')
+        if self._measure is not None:
+            self._measure_health(now)
         if self._last_health is not None and now - self._last_health > 100:
             self._terminate('EVENT_SOURCE_TERMINAL')
         health_sequence = self._next_audit_sequence()
@@ -965,6 +1106,8 @@ class BootstrapEventOwner:
                 or len(payload) != 44):
             self._terminate('EVENT_SOURCE_TERMINAL')
         status = struct.unpack('<11I', payload)
+        if self._measure is not None and self._measure.status_install is None:
+            self._measure.status_install = self._measure_status(status, before=False)
         receiver = self._port.audit_receiver_pid
         # P85: the AUDIT_GET reply's mask word is 0. Linux 6.8 memsets the reply
         # (kernel/audit.c:1238) and sets every field except mask (:1239-1250);
@@ -1001,6 +1144,8 @@ class BootstrapEventOwner:
         self._last_health = now
 
     def _terminate(self, code):
+        if self._measure is not None and self._measure.holding:
+            raise _HeldRecordRefused(code)
         if self._terminal is None:
             self._terminal = code; self.generation += 1
             self._pending_groups.clear()
@@ -1243,6 +1388,8 @@ class BootstrapEventOwner:
         serial = int(match.group(1))
         first = self._audit_records == 0
         self._audit_records += 1
+        if self._measure is not None:
+            self._measure_held(kind, text[match.end() + 1:], serial)
         # S2-D4 option A (contract S4): an expected AUDIT_SECCOMP record is
         # immediately followed, in hold order, by its AUDIT_ANOM_ABEND; any other
         # record between them is terminal.
@@ -1291,6 +1438,8 @@ class BootstrapEventOwner:
                 self._terminate('EVENT_INSTALL_INCOMPLETE' if 'install' in group
                                 else 'EVENT_SOURCE_TERMINAL')
             if 'install' in group:
+                if self._measure is not None:
+                    self._measure_install_group(serial, group)
                 self._close_install_group(group, observed)
                 self.sequence += 1
                 return
@@ -1377,6 +1526,8 @@ class BootstrapEventOwner:
                 if 'success' in fields or 'exit' in fields:
                     self._terminate('EVENT_SOURCE_TERMINAL')
                 success, exit_code = True, None
+            elif self._measure is not None and self._measure_killed_in_syscall(text[match.end() + 1:], number):
+                success, exit_code = False, None
             else:
                 try: exit_code = int(fields['exit'])
                 except (KeyError, ValueError):
@@ -1488,6 +1639,8 @@ class BootstrapEventOwner:
             self._terminate('EVENT_SOURCE_TERMINAL')
         self._claim_serial(serial)
         self._marker_pending = None
+        if self._measure is not None:
+            self._measure_marker(number)
         self.sequence += 1
         if not self._installed:
             self._close_install_drain()
@@ -1550,6 +1703,8 @@ class BootstrapEventOwner:
             self._terminate('ROLE_ABNORMAL_END')
         if self._kill_expected:
             self._terminate('EVENT_INSTALL_INCOMPLETE')
+        if self._measure is not None:
+            self._measure.drain_close_ms = self._measure_since(self._install_started)
         self._installed = True
 
     def _record(self, value):
@@ -1566,6 +1721,8 @@ class BootstrapEventOwner:
         if source in ('ROLE', 'SOURCE_DIED'):
             self._terminate('EVENT_SOURCE_TERMINAL')
         if sender != 0: self._terminate('EVENT_SOURCE_TERMINAL')
+        if source == 'AUDIT' and self._measure is not None:
+            self._measure_audit(raw, observed); return
         if source == 'AUDIT': self._audit_record(raw, observed); return
         if source == 'ROUTE':
             try: kind, _, sequence, payload = _parse_event_nlmsg(raw)
@@ -1680,6 +1837,8 @@ class BootstrapEventOwner:
         the offline sealed fence (scan X12)."""
         number, nonce = self._marker_sequence + 1, secrets.token_hex(16)
         self._marker_sequence, self._marker_pending = number, (number, nonce)
+        if self._measure is not None:
+            self._measure.marker_sent = (number, self._measure_now())
         try: self._port.send_audit_marker(number, nonce, self._next_audit_sequence())
         except Exception: self._terminate('EVENT_SOURCE_TERMINAL')
         while True:
@@ -1701,6 +1860,8 @@ class BootstrapEventOwner:
     def barrier(self):
         with self._lock:
             if self._terminal is not None: _fail('EVENT_SOURCE_TERMINAL')
+            if self._measure is not None:
+                self._measure.barriers += 1
             self._check_binding()
             try: records = tuple(self._port.poll_records(self.selector))
             except Exception: self._terminate('EVENT_SOURCE_TERMINAL')
@@ -1781,6 +1942,160 @@ class BootstrapEventOwner:
                                          else 'EVENT_SOURCE_TERMINAL')
                     except TopologyError: pass
                 return False
+
+    # --- Task 16b-2: the measuring methods (a measuring owner only; S2-R67 R6) ------------------------------------
+    def _measure_now(self):
+        try:
+            now = self._port.current_monotonic_ms()
+        except Exception:
+            return None
+        return now if type(now) is int and now >= 0 else None
+
+    def _measure_since(self, began):
+        now = self._measure_now()
+        return now - began if type(began) is int and now is not None and now >= began else None
+
+    def _measure_status(self, status, *, before):
+        """M06: the eleven struct audit_status words by name; the pid word only as whether a receiver is registered
+        (before the owner's AUDIT_SET) or whether it is this owner (at install), never the pid."""
+        value = dict(zip(_AUDIT_STATUS_WORDS, status))
+        pid = value.pop('pid')
+        value['pidSet' if before else 'pidIsReceiver'] = pid != 0 if before else pid == self._port.audit_receiver_pid
+        return value
+
+    def _measure_status_before(self):
+        """M06 (C10-22, C10-23): one AUDIT_GET after the audit socket opens and before the owner's AUDIT_SET registers
+        it, so the status as found: any earlier receiver or configuration shows here. A refused exchange is recorded
+        as its kind and latches nothing."""
+        self._measure.holding = True
+        try:
+            replies = self._audit_exchange('HEALTH', self._next_audit_sequence(), 'AUDIT_GET_DENIED')
+            if (len(replies) != 1 or replies[0][0] != 1000 or replies[0][1] != 0
+                    or len(replies[0][3]) != struct.calcsize(_AUDIT_STATUS_LAYOUT)):
+                self._terminate('AUDIT_GET_DENIED')
+            self._measure.status_before = self._measure_status(
+                struct.unpack(_AUDIT_STATUS_LAYOUT, replies[0][3]), before=True)
+        except _HeldRecordRefused as refused:
+            self._measure.status_before = {'kind': str(refused)}
+        finally:
+            self._measure.holding = False
+
+    def _measure_audit(self, raw, observed):
+        """One AUDIT record of a measuring owner: the gate's own handling (_audit_record). A held record it would have
+        latched is kept as refused, with the gate's code, and latches nothing (S2-R67 R6)."""
+        measure = self._measure
+        outer, measure.holding, measure.current = (measure.holding, measure.current), False, None
+        try:
+            self._audit_record(raw, observed)
+            if measure.current is not None:
+                measure.current['admitted'] = True
+        except _HeldRecordRefused as refused:
+            if measure.current is None:
+                raise
+            measure.current.update(admitted=False, refusal=str(refused))
+        finally:
+            measure.holding, measure.current = outer
+
+    def _measure_held(self, kind, body, serial):
+        """M07, M09 (before the gate handles the record): a held record (AUDIT_SECCOMP, AUDIT_ANOM_ABEND, AUDIT_KERNEL)
+        is recorded as a sanitized row, in arrival order, and its handling becomes non-latching; adjacent AUDIT_SECCOMP
+        and AUDIT_ANOM_ABEND records add whether they share a pid (never the pid). A held record carrying subj= (raw,
+        its character set not transcribed) or a repeated field name keeps its field names only, with that fixed kind
+        as `parse`. Any other record while a kill record awaits its pair drops that open pair, so the order is
+        measured instead of ending the run. During install the install groups' SYSCALL prefix and PROCTITLE facts are
+        kept by serial (M09)."""
+        measure, order = self._measure, self._audit_records
+        pairs = _AUDIT_FIELD.findall(body)
+        fields = dict(pairs)
+        # The held-record kinds whose handling measure mode records instead of terminating (S2-R67 R6): AUDIT_SECCOMP,
+        # AUDIT_ANOM_ABEND and AUDIT_KERNEL (abi_coverage_test COMPARE_SITES 'event_measure_kinds').
+        if kind in (1326, 1701, 2000):
+            parse = ('SUBJ_UNTRANSCRIBED' if 'subj' in fields
+                     else 'DUPLICATE_FIELD' if len(fields) != len(pairs) else None)
+            if parse is not None:
+                fields = {}
+            comm = _MEASURE_COMM.fullmatch(fields.get('comm', ''))
+            exe = _MEASURE_EXE.fullmatch(fields.get('exe', ''))
+            path = exe.group(1) if exe is not None and not exe.group(1).startswith('/proc/') else None
+            row = {'kind': kind, 'order': order, 'installed': self._installed, 'fields': [name for name, _ in pairs],
+                   'values': {name: fields[name] for name in _MEASURE_LITERAL_FIELDS
+                              if _MEASURE_LITERAL.fullmatch(fields.get(name, '')) is not None},
+                   'commDigits': None if comm is None else len(comm.group(1)), 'exe': path,
+                   'exeKind': ('PATH' if path is not None else 'NULL' if fields.get('exe') == '(null)'
+                               else 'HEX' if _MEASURE_UNTRUSTED_HEX.fullmatch(fields.get('exe', '')) is not None
+                               else 'OTHER'),
+                   'parse': parse, 'admitted': None, 'refusal': None}
+            measure.append(measure.held, row)
+            measure.current, measure.holding = row, True
+            last = measure.last_kill
+            if kind == 1701 and last is not None and last[0] == order - 1 and parse is None:
+                measure.append(measure.pair_same_pid, fields.get('pid') == last[1])
+            measure.last_kill = (order, fields.get('pid')) if kind == 1326 and parse is None else None
+        else:
+            measure.last_kill = None
+        if kind != 1701 and self._kill_open is not None:
+            self._kill_open = None
+        if not self._installed and kind in (1300, 1327) and (serial in measure.group_facts
+                                                             or len(measure.group_facts) < _MEASURE_ROWS):
+            facts = measure.group_facts.setdefault(serial, {})
+            if kind == 1300:
+                prefix = _MEASURE_SYSCALL_PREFIX.match(body)
+                if prefix is None:
+                    facts['parse'] = 'SYSCALL_PREFIX_DENIED'
+                else:
+                    facts.update({name: prefix[name] for name in _MEASURE_ARGUMENTS},
+                                 per=prefix['per'], success=prefix['success'], items=int(prefix['items']),
+                                 exit=None if prefix['exit'] is None else int(prefix['exit']))
+            elif kind == 1327:
+                title = body[len('proctitle='):] if body.startswith('proctitle=') else ''
+                quoted = _MEASURE_PROCTITLE_TEXT.fullmatch(title)
+                facts['proctitleHex'] = _MEASURE_PROCTITLE_HEX.fullmatch(title) is not None
+                facts['proctitleBytes'] = (len(title) // 2 if facts['proctitleHex']
+                                           else len(quoted.group(1)) if quoted is not None else None)
+
+    def _measure_install_group(self, serial, group):
+        """M09 (C10-28): an install group closing (its EOE), before the gate checks it: which install request it
+        answers (0 AUDIT_SET, 1 AUDIT_ADD_RULE), its CONFIG_CHANGE count, its SYSCALL's fixed prefix (a0-a3 as %lx
+        text, items, per, success, exit; SYSCALL_PREFIX_DENIED when the prefix does not parse) and its PROCTITLE's
+        length."""
+        facts = self._measure.group_facts.pop(serial, {})
+        self._measure.append(self._measure.install_groups, {
+            'install': group.get('install'), 'configs': len(group['configs']),
+            **{name: facts.get(name) for name in _MEASURE_ARGUMENTS},
+            'items': facts.get('items'), 'per': facts.get('per'), 'success': facts.get('success'),
+            'exit': facts.get('exit'), 'parse': facts.get('parse'),
+            'proctitleBytes': facts.get('proctitleBytes'), 'proctitleHex': facts.get('proctitleHex')})
+
+    def _measure_killed_in_syscall(self, body, number):
+        """M25 (C10-29, R-KILL-IN-SYSCALL-UNPARSEABLE): a SYSCALL record whose fixed prefix has neither success= nor
+        exit= (return_valid AUDITSC_INVALID: logged by __audit_free on the task-exit path, auditsc.c:1843-1850, so a
+        task that ended inside an audited syscall) is recorded, its syscall number, its per= and its items, and kept in
+        its group as a failed syscall with no exit. One whose prefix carries them, or does not parse, stays the gate's
+        (True only for neither). Only the prefix is read (_MEASURE_SYSCALL_PREFIX)."""
+        prefix = _MEASURE_SYSCALL_PREFIX.match(body)
+        if prefix is None or prefix['success'] is not None:
+            return False
+        self._measure.append(self._measure.killed_in_syscall,
+                             {'syscall': number, 'per': prefix['per'], 'items': int(prefix['items'])})
+        return True
+
+    def _measure_marker(self, number):
+        """M10 (C10-34): marker NUMBER's round trip, its send to its record's consumption on the event clock, and
+        where it ran: INSTALL (marker 1, the drain's close), BARRIER (with the barrier's index) or FINAL (the stop)."""
+        sent = self._measure.marker_sent
+        now = self._measure_now()
+        during = ('INSTALL' if not self._installed else 'FINAL' if self._cleanup_status is not None else 'BARRIER')
+        self._measure.append(self._measure.markers, {
+            'marker': number, 'during': during, 'barrier': self._measure.barriers if during == 'BARRIER' else None,
+            'ms': now - sent[1] if sent is not None and sent[0] == number and None not in (now, sent[1]) else None})
+
+    def _measure_health(self, now):
+        """M11 (C10-33): each health check, who ran it (INSTALL, BARRIER, CADENCE or FINAL) and its interval since the
+        previous one on the event clock."""
+        by = ('CADENCE' if self._cadence is not None and threading.current_thread() is self._cadence
+              else 'INSTALL' if not self._installed else 'FINAL' if self._cleanup_status is not None else 'BARRIER')
+        self._measure.append(self._measure.health, [by, None if self._last_health is None
+                                                    else now - self._last_health])
 
     def _stop_receipt(self):
         """Scan X5: the composition's cleanup needs runId; S13 needs the
@@ -1878,11 +2193,11 @@ class LinuxBootstrapEventSource:
     (scan X12). EXPECTED_KILLS are the probe epoch's parent-registered kill
     expectations (S2-D4 option A)."""
     @staticmethod
-    def install(binding, native, cleanup_budget, *, expected_kills):
+    def install(binding, native, cleanup_budget, *, expected_kills, measure=None):
         seal = (_NATIVE_EVENT_OWNER_SEAL if type(native) is _NativeEventNative
                 else _OFFLINE_EVENT_NATIVE_SEAL)
         owner = BootstrapEventOwner(binding, native, cleanup_budget, seal,
-                                    expected_kills=expected_kills)
+                                    expected_kills=expected_kills, measure=measure)
         owner._install()
         return owner
 
@@ -4731,9 +5046,27 @@ def measure_seal():
     return _CONFINEMENT.measure_seal()
 
 
-MEASUREMENT_STEPS = ('probe', 'roles', 'proxy', 'runtime')
+MEASUREMENT_STEPS = ('probe', 'roles', 'proxy', 'runtime', 'event', 'current-source')
 _MEASUREMENT_KEY_BYTES = 32
 _MEASUREMENT_STOP_MS = 60000
+# S2-R67 R5: after current-source, two barriers back to back, a hold of one supervision interval (S13's 2000 ms, so the
+# owner's cadence runs: M11), one more barrier, then the stop (its final fence: M10's last marker).
+_MEASUREMENT_HOLD_MS = 2000
+_MEASUREMENT_BARRIERS = (2, 1)
+
+
+def _measurement_hold(milliseconds):
+    """R5's hold, in real time: the event owner's cadence thread runs meanwhile."""
+    time.sleep(milliseconds / 1000)
+
+
+class _MeasurementCurrentSource:
+    """The current source the measurement composition binds to the roles: a measurement never captures, so any
+    role-originated current check is MEASURE_DENIED (S2-R60 Q1)."""
+    __slots__ = ()
+
+    def require_current(self):
+        _fail('MEASURE_DENIED')
 
 
 class MeasurementComposition:
@@ -4748,23 +5081,32 @@ class MeasurementComposition:
       never derived from a capability and never sent to the host or written to any record or file; it goes only into
       the PROXY child's v2 initializer on its FD3 (and the entry's explicit argument). PROXY_POLICY(key) is the
       bootstrap's policy builder for that key. READY is timed (M18).
-    - runtime: the shared runtime binding and the first bracketed PROXY observation. Then it stops (R8): the event
-      owner is never installed, and current-source and capture never run.
-    - The stop starts the shared cleanup end, stops the PROXY child authority (its TERMINAL, timed: M18), or, when the
-      proxy acquisition failed after the trusted embedding returned an object, that object (error.cleanup, kept only
-      for its own cleanup, as the gate keeps it: fix round 1, review m8), and then the roles.
+    - runtime: the shared runtime binding and the first bracketed PROXY observation.
+    - event (Task 16b-2): the event owner installed as the gate's is (the native factory bound only now, the measured
+      epoch's kill expectations), but measuring under the seal (M06-M11, M25; S2-R67 R6), and its health cadence
+      started. If install fails, the owner the failure carries is still stopped and its record read.
+    - current-source: the roles' current source, one that refuses every current check (no capture ever runs).
+    - Then R5: two barriers back to back, the 2000 ms hold while the cadence runs, one more barrier. A barrier returns
+      an EventCheckpoint, never a proof; there is no _capture, AdmissionProof, MAC or HANDOFF.
+    - The stop starts the shared cleanup end and stops, in reverse acquisition order: the event owner (its final fence:
+      M10's last marker; it records STOPPED), the PROXY child authority (its TERMINAL, timed: M18), or, when the proxy
+      acquisition failed after the trusted embedding returned an object, that object (error.cleanup, kept only for its
+      own cleanup, as the gate keeps it: fix round 1, review m8), and then the roles. Nothing forks between the
+      event owner's install and its STOPPED (global constraint).
     Both kernel ports record every spawn (M13, M15's re-hash, M21). The composition holds no TopologyAuthority,
     capability or admission key, derives no key, and has no path to a capture, AdmissionProof, MAC or HANDOFF.
     A measurement is never gate evidence."""
     __slots__ = ('_seal', '_binding', '_role_config', '_fixtures', '_proxy_entry', '_proxy_policy', '_budget',
-                 '_clock', '_used')
+                 '_clock', '_used', '_events')
 
-    def __init__(self, seal, *, binding, role_config, fixtures, proxy_entry, proxy_policy, cleanup_budget):
+    def __init__(self, seal, *, binding, role_config, fixtures, proxy_entry, proxy_policy, cleanup_budget, events):
         if not _measure_sealed(seal):
             _fail('MEASURE_DENIED')
         native = type(fixtures) is _PROBES.NativeProbeFixtures
         port = _CONFINEMENT.NativeKernelPort if native else _CONFINEMENT.OfflineKernelPort
+        event_type = NativeEventFactory if native else _OfflineEventNative
         if (type(binding) is not _CONFINEMENT.CompositionBinding
+                or type(events) is not event_type
                 or type(role_config) is not _CONFINEMENT.BootstrapConfig or role_config.run_id != binding.runId
                 or type(fixtures) not in (_PROBES.NativeProbeFixtures, _PROBES.OfflineProbeFixtures)
                 or type(getattr(fixtures, 'kernel', None)) is not port or type(role_config.kernel) is not port
@@ -4775,7 +5117,7 @@ class MeasurementComposition:
             _fail('ADAPTER_DENIED')
         self._seal, self._binding, self._role_config, self._fixtures = seal, binding, role_config, fixtures
         self._proxy_entry, self._proxy_policy, self._budget = proxy_entry, proxy_policy, cleanup_budget
-        self._clock, self._used = cleanup_budget.clock, False
+        self._clock, self._used, self._events = cleanup_budget.clock, False, events
 
     def _monotonic(self):
         try:
@@ -4803,13 +5145,15 @@ class MeasurementComposition:
         return value
 
     def run(self):
-        """One measurement (once per composition): {acquisitions, epoch, spawns, waiting, proxy, stop, ended}."""
+        """One measurement (once per composition): {acquisitions, epoch, spawns, waiting, proxy, events, barriers,
+        holdMs, eventStop, stop, ended}."""
         if self._used:
             _fail('MEASURE_DENIED')
         self._used = True
         record = {'acquisitions': [], 'epoch': None, 'spawns': [], 'waiting': None,
                   'proxy': {'ready': False, 'readyMs': None, 'readyKind': None, 'stop': None, 'terminalMs': None},
-                  'stop': None, 'ended': None}
+                  'events': None, 'barriers': [], 'holdMs': None, 'eventStop': None, 'stop': None, 'ended': None}
+        owner = None
         measures = []
         for kernel in (self._fixtures.kernel, self._role_config.kernel):
             if not any(kernel is seen for seen, _ in measures):
@@ -4853,21 +5197,74 @@ class MeasurementComposition:
                 return record
             record['proxy'].update(ready=True, readyMs=self._since(began))
             self._acquire(record, 'runtime', lambda: _bind_role_runtime_owners(roles, authority))
+            try:
+                owner = self._acquire(record, 'event', lambda: self._install_events(roles, epoch))
+            except Exception as error:
+                cleanup = getattr(error, 'cleanup', None)
+                owner = cleanup if type(cleanup) is BootstrapEventOwner else None
+                raise
+            self._acquire(record, 'current-source', lambda: roles.bind_current_source(_MeasurementCurrentSource()))
+            self._watch(record, owner)
         except Exception:
             pass
         finally:
-            record['stop'] = self._stop(roles, authority, record['proxy'], started)
+            record['stop'] = self._stop(roles, authority, record['proxy'], started, owner, record)
             record['spawns'] = [dict(row) for _, measure in measures for row in measure.spawns]
         return record
 
-    def _stop(self, roles, authority, proxy, started=None):
-        """The stop (a terminal event: the one shared cleanup end starts): the PROXY child authority's authenticated
-        stop, timed to its TERMINAL (M18), or else STARTED's own stop (what a failed proxy acquisition's embedding
-        returned), recorded the same way; then the roles. Returns the roles' stop status, or None without roles."""
+    def _install_events(self, roles, epoch):
+        """The 'event' acquisition, as the gate's (_install_events): the native factory binds only now, the owner
+        installs with the measured epoch's kill expectations, measuring under the seal, and its cadence starts. A
+        failure carries the installed owner as its cleanup."""
+        events = self._events.bind(roles) if type(self._events) is NativeEventFactory else self._events
+        owner = LinuxBootstrapEventSource.install(self._binding, events, self._budget,
+                                                  expected_kills=epoch.expected_kill_records, measure=self._seal)
+        try:
+            owner.start_cadence()
+        except Exception as error:
+            failure = TopologyError(str(error) if isinstance(error, TopologyError) else 'EVENT_SOURCE_TERMINAL')
+            failure.cleanup = owner
+            raise failure from None
+        return owner
+
+    def _watch(self, record, owner):
+        """S2-R67 R5: the barriers and the hold. Each barrier is [status, ms, kind]; the first failure ends the run
+        (record['ended']) and the stop follows."""
+        for count, hold in zip(_MEASUREMENT_BARRIERS, (True, False)):
+            for _ in range(count):
+                began = self._monotonic()
+                try:
+                    owner.barrier()
+                except Exception as error:
+                    kind = _CONFINEMENT.failure_kind(error)
+                    record['barriers'].append(['FAILED', self._since(began), kind])
+                    record['ended'] = kind
+                    raise
+                record['barriers'].append(['OBSERVED', self._since(began), None])
+            if hold:
+                began = self._monotonic()
+                _measurement_hold(_MEASUREMENT_HOLD_MS)
+                record['holdMs'] = self._since(began)
+
+    def _stop(self, roles, authority, proxy, started=None, events=None, record=None):
+        """The stop (a terminal event: the one shared cleanup end starts), in reverse acquisition order: the event
+        owner's stop (its final fence, then STOPPED; its receipt status and its measurement record into RECORD), the
+        PROXY child authority's authenticated stop, timed to its TERMINAL (M18), or else STARTED's own stop (what a
+        failed proxy acquisition's embedding returned), recorded the same way; then the roles. Returns the roles' stop
+        status, or None without roles."""
         try:
             self._budget.clamp(_MEASUREMENT_STOP_MS)
         except Exception:
             pass
+        if events is not None:
+            try:
+                record['eventStop'] = events.stop_owned(self._budget.remaining())['status']
+            except Exception as error:
+                record['eventStop'] = _CONFINEMENT.failure_kind(error)
+            try:
+                record['events'] = events.observe_measurement()
+            except Exception:
+                record['events'] = None
         owner = authority if authority is not None else started
         if owner is not None and callable(getattr(owner, 'stop_owned', None)):
             began = self._monotonic()

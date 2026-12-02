@@ -14,6 +14,7 @@ import ast
 import gzip
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 from pathlib import Path
@@ -45,9 +46,9 @@ ITEM_IDS = ['M%02d' % n for n in range(1, 29)]
 # The items Task 16a measures; the others wait for Task 16b's hooks or are the host's own (S2-R59, S2-R60 Q6).
 OBSERVED_HERE = ('M01', 'M02', 'M03', 'M04', 'M05', 'M16', 'M17', 'M19', 'M23', 'M26')
 HOST_ITEMS = ('M24', 'M27', 'M28')
-# Task 16b-1 (S2-R66): the measurement composition's items, M20's accessor, and the items Task 16b-2 still owes.
-COMPOSED_ITEMS = ('M12', 'M13', 'M14', 'M15', 'M18', 'M21', 'M22')
-TASK_16B2_ITEMS = ('M06', 'M07', 'M08', 'M09', 'M10', 'M11', 'M25')
+# Task 16b-1 (S2-R66) and 16b-2: the measurement composition's items (16b-2 adds the event owner's).
+EVENT_ITEMS = ('M06', 'M07', 'M08', 'M09', 'M10', 'M11', 'M25')
+COMPOSED_ITEMS = ('M06', 'M07', 'M08', 'M09', 'M10', 'M11', 'M12', 'M13', 'M14', 'M15', 'M18', 'M21', 'M22', 'M25')
 PRESET_WALL_MS, BUILD_EPOCH_MS = 1700000000123, bt.BUILD_EPOCH_MS
 CONFIG_TEXT = b'#\n# Automatically generated file; DO NOT EDIT.\n#\nCONFIG_AUDIT=y\nCONFIG_COMPAT=n\n'
 CONFIG_GZ = gzip.compress(CONFIG_TEXT, mtime=0)
@@ -213,17 +214,66 @@ def canned_spawn(phase, role, threads=1, exit_code=None, outcome='WAITING'):
                 exitCode=exit_code)
 
 
+CANNED_STATUS = dict(mask=0, enabled=1, failure=1, rateLimit=0, backlogLimit=64, lost=0, backlog=0, featureBitmap=127,
+                     backlogWaitTime=60000, backlogWaitTimeActual=0)
+
+
+def canned_held(kind, order, **changes):
+    row = {'kind': kind, 'order': order, 'installed': False,
+           'fields': ['auid', 'uid', 'gid', 'ses', 'pid', 'comm', 'exe', 'sig', 'res'],
+           'values': {'auid': '4294967295', 'uid': '10002', 'gid': '10002', 'ses': '4294967295', 'sig': '31',
+                      'res': '1'},
+           'commDigits': 1, 'exe': '/opt/acceptance/tests/fixtures/alternate-entry', 'exeKind': 'PATH',
+           'parse': None, 'admitted': True, 'refusal': None}
+    row.update(changes)
+    return row
+
+
+def canned_events(**changes):
+    """A measuring event owner's exported record (topology._EventMeasure.export): test values only."""
+    record = {
+        'statusBefore': dict(CANNED_STATUS, pidSet=False),
+        'statusInstall': dict(CANNED_STATUS, failure=0, backlogLimit=256, pidIsReceiver=True),
+        'held': [canned_held(2000, 1, fields=['state', 'audit_enabled', 'res'], values={'res': '1'}, commDigits=None,
+                             exe=None, exeKind='OTHER'),
+                 canned_held(1326, 2, fields=['auid', 'uid', 'gid', 'ses', 'pid', 'comm', 'exe', 'sig', 'arch',
+                                              'syscall', 'compat', 'ip', 'code'],
+                             values={'auid': '4294967295', 'uid': '10002', 'gid': '10002', 'ses': '4294967295',
+                                     'sig': '31', 'arch': 'c00000b7', 'syscall': '1073741996', 'compat': '0',
+                                     'code': '0x80000000'}),
+                 canned_held(1701, 3)],
+        'pairSamePid': [True], 'installMs': 12, 'drainCloseMs': 15,
+        'installGroups': [{'install': 0, 'configs': 5, 'a0': '3', 'a1': 'ffffd8a0', 'a2': '3c', 'a3': '0',
+                           'items': 0, 'per': None, 'success': 'yes', 'exit': 60, 'parse': None,
+                           'proctitleBytes': 9, 'proctitleHex': True},
+                          {'install': 1, 'configs': 1, 'a0': '3', 'a1': 'ffffd8a0', 'a2': '420', 'a3': '0',
+                           'items': 0, 'per': None, 'success': 'yes', 'exit': 1056, 'parse': None,
+                           'proctitleBytes': 9, 'proctitleHex': True}],
+        'markers': [{'marker': 1, 'during': 'INSTALL', 'barrier': None, 'ms': 2},
+                    {'marker': 2, 'during': 'BARRIER', 'barrier': 1, 'ms': 3},
+                    {'marker': 7, 'during': 'FINAL', 'barrier': None, 'ms': 4}],
+        'barriers': 3,
+        'health': [['INSTALL', None], ['BARRIER', 30], ['CADENCE', 50], ['CADENCE', 51], ['FINAL', 20]],
+        'lockHolds': [['_cadence_tick', 40, 1, 6], ['barrier', 3, 9, 20], ['stop_owned', 1, 12, 12]],
+        'killedInSyscall': [{'syscall': 221, 'per': None, 'items': 2}],
+        'latched': 'STOPPED'}
+    record.update(changes)
+    return record
+
+
 def canned_record(**changes):
     record = {
         'acquisitions': [['probe', 'OBSERVED', 900, None], ['roles', 'OBSERVED', 120, None],
-                         ['proxy', 'OBSERVED', 30, None], ['runtime', 'OBSERVED', 8, None]],
+                         ['proxy', 'OBSERVED', 30, None], ['runtime', 'OBSERVED', 8, None],
+                         ['event', 'OBSERVED', 25, None], ['current-source', 'OBSERVED', 1, None]],
         'epoch': CannedEpoch(canned_rows()),
         'spawns': [canned_spawn('PROBE', 'BROWSER'), canned_spawn('PROBE', 'CONTROLLER', threads=3)]
                   + [canned_spawn('ROLES', role, threads=2) for role in ('CONTROLLER', 'BROWSER', 'VERIFIER')]
                   + [canned_spawn('ROLES', 'PROXY', threads=2, exit_code=0)],
         'waiting': {'CONTROLLER': [(5, 'NODE_EPOLL', 524290, None)], 'BROWSER': [], 'VERIFIER': [], 'PROXY': []},
         'proxy': {'ready': True, 'readyMs': 12, 'readyKind': None, 'stop': 'STOPPED', 'terminalMs': 20},
-        'stop': 'STOPPED', 'ended': None}
+        'events': canned_events(), 'barriers': [['OBSERVED', 6, None], ['OBSERVED', 5, None], ['OBSERVED', 7, None]],
+        'holdMs': 2000, 'eventStop': 'STOPPED', 'stop': 'STOPPED', 'ended': None}
     record.update(changes)
     return record
 
@@ -319,6 +369,31 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual(run.probe.calls, ['epoll_fdinfo', 'listdir_dup'])
         self.assertEqual(len(run.sent), 28)
 
+    def test_m07_reports_pair_pid_equality_not_pids(self):
+        """Brief test 5 (Task 16b-2; X1, S2-R67 R6): a measuring event owner over topology_test's literal kernel (the
+        AUDIT_KERNEL record, then the alternate-entry kill pair of pid 812), and measure.main's M07 from its record:
+        whether the pair shares a pid, never a pid, nor any record text."""
+        topology, fixture = tt.topology, tt.event_port_fixture
+        self.assertIn('measure', inspect.signature(topology.LinuxBootstrapEventSource.install).parameters,
+                      'the event owner measurement hook is absent')
+        kernel = tt.NativeKernel()
+        port = fixture.native_kernel(kernel)
+        native = topology.select_native_bootstrap_event_source(fixture.composition(2), 'linux', 'aarch64',
+                                                               kernel=port).bind(fixture.role_set(port))
+        with mock.patch.object(topology._EVENT_PORT, 'selectors', tt.selector_module(kernel)):
+            owner = topology.LinuxBootstrapEventSource.install(
+                tt.event_binding(), native, topology.CleanupBudget(clock=tt.Clock((100, 10))),
+                expected_kills=(tt.alt_entry(),), measure=topology.measure_seal())
+        owner.stop_owned(2000)
+        run = measure(composition=CannedComposition(canned_record(events=owner.observe_measurement())))
+        m07 = {'status': run.status_of('M07'), 'value': run.value_of('M07')}
+        self.assertEqual(m07['status'], 'OBSERVED')
+        self.assertNotIn('pid', m07['value'])
+        self.assertIn('pairSamePid', m07['value'])
+        self.assertEqual(m07['value']['pairSamePid'], [True])
+        self.assertEqual([row['kind'] for row in m07['value']['records']], [2000, 1326, 1701])
+        self.assertIsNone(re.search(r'audit\(|pid=\d|/proc/\d|812', json.dumps(m07['value'])))
+
     def test_values_sanitized_no_raw_audit_text_pid_or_nonliteral_path(self):
         run = measure()
         sent = run.sent
@@ -353,12 +428,13 @@ class MeasureTests(unittest.TestCase):
         With MEASUREMENT_EXCHANGE set to an absent directory they are written to measurement.json there, and Swift's
         MeasurePhaseTests reads them (MEASUREMENT_INPUT) through the host's own measurement phase, so the guest's body
         and the host's parser are bound byte for byte."""
-        # Task 16b-1: the composition's items and M20 from the canned ports, so the host parses their real bodies too.
+        # Task 16b-1 and 16b-2: the composition's items and M20 from the canned ports, so the host parses their real
+        # bodies too.
         run = measure(probe=Probe(epoll=OSError(24, 'Too many open files')),
                       composition=CannedComposition(canned_record()), devices=CannedDevices())
         records = [frames.canonical(item).decode('ascii') for item in run.sent]
         self.assertEqual(len(records), 28)
-        self.assertEqual([item['status'] for item in run.sent].count('OBSERVED'), 17)
+        self.assertEqual([item['status'] for item in run.sent].count('OBSERVED'), 24)
         self.assertEqual(run.status_of('M16'), 'FAILED')
         target = os.environ.get('MEASUREMENT_EXCHANGE')
         if target is None:
@@ -385,11 +461,12 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual((run.status_of('M04'), len(run.sent)), ('OBSERVED', 28))
 
     def test_host_items_and_task_16b_items_are_unavailable_with_null(self):
-        """Task 16b-1 narrowed this: only Task 16b-2's items and the host's own are UNAVAILABLE (null). Without the
-        composition and device ports, the composition's items and M20 are FAILED with their fixed kinds."""
+        """Task 16b-2 narrowed this to the host's own items: only M24, M27 and M28 are UNAVAILABLE (null). Without the
+        composition and device ports, the composition's items (the event owner's included) and M20 are FAILED with
+        their fixed kinds."""
         run = measure()
         unavailable = [i['id'] for i in run.sent if i['status'] == 'UNAVAILABLE']
-        self.assertEqual(unavailable, [i for i in ITEM_IDS if i in TASK_16B2_ITEMS + HOST_ITEMS])
+        self.assertEqual(unavailable, [i for i in ITEM_IDS if i in HOST_ITEMS])
         self.assertTrue(set(HOST_ITEMS) <= set(unavailable))
         self.assertTrue(all(i['value'] is None for i in run.sent if i['status'] == 'UNAVAILABLE'))
         self.assertEqual({item: run.value_of(item) for item in COMPOSED_ITEMS},

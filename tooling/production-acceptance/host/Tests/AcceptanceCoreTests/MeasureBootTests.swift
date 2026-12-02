@@ -109,8 +109,9 @@ let measurementTestIds = (1...28).map { String(format:"M%02d",$0) }
         #expect(read.error == nil && read.terminal && port.failure == nil)
         try #require(read.items.map(\.id) == measurementTestIds)
         #expect(zip(read.items,bodies).allSatisfy { $0.status.rawValue == $1["status"]?.stringValue && $0.value == $1["value"] })
-        // Task 16b-1: the composition's items and M20 come from the canned ports, so 17 are OBSERVED.
-        #expect(read.items.filter { $0.status == .observed }.count == 17 && read.items[15].status == .failed)
+        // Task 16b-1 and 16b-2: the composition's items (the event owner's included) and M20 come from the canned
+        // ports, so 24 are OBSERVED.
+        #expect(read.items.filter { $0.status == .observed }.count == 24 && read.items[15].status == .failed)
     }
 
     // Contract S11 (no path to admission): a port opened in MEASURE mode never captures, so it never sends a CHALLENGE or

@@ -736,6 +736,21 @@ COMPARE_SITES = {
     'event_kill_kinds': ('topology.py', 'BootstrapEventOwner._kill_record', ('kind',), [
         ('Eq', ('AUDIT_SECCOMP',)),
     ]),
+    # Stage 2 Task 16b-2 (S2-R67 R6): the measuring owner's held kinds (M07), the kill pair's halves, any other record
+    # dropping an open pair, and the install groups' SYSCALL and PROCTITLE facts (M09).
+    'event_measure_kinds': ('topology.py', 'BootstrapEventOwner._measure_held', ('kind',), [
+        ('In', ('AUDIT_SECCOMP', 'AUDIT_ANOM_ABEND', 'AUDIT_KERNEL')),
+        ('Eq', ('AUDIT_ANOM_ABEND',)),
+        ('Eq', ('AUDIT_SECCOMP',)),
+        ('NotEq', ('AUDIT_ANOM_ABEND',)),
+        ('In', ('AUDIT_SYSCALL', 'AUDIT_PROCTITLE')),
+        ('Eq', ('AUDIT_SYSCALL',)),
+        ('Eq', ('AUDIT_PROCTITLE',)),
+    ]),
+    # Stage 2 Task 16b-2 (M06): the pre-registration AUDIT_GET reply's kind.
+    'event_measure_status': ('topology.py', 'BootstrapEventOwner._measure_status_before', ('replies[0][0]',), [
+        ('NotEq', ('AUDIT_GET',)),
+    ]),
     'event_route_kinds': ('topology.py', 'BootstrapEventOwner._record', ('kind',), [
         ('NotIn', ('RTM_NEWLINK', 'RTM_DELLINK', 'RTM_NEWADDR', 'RTM_DELADDR', 'RTM_NEWROUTE', 'RTM_DELROUTE')),
     ]),
@@ -901,6 +916,7 @@ KILL_AND_MARKER_COMPARES = {
         ("int(match['pid'])", 'NotEq', 'self._port.audit_receiver_pid'),
         ("int(match['sequence'])", 'NotEq', 'number'),
         ("match['nonce']", 'NotEq', 'nonce'),
+        ('self._measure', 'IsNot', 'None'),   # Task 16b-2: the measuring owner times the marker (M10)
     ],
 }
 # _KERNEL_DEFAULT_IPV6_ROWS, in order (fib6 null entry, ::1/128 local route): the flag constants whose OR is the
@@ -1744,8 +1760,9 @@ MEASURE_STRUCTURAL = {
     '_COMPOSED_FROM': "'M06'",
     '_ITEMS': ("{'M01': _m01, 'M02': _m02, 'M03': _m03, 'M04': _m04, 'M05': _m05, 'M16': _m16, 'M17': _m17, "
                "'M19': _m19, 'M20': _m20, 'M23': _m23, 'M26': _m26}"),
-    '_COMPOSED_ITEMS': ("{'M12': _m12, 'M13': _m13, 'M14': _m14, 'M15': _m15, 'M18': _m18, 'M21': _m21, "
-                        "'M22': _m22}"),
+    '_COMPOSED_ITEMS': ("{'M06': _m06, 'M07': _m07, 'M08': _m08, 'M09': _m09, 'M10': _m10, 'M11': _m11, "
+                        "'M12': _m12, 'M13': _m13, 'M14': _m14, 'M15': _m15, 'M18': _m18, 'M21': _m21, "
+                        "'M22': _m22, 'M25': _m25}"),
 }
 MEASURE_IMPORTS = ('dataclass', 'hashlib', 're')
 MEASURE_FUNCTION_IMPORTS = {'LinuxMeasureCalls.__init__': ('os', 'select'), '_m26': ('zlib',)}
@@ -1787,6 +1804,8 @@ MEASURE_BODY_INTS = {
     # Task 16b-1: positions in the composition's own rows ([name, status, ms, kind] acquisitions; [fd, class, flags]
     # waiting rows), the last PROXY spawn ([-1]) and "another thread was alive" (> 1).
     '_composed': [0],
+    '_m10': [0, 1, 2],                          # Task 16b-2: a barrier row's [status, ms, kind]
+    '_m11': [1, 1, 0, 1, 0, 1],                 # a health row's [by, interval] and a lock row's name and counts
     '_m12': [0, 1, 2, 3],
     '_m15': [0, 1, 2, 3],
     '_m18': [1],
@@ -2570,6 +2589,12 @@ class CodeBindingTests(unittest.TestCase):
 
     def test_topology_audit_sockaddr_families_match_named_symbols(self):
         self.check_compare_site('audit_families')
+
+    def test_topology_event_measure_kinds_match_named_symbols(self):
+        """Task 16b-2 (S2-R67 R6): the measuring owner's held-record kinds and record kinds, and the kind of its
+        pre-registration AUDIT_GET reply (M06), each by its named symbol, exact and in source order."""
+        self.check_compare_site('event_measure_kinds')
+        self.check_compare_site('event_measure_status')
 
     def test_topology_unix_table_flags_and_types_match_named_symbols(self):
         """/proc/net/unix in _abstract: Flags (column 3) and Type (column 4) are bound; Protocol (2) and St (5) are

@@ -550,12 +550,14 @@ class Bootstrap:
         Task 16b-1 (S2-R60 Q1, Q2; S2-R67): COMPOSE builds topology's sealed measurement composition, under the seal
         measure.main mints, over this bootstrap's own native ports (the role config, the probe fixtures and their
         serial receiver channel) and the proxy policy for the measurement-only key topology mints; DEVICES is the
-        native device source, for M20's accessor."""
+        native device source, for M20's accessor. Task 16b-2: the composition also gets the native event factory
+        (ports.events), which it binds only once the roles wait, as the gate's does."""
         m, t = _load('_acceptance_bootstrap_measure', _MEASURE), self.topology
         def compose(seal):
             return t.MeasurementComposition(
                 seal, binding=init.binding, role_config=ports.config, fixtures=ports.fixtures, proxy_entry=_proxy_entry,
-                proxy_policy=lambda key: self._proxy_policy(init, key), cleanup_budget=t.CleanupBudget(self.clock))
+                proxy_policy=lambda key: self._proxy_policy(init, key), cleanup_budget=t.CleanupBudget(self.clock),
+                events=ports.events)
         m.main(self.transport, m.MeasurePorts(frames, self.calls, m.LinuxMeasureCalls(self.calls), t,
                                               self.preset_wall_ms, self.build_epoch_ms, compose, ports.devices))
         return 'MEASURED'
