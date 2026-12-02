@@ -413,7 +413,14 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
         - **4, CPython:** `configure --prefix=/opt/acceptance/runtime/python --without-ensurepip --disable-test-modules`, then `make install` with the epoch exported, then `check_pyc_flags 3`. The installed link `bin/python3 → python3.12` is replaced by a copy of the program, because the fixed member and installed path must be a regular file. ldd transcripts are named exactly `python3` and each `lib-dynload` module's file name;
         - **5, samples:** `make headers_install`, then each C sample built with `-static -nostdlib -ffreestanding -fno-stack-protector …` against the tree's nolibc, the AArch32 sample generated, then `check-elf-exec`, which writes `exceptions.json`;
         - **6, base:**
-          - the committed prune list is applied by `normalize_rootfs.py prune` (S2-R81 I2; it starts empty). It is an input edit, not a normalization rule: `RULES` stays four. Each entry is written in the admission report's normalized form and deletes exactly one member, the one named so or `./` so, with no recursion. Every other byte is copied unchanged, including global headers and the end-of-archive blocks. Refused, naming the entry:
+          - the committed prune list is applied by `normalize_rootfs.py prune` (S2-R81 I2). **Its 64 entries** (ruling S2-R87) are the owner's decision of 2026-12-02 ("Approve all") on Task 19 run 2's diagnosis of Ubuntu Base 24.04.3 arm64. They are each member the unchanged admission refused after the base pass, plus `usr/lib/aarch64-linux-gnu/libgnutls.so.30`, the one link to the pruned GnuTLS library:
+            - 2 files under `root/`;
+            - GnuTLS's library (`SECRET_MATERIAL`: its bytes hold the PEM marker);
+            - 3 group-writable empty log files;
+            - 9 links that resolve only through a directory link;
+            - 48 dangling links.
+
+            A text test binds all 64, in order. Re-run offline on the downloaded archive (prune, then the base pass, then the admission, then option (b) below, then the admission again), the base is admitted. It is an input edit, not a normalization rule: `RULES` stays four. Each entry is written in the admission report's normalized form and deletes exactly one member, the one named so or `./` so, with no recursion. Every other byte is copied unchanged, including global headers and the end-of-archive blocks. Refused, naming the entry:
             - an entry in any other form, or listed twice (`PRUNE_INVALID`);
             - an entry matching no member (`PRUNE_NOT_FOUND`) or more than one (`PRUNE_AMBIGUOUS`);
             - a directory that still has members (`PRUNE_DIRECTORY_NOT_EMPTY`);
@@ -432,7 +439,11 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
           - the two probe modules the guest loads by path;
           - `contracts/*.json`, the manifest schema, `helper-samples.json`, the 16 samples (0755), and `build-epoch.json`;
           - an empty regular `/etc/resolv.conf`, and the `/proc`, `/sys`, `/run` and `/dev` directories;
-          - `chown -R 0:0`, then exactly the three marker lines, then every mtime set to the epoch;
+          - `chown -R 0:0`, then exactly the three marker lines, then option (b), then every mtime set to the epoch.
+            - **Option (b)** (owner decision of 2026-12-02, ruling S2-R87): the base pass clears the sticky bit of `tmp`, `var/tmp` and `run/lock` (left 0777) and the setgid bit of `var/local` and `var/mail` (left 0775).
+            - `build.sh` refuses (`BASE_DIRECTORY`) unless each of the five is a directory, not a link, under `$POP`. It then runs `chmod 0755` on exactly those five paths, with owners unchanged.
+            - This happens after the base is extracted and before the mtimes are set, so the population manifest and the image record 0755.
+            - A text test binds the five lines and their place;
           - the check pass over a PAX tar of the population, with xattrs;
           - the runtime tars `runtime/{python,node,chromium,playwright}.tar`: GNU format, uncompressed, sorted, owner 0, mtimes at the epoch, names relative to the tree;
         - **8, `construct`**, then the binary it ran copied to `OUT/tools/mke2fs` (ruling S2-R82 N2; its SHA-256 is `construct.json`'s `toolSHA256`);
@@ -1580,6 +1591,7 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
 | S2-R84 | Task 18c review, fix round 2. m5 closed: no population entry may carry a setuid, setgid or sticky bit except the setuid marker, matched by path and recorded hash (`SPECIAL_BIT`, naming the path). `finalize` binds its own code to the reviewed commit: the bytes of every file it runs (a derived list: `assemble.py` and every tree module or `Path` its modules reach) must equal the same paths in `--source` (`FINALIZE_CODE_MISMATCH`, naming the path), so a stale or edited Mac checkout writes nothing. S9 states that the base image's link to its listing rests on CI step 9 (`R-REMOTE-CONSTRUCTION`). A `ConstructError` keeps its own code inside `finalize`. | S9 |
 | S2-R85 | Task 19 run 1 (both replicas `REFUSED TMPDIR`) → Task 18b fix round 2. glibc's loader removes every `UNSECURE_ENVVARS` name, `TMPDIR` among them, from a set-user-ID program's environment, so sudo never passes it. `build.sh` derives `TMPDIR=$WORK/tmp` itself (root-owned, 0700, exported for its steps) and refuses a `WORK` under `/private/var/folders`. The workflow drops `TMPDIR` from `--preserve-env` and its run text. A text test asserts that no name in glibc 2.39's list (cited by member:line from the pinned tarball) is preserved through sudo or read by `build.sh` from its inherited environment. | S5 |
 | S2-R86 | Task 19 run 2 (both replicas `REFUSED ARCHIVE_UNSAFE`, `MEMBER "dev"`, at step 6) → Task 18a fix round 2, owner-approved rounding. Ubuntu Base's pax mtimes are sub-second. The base pass floors them exactly and lists every rounded member, sorted, under `mtimeRounded`, which is not a rule (`RULES` and `applied` stay four). In the check pass a sub-second mtime is `CHECK_CHANGED`. A negative mtime stays refused. `build.sh`'s population steps already end whole-second (the step 7 touch, bound by `POPULATION_MTIME`), so it is unchanged. The real archive's diagnosis and the proposed prune entries go to the owner and are not committed; clearing sticky and setgid leaves `tmp`, `var/tmp` and `run/lock` 0777 and `var/local` and `var/mail` 0775, reported with options and unchanged (P15). | S5 |
+| S2-R87 | Task 19 run 3 change, by the owner's decision of 2026-12-02 ("Approve all, option (b)") → Task 18b fix round 3. `rootfs-prune.txt` holds exactly the 64 entries of the run 2 diagnosis, in its normalized form and order. `build.sh` step 7 runs `chmod 0755` on exactly `tmp`, `var/tmp`, `run/lock`, `var/local` and `var/mail` under `$POP`: path-exact, a missing one or a link refused, owners unchanged, after the base is extracted and before the mtime touch, so the population manifest records 0755. Text tests bind the list and the five lines. The diagnosis, re-run offline on the downloaded archive (prune, base pass, admission, the five modes, admission), admits; it is not committed. The four rules and the admission are unchanged. | S5 |
 
 ## Scope and no-weakening
 

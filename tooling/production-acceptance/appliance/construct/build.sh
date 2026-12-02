@@ -271,8 +271,9 @@ normalize_base() {
   assemble check-ldd "$POP" "$PY_ROOT$PY_PREFIX" "$WORK/ldd"/* > "$FACTS/checks/ldd.json"
 }
 
-# Step 7: the population, as root. Then the two privilege markers, then every mtime set to the epoch, then the check
-# pass of the normalization over the whole population (its output must equal its input).
+# Step 7: the population, as root. Then the two privilege markers, then the five base directory modes (S2-R87), then
+# every mtime set to the epoch, then the check pass of the normalization over the whole population (its output must
+# equal its input).
 runtime_tar() {
   # A deterministic tar of one installed tree, member names relative to it, GNU format, uncompressed.
   (cd "$1" && find . -mindepth 1 -printf '%P\n' | sort > "$WORK/members.txt")
@@ -322,6 +323,17 @@ populate() {
   chmod 4755 $POP/opt/acceptance/tests/fixtures/setuid-attempt
   setcap cap_net_raw+ep $POP/opt/acceptance/tests/fixtures/capability-attempt
   # END PRIVILEGE MARKERS
+  # Option (b) (owner decision of 2026-12-02; ruling S2-R87): the base pass clears the sticky bit of tmp, var/tmp and
+  # run/lock (left 0777) and the setgid bit of var/local and var/mail (left 0775); each becomes 0755 before the mtimes
+  # are set, so the population manifest records 0755. Path-exact: a missing one, or a link, refuses. Owners unchanged.
+  for f in tmp var/tmp run/lock var/local var/mail; do
+    [ -d "$POP/$f" ] && [ ! -L "$POP/$f" ] || refuse "BASE_DIRECTORY $f"
+  done
+  chmod 0755 "$POP/tmp"
+  chmod 0755 "$POP/var/tmp"
+  chmod 0755 "$POP/run/lock"
+  chmod 0755 "$POP/var/local"
+  chmod 0755 "$POP/var/mail"
   find "$POP" -exec touch -h -d @$SOURCE_DATE_EPOCH {} +
   # The check pass over the whole population.
   tar --create --format=posix --pax-option='exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime' --xattrs \

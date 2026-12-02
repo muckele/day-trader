@@ -2,4 +2,72 @@
 # rootfs-admission.json reports it, in the admission report's normalized form (no leading "./" or "/", no trailing
 # "/"). normalize_rootfs.py prune applies it to Ubuntu Base before the base pass: each entry deletes exactly one member,
 # the one named so or "./" so, with no recursion; an entry that matches no member, or names a directory that still has
-# members, is refused. No patterns. Empty until an entry is certain.
+# members, is refused. No patterns.
+#
+# Ruling S2-R87: the 64 entries below are the owner's decision of 2026-12-02 ("Approve all") on the diagnosis of
+# Task 19 run 2 (Ubuntu Base 24.04.3 arm64; task-18a report FR2.5): each member the unchanged rootfs admission refused
+# after the base pass, plus usr/lib/aarch64-linux-gnu/libgnutls.so.30, the one link to the pruned GnuTLS library.
+root/.bashrc
+root/.profile
+usr/lib/aarch64-linux-gnu/libgnutls.so.30.37.1
+var/log/btmp
+var/log/lastlog
+var/log/wtmp
+etc/alternatives/pager
+etc/systemd/system/multi-user.target.wants/e2scrub_reap.service
+etc/systemd/system/timers.target.wants/apt-daily-upgrade.timer
+etc/systemd/system/timers.target.wants/apt-daily.timer
+etc/systemd/system/timers.target.wants/dpkg-db-backup.timer
+etc/systemd/system/timers.target.wants/e2scrub_all.timer
+etc/systemd/system/timers.target.wants/fstrim.timer
+etc/systemd/system/timers.target.wants/motd-news.timer
+usr/bin/pager
+usr/share/doc/apt/NEWS.Debian.gz
+usr/share/doc/base-files/FAQ
+usr/share/doc/procps/NEWS.Debian.gz
+usr/share/locale/af/LC_TIME/coreutils.mo
+usr/share/locale/be/LC_TIME/coreutils.mo
+usr/share/locale/bg/LC_TIME/coreutils.mo
+usr/share/locale/ca/LC_TIME/coreutils.mo
+usr/share/locale/cs/LC_TIME/coreutils.mo
+usr/share/locale/da/LC_TIME/coreutils.mo
+usr/share/locale/de/LC_TIME/coreutils.mo
+usr/share/locale/el/LC_TIME/coreutils.mo
+usr/share/locale/eo/LC_TIME/coreutils.mo
+usr/share/locale/es/LC_TIME/coreutils.mo
+usr/share/locale/et/LC_TIME/coreutils.mo
+usr/share/locale/eu/LC_TIME/coreutils.mo
+usr/share/locale/fi/LC_TIME/coreutils.mo
+usr/share/locale/fr/LC_TIME/coreutils.mo
+usr/share/locale/ga/LC_TIME/coreutils.mo
+usr/share/locale/gl/LC_TIME/coreutils.mo
+usr/share/locale/hr/LC_TIME/coreutils.mo
+usr/share/locale/hu/LC_TIME/coreutils.mo
+usr/share/locale/ia/LC_TIME/coreutils.mo
+usr/share/locale/id/LC_TIME/coreutils.mo
+usr/share/locale/it/LC_TIME/coreutils.mo
+usr/share/locale/ja/LC_TIME/coreutils.mo
+usr/share/locale/ka/LC_TIME/coreutils.mo
+usr/share/locale/kk/LC_TIME/coreutils.mo
+usr/share/locale/ko/LC_TIME/coreutils.mo
+usr/share/locale/lg/LC_TIME/coreutils.mo
+usr/share/locale/lt/LC_TIME/coreutils.mo
+usr/share/locale/ms/LC_TIME/coreutils.mo
+usr/share/locale/nb/LC_TIME/coreutils.mo
+usr/share/locale/nl/LC_TIME/coreutils.mo
+usr/share/locale/pl/LC_TIME/coreutils.mo
+usr/share/locale/pt/LC_TIME/coreutils.mo
+usr/share/locale/pt_BR/LC_TIME/coreutils.mo
+usr/share/locale/ro/LC_TIME/coreutils.mo
+usr/share/locale/ru/LC_TIME/coreutils.mo
+usr/share/locale/sk/LC_TIME/coreutils.mo
+usr/share/locale/sl/LC_TIME/coreutils.mo
+usr/share/locale/sr/LC_TIME/coreutils.mo
+usr/share/locale/sv/LC_TIME/coreutils.mo
+usr/share/locale/ta/LC_TIME/coreutils.mo
+usr/share/locale/tr/LC_TIME/coreutils.mo
+usr/share/locale/uk/LC_TIME/coreutils.mo
+usr/share/locale/vi/LC_TIME/coreutils.mo
+usr/share/locale/zh_CN/LC_TIME/coreutils.mo
+usr/share/locale/zh_TW/LC_TIME/coreutils.mo
+usr/lib/aarch64-linux-gnu/libgnutls.so.30

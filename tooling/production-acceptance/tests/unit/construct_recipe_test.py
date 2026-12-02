@@ -1007,6 +1007,32 @@ GLIBC_UNSECURE_ENVVARS = {
     'MALLOC_MMAP_MAX_': 27, 'MALLOC_MMAP_THRESHOLD_': 28, 'MALLOC_PERTURB_': 29, 'MALLOC_TOP_PAD_': 30,
     'MALLOC_TRACE': 31, 'MALLOC_TRIM_THRESHOLD_': 32, 'NIS_PATH': 33, 'NLSPATH': 34, 'RESOLV_HOST_CONF': 35,
     'RES_OPTIONS': 36, 'TMPDIR': 37, 'TZDIR': 38}
+# Ruling S2-R87: the committed prune list, exactly the 64 entries the owner approved on 2026-12-02 ("Approve all") from
+# Task 19 run 2's diagnosis of Ubuntu Base 24.04.3 arm64 (task-18a report FR2.5), in that list's order.
+_LC_TIME_LOCALES = ('af be bg ca cs da de el eo es et eu fi fr ga gl hr hu ia id it ja ka kk ko lg lt ms nb nl pl pt '
+                    'pt_BR ro ru sk sl sr sv ta tr uk vi zh_CN zh_TW').split()
+PRUNE_ENTRIES = [
+    'root/.bashrc', 'root/.profile', 'usr/lib/aarch64-linux-gnu/libgnutls.so.30.37.1',
+    'var/log/btmp', 'var/log/lastlog', 'var/log/wtmp',
+    'etc/alternatives/pager',
+    'etc/systemd/system/multi-user.target.wants/e2scrub_reap.service',
+    'etc/systemd/system/timers.target.wants/apt-daily-upgrade.timer',
+    'etc/systemd/system/timers.target.wants/apt-daily.timer',
+    'etc/systemd/system/timers.target.wants/dpkg-db-backup.timer',
+    'etc/systemd/system/timers.target.wants/e2scrub_all.timer',
+    'etc/systemd/system/timers.target.wants/fstrim.timer',
+    'etc/systemd/system/timers.target.wants/motd-news.timer',
+    'usr/bin/pager',
+    'usr/share/doc/apt/NEWS.Debian.gz', 'usr/share/doc/base-files/FAQ', 'usr/share/doc/procps/NEWS.Debian.gz',
+    *('usr/share/locale/%s/LC_TIME/coreutils.mo' % locale for locale in _LC_TIME_LOCALES),
+    'usr/lib/aarch64-linux-gnu/libgnutls.so.30']
+# Ruling S2-R87, option (b): the five base directories whose sticky or setgid bit the base pass clears (0777 or 0775
+# after it) become 0755 in step 7, path-exact, after the base is extracted and before the mtimes are set.
+MODE_DIRECTORIES = ['tmp', 'var/tmp', 'run/lock', 'var/local', 'var/mail']
+MODE_BLOCK = ('  for f in tmp var/tmp run/lock var/local var/mail; do\n'
+              '    [ -d "$POP/$f" ] && [ ! -L "$POP/$f" ] || refuse "BASE_DIRECTORY $f"\n'
+              '  done\n'
+              + ''.join('  chmod 0755 "$POP/%s"\n' % name for name in MODE_DIRECTORIES))
 # Ruling S2-R81 I3: the only ${{ }} expressions the workflow may hold.
 ALLOWED_EXPRESSIONS = {'matrix.replica', 'github.sha', 'github.workspace', 'env.CONSTRUCT_ROOT', 'success()', 'failure()'}
 STEP_NAMES = ['build_kernel', 'make_initramfs', 'build_python', 'build_samples', 'normalize_base', 'populate',
@@ -1415,13 +1441,16 @@ class RecipeTextTests(unittest.TestCase):
 
     def test_prune_list_is_path_exact_and_admission_reports_every_refusal(self):
         """Rulings S2-R78 (3) and S2-R81 I2, m2, m9: the committed prune list (entries in the admission report's
-        normalized form; no patterns; it starts empty) is applied by normalize_rootfs.py prune before the base pass,
-        never by tar --delete. A prune or base-pass refusal names its entry or member in logs/, and the unchanged
-        admission's every refused member is written into the run directory before the step fails. The run directory
-        is kept on success only; on failure, only the admission report and logs/, never a rejected input."""
+        normalized form; no patterns) is applied by normalize_rootfs.py prune before the base pass, never by tar
+        --delete. Since ruling S2-R87 it holds exactly the 64 owner-approved entries (PRUNE_ENTRIES), in order, as
+        normalize_rootfs's own reader reads them. A prune or base-pass refusal names its entry or member in logs/, and
+        the unchanged admission's every refused member is written into the run directory before the step fails. The run
+        directory is kept on success only; on failure, only the admission report and logs/, never a rejected input."""
         text = (CONSTRUCT / 'rootfs-prune.txt').read_text()
         entries = [line for line in text.splitlines() if line.strip() and not line.startswith('#')]
-        self.assertEqual(entries, [])
+        self.assertEqual(len(PRUNE_ENTRIES), 64)
+        self.assertEqual(entries, PRUNE_ENTRIES)
+        self.assertEqual(assemble._normalize_rootfs().read_prune_list(text.encode('ascii')), PRUNE_ENTRIES)
         self.assertFalse(any(ch in line for line in entries for ch in '*?[]'))
         self.assertIn("the admission report's normalized form", ' '.join(line.lstrip('# ') for line in text.splitlines()))
         body = function('normalize_base')
@@ -1565,6 +1594,27 @@ class RecipeTextTests(unittest.TestCase):
                 self.assertEqual(uses[0], assignment, name + ' is read before setup() assigns it')
                 value = body[assignment + len(name) + 1:body.index('\n', assignment)]
                 self.assertNotRegex(value, r'(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])' % name)
+
+    # --- Task 18b fix round 3 (ruling S2-R87, owner: "Approve all, option (b)") ---------------------------------------
+    def test_population_makes_the_five_cleared_base_directories_0755(self):
+        """Ruling S2-R87, option (b): step 7 refuses unless each of tmp, var/tmp, run/lock, var/local and var/mail is a
+        directory (not a link) under $POP, then runs chmod 0755 on exactly those five, path-exact, with no chown. The
+        block comes after the base is extracted into $POP (step 6) and the markers, and before the mtimes are set and the
+        population is tarred for the check pass, so the population manifest records 0755. No other chmod names $POP."""
+        populate = function('populate')
+        self.assertIn(MODE_BLOCK, populate)
+        self.assertEqual(MODE_DIRECTORIES, ['tmp', 'var/tmp', 'run/lock', 'var/local', 'var/mail'])
+        self.assertBefore(populate, '# END PRIVILEGE MARKERS', MODE_BLOCK)
+        self.assertBefore(populate, MODE_BLOCK, 'find "$POP" -exec touch -h -d @$SOURCE_DATE_EPOCH {} +')
+        self.assertBefore(populate, MODE_BLOCK, 'tar --create --format=posix')
+        self.assertIn('tar --numeric-owner -xpf "$OUT/rootfs.tar" -C "$POP"', function('normalize_base'))
+        self.assertBefore(BUILD_SH, '\nnormalize_base() {\n', '\npopulate() {\n')
+        self.assertBefore('\n'.join(main_commands()), 'step normalize_base', 'step populate')
+        # Exactly these chmod lines in the whole script: the guest's init.py, the setuid marker, and the five.
+        chmods = [line.strip() for line in code(BUILD_SH).splitlines() if re.match(r'\s*chmod\b', line)]
+        self.assertEqual(chmods, ['chmod 0755 "$acc/guest/init.py"', 'chmod 4755 $POP/opt/acceptance/tests/fixtures/setuid-attempt',
+                                  *('chmod 0755 "$POP/%s"' % name for name in MODE_DIRECTORIES)])
+        self.assertNotRegex(MODE_BLOCK, r'chown|chgrp|-R\b')
 
     def test_signed_sources_are_checked_against_their_own_version_files(self):
         """Ruling S2-R81 m3: a detached signature binds the bytes, not the release, so once every input is verified,
