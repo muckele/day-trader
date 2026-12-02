@@ -1315,6 +1315,9 @@ class NativeStoragePortTests(unittest.TestCase):
         # are refused with that instance's own ConfinementError.
         self.assertIsNot(confinement.storage, storage)
         planted = types.ModuleType('task5_second_confinement._storage')
+        # Task 17 checkpoint review m8: the plant carries the gate function confinement calls at import (a no-op), so
+        # reusing it would let the import finish and fail the assertIsNot below, not the import itself.
+        planted._seal_native_gate = lambda *args: None
         sys.modules[planted.__name__] = planted
         spec = importlib.util.spec_from_file_location('task5_second_confinement', ROOT / 'guest/confinement.py')
         second = importlib.util.module_from_spec(spec)
