@@ -21,9 +21,14 @@ security.capability value must be exactly cap_net_raw+ep. That refusal is not a 
 
 The archive's root entry becomes the image's "/" (review I1): it is not written, but both passes refuse a root that
 is not a directory or appears twice (ARCHIVE_UNSAFE), carries any extended attribute (XATTR_DENIED) or any setuid,
-setgid or sticky bit (ROOT_DENIED). Review m5: a link target must be printable ASCII without a backslash, an absolute
-one may not hold a "." or ".." component (its relative form is computed lexically), and a sub-second mtime is
-refused rather than truncated (ARCHIVE_UNSAFE).
+setgid or sticky bit (ROOT_DENIED). Review m5: a link target must be printable ASCII without a backslash, and an
+absolute one may not hold a "." or ".." component (its relative form is computed lexically).
+
+Mtimes (ruling S2-R86, replacing m5's sub-second refusal after Task 19 run 2: GNU tar's pax output of Ubuntu Base
+carries sub-second mtimes). The base pass floors a sub-second mtime to whole seconds, exactly, from the pax record's
+decimal text, and lists every written member it rounded, sorted, under the summary's own key mtimeRounded. That is not
+a rule: RULES and applied stay four. In the check pass a sub-second mtime is CHECK_CHANGED. In both passes a negative
+mtime, or a pax mtime record that is not plain decimal seconds, is ARCHIVE_UNSAFE.
 
 Refusal codes: ARCHIVE_UNSAFE, UNAUTHORIZED_INPUT, EXCEPTION_DENIED, EXCEPTIONS_INVALID, XATTR_DENIED,
 CHECK_CHANGED, ROOT_DENIED. The CLI prints the canonical summary on success (exit 0), "REFUSED <code>" on a refusal (exit 1), and
@@ -152,6 +157,23 @@ def _xattrs(member):
     return result
 
 
+_PAX_SECONDS = re.compile('([0-9]+)(?:\\.([0-9]+))?')
+
+
+def _mtime(member):
+    """(whole seconds, whether a sub-second part was dropped) of MEMBER's mtime, floored exactly (ruling S2-R86). A pax
+    mtime record is read from its decimal text, since tarfile's float can round a long fraction up to the next second;
+    a record that is not plain decimal seconds, and any negative mtime, is ARCHIVE_UNSAFE. Without a record the mtime
+    is the header's integer field."""
+    text = member.pax_headers.get('mtime')
+    if text is None:
+        if type(member.mtime) is not int or member.mtime < 0: _fail('ARCHIVE_UNSAFE')
+        return member.mtime, False
+    match = _PAX_SECONDS.fullmatch(text)
+    if match is None: _fail('ARCHIVE_UNSAFE')
+    return int(match.group(1)), bool(match.group(2) and match.group(2).strip('0'))
+
+
 def _relative(name, target):
     """The relative link target equivalent to absolute TARGET for a link at NAME (both inside the tree)."""
     resolved = posixpath.normpath('/' + target.lstrip('/')).lstrip('/') or '.'
@@ -184,7 +206,7 @@ def normalize_stream(source, sink, *, exceptions=None):
     or the mapping read_exceptions returns (check pass)."""
     check = exceptions is not None
     applied = {rule: [] for rule in RULES}
-    seen = set(); found = []; root_seen = False; current = None
+    seen = set(); found = []; rounded = []; root_seen = False; current = None
     exception_paths = {path for _, path, _ in EXCEPTIONS}
     try:
         with tarfile.open(fileobj=source, mode='r:*', encoding='utf-8', errors='surrogateescape') as archive, \
@@ -202,7 +224,10 @@ def normalize_stream(source, sink, *, exceptions=None):
                     if xattrs: _fail('XATTR_DENIED')
                     if member.mode & (stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX): _fail('ROOT_DENIED')
                     continue
-                if member.mtime != int(member.mtime): _fail('ARCHIVE_UNSAFE')
+                # Ruling S2-R86: the base pass floors a sub-second mtime and lists the written member (mtimeRounded);
+                # in the check pass the population must already be whole-second (CHECK_CHANGED).
+                mtime, fractional = _mtime(member)
+                if fractional and check: _fail('CHECK_CHANGED')
                 if name in seen: _fail('ARCHIVE_UNSAFE')
                 seen.add(name)
                 if name == POPULATION or name.startswith(POPULATION + '/'):
@@ -216,7 +241,8 @@ def normalize_stream(source, sink, *, exceptions=None):
                 info = tarfile.TarInfo(name)
                 info.type = tarfile.REGTYPE if member.isreg() else member.type
                 info.uid, info.gid, info.uname, info.gname = member.uid, member.gid, '', ''
-                info.mtime = int(member.mtime)
+                info.mtime = mtime
+                if fractional: rounded.append(name)
                 info.mode = member.mode
                 if member.issym():
                     info.linkname = _target(name, member.linkname)
@@ -259,7 +285,8 @@ def normalize_stream(source, sink, *, exceptions=None):
     if check:
         if sorted(found) != sorted(exception_paths): _fail('EXCEPTION_DENIED')
         if any(applied.values()): _fail('CHECK_CHANGED')
-    return {'version': 1, 'pass': 'CHECK' if check else 'BASE', 'applied': applied, 'exceptions': sorted(found)}
+    return {'version': 1, 'pass': 'CHECK' if check else 'BASE', 'applied': applied, 'exceptions': sorted(found),
+            'mtimeRounded': sorted(rounded)}
 
 
 class _Bounded:

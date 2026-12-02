@@ -319,19 +319,80 @@ class NormalizeRootfsTests(unittest.TestCase):
 
     def test_link_targets_and_mtimes_are_refused_unless_plain(self):
         """Review m5 (ruling S2-R80): a link target must be printable ASCII; an absolute one may not hold "." or
-        ".." (its relative form is computed lexically); a sub-second mtime is refused, never truncated."""
+        ".." (its relative form is computed lexically). Ruling S2-R86 replaces the sub-second refusal with the base
+        pass's rounding (test_base_pass_floors_a_sub_second_mtime_and_lists_it); what stays refused is a negative mtime,
+        whole or not, and a pax mtime record that is not plain decimal seconds."""
         for label, item in [('control character', entry('a', 'sym', mode=0o777, target='b\x01c')),
                             ('non-ascii', entry('a', 'sym', mode=0o777, target='caf\u00e9')),
                             ('backslash', entry('a', 'sym', mode=0o777, target='b\\c')),
                             ('absolute with ..', entry('lib64', 'sym', mode=0o777, target='/lib/../usr/lib')),
                             ('absolute with .', entry('a', 'sym', mode=0o777, target='/./usr')),
-                            ('sub-second mtime', entry('a', content=b'x', mtime=MTIME + 0.5))]:
+                            ('negative mtime', entry('a', content=b'x', mtime=-1)),
+                            ('negative sub-second mtime', entry('a', content=b'x', mtime=-0.5))]:
             with self.subTest(case=label):
                 self.denied('ARCHIVE_UNSAFE', normalize, tar_of([item]))
+        for record in ['1.7e9', '+1700000000', '1700000000.', ' 1700000000']:
+            with self.subTest(pax_mtime=record):
+                self.denied('ARCHIVE_UNSAFE', normalize, _with_pax(tar_of([entry('a', content=b'x')]), {'mtime': record}))
+        # A negative mtime with no pax record: GNU's base-256 header field.
+        with self.subTest(case='negative mtime in a GNU header'):
+            self.denied('ARCHIVE_UNSAFE', normalize, tar_of([entry('a', content=b'x', mtime=-1)], format=tarfile.GNU_FORMAT))
         # Controls: a relative target with ".." and a whole-second mtime are kept as they are.
         kept = by_name(normalize(tar_of([entry('usr', 'dir', mode=0o755),
                                          entry('usr/x', 'sym', mode=0o777, target='../etc'), entry('b', content=b'x')])))
         self.assertEqual((kept['usr/x'][5], kept['b'][0]), ('../etc', 'b'))
+
+    # --- Task 18a fix round 2 (ruling S2-R86, from Task 19 run 2: Ubuntu Base's pax mtimes are sub-second) ----------
+    def test_base_pass_floors_a_sub_second_mtime_and_lists_it(self):
+        """S2-R86 (1): the base pass rounds a sub-second mtime down to whole seconds and lists every rounded member,
+        sorted, under the summary's own key mtimeRounded. It is not a rule: RULES and applied stay exactly four, and
+        nothing else about the member changes. The floor is exact, read from the pax record's decimal text: a fraction
+        tarfile's float would round up to the next second still floors to the second it names."""
+        source = tar_of([entry('./', 'dir', mode=0o755, mtime=MTIME + 0.25),   # the root: never written, never listed
+                         entry('./etc', 'dir', mode=0o755, mtime=MTIME + 0.5),
+                         entry('./etc/passwd', content=b'root\n', mtime=MTIME + 0.999),
+                         entry('./dev', 'dir', mode=0o755, mtime=MTIME + 0.125),
+                         entry('./bin', 'sym', mode=0o777, target='usr/bin', mtime=MTIME - 7),
+                         entry('./usr', 'dir', mode=0o755)])
+        def accepted(data):
+            try: return normalize_rootfs.normalize(data)
+            except NormalizeError as error: self.fail('refused %s %r' % (error.code, error.member))
+        output, summary = accepted(source)
+        self.assertEqual(set(summary), {'version', 'pass', 'applied', 'exceptions', 'mtimeRounded'})
+        self.assertEqual(summary['mtimeRounded'], ['dev', 'etc', 'etc/passwd'])
+        self.assertEqual(summary['applied'], {rule: [] for rule in normalize_rootfs.RULES})
+        self.assertEqual(normalize_rootfs.RULES,
+                         ('ABSOLUTE_SYMLINK_TO_RELATIVE', 'CLEAR_SETUID_SETGID', 'CLEAR_STICKY', 'DROP_DEVICE_AND_FIFO'))
+        with tarfile.open(fileobj=io.BytesIO(output)) as archive:
+            mtimes = {member.name: (member.mtime, 'mtime' in member.pax_headers) for member in archive}
+        self.assertEqual(mtimes, {'etc': (MTIME, False), 'etc/passwd': (MTIME, False), 'dev': (MTIME, False),
+                                  'bin': (MTIME - 7, False), 'usr': (MTIME, False)})
+        # Every other field is the input's (the rounding changes the mtime only).
+        self.assertEqual(records(output), [(name.lstrip('./'), *rest) for name, *rest in records(source) if name != '.'])
+        # Exact: tarfile reads this record as the float MTIME + 1.0; the floor of its text is MTIME.
+        long_fraction = _with_pax(tar_of([entry('a', content=b'x')]), {'mtime': '%d.99999999999999999' % MTIME})
+        output, summary = accepted(long_fraction)
+        with tarfile.open(fileobj=io.BytesIO(output)) as archive:
+            self.assertEqual([member.mtime for member in archive], [MTIME])
+        self.assertEqual(summary['mtimeRounded'], ['a'])
+        # A record with a zero fraction names a whole second: kept, not listed.
+        output, summary = accepted(_with_pax(tar_of([entry('a', content=b'x')]), {'mtime': '%d.000000000' % MTIME}))
+        self.assertEqual(summary['mtimeRounded'], [])
+        # The whole-second fixture lists nothing.
+        self.assertEqual(accepted(UBUNTU_LIKE_FIXTURE_TAR)[1]['mtimeRounded'], [])
+
+    def test_check_pass_refuses_a_sub_second_mtime(self):
+        """S2-R86 (2): in the check pass a sub-second mtime is CHECK_CHANGED, naming the member: the population must
+        already be whole-second (build.sh step 7 touches every entry to the epoch before its tar)."""
+        for label, extra in [('file', entry('opt/acceptance/guest/x', content=b'x', mtime=MTIME + 0.5)),
+                             ('directory', entry('opt/acceptance/run', 'dir', mode=0o755, mtime=MTIME + 0.001))]:
+            with self.subTest(case=label):
+                with self.assertRaises(NormalizeError) as caught:
+                    check(population([extra]))
+                self.assertEqual((caught.exception.code, caught.exception.member), ('CHECK_CHANGED', extra['name']))
+        # Control: the same member at a whole second passes, and the check summary lists nothing rounded.
+        output, summary = check(population([entry('opt/acceptance/guest/x', content=b'x')]))
+        self.assertEqual((summary['pass'], summary.get('mtimeRounded')), ('CHECK', []))
 
     def test_unsafe_members_refused(self):
         for label, data in [
