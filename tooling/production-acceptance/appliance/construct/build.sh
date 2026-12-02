@@ -9,7 +9,9 @@
 # OUT is the run directory contract S5 names (the artifact CI keeps, which compare-builds and finalize read); WORK is
 # scratch.
 # Step 1 is the only networked step: it fetches and verifies every input of appliance/construct/inputs.json. Steps 2-10
-# each run as `unshare --net -- build.sh step NAME`, in a new network namespace with no interface up. The Python checks
+# each run as `unshare --net -- build.sh step NAME`, in a new network namespace with no interface up. That keeps out
+# accidental network use only: each step still runs as root and could deliberately re-enter the host's namespace, so the
+# control against a hostile input is step 1's pins and signatures (ruling S2-R81 m1). The Python checks
 # are appliance/assemble.py's construction subcommands (Task 18a), run with the runner's own python3. Nothing here is
 # ever run on the Mac; tests/unit/construct_recipe_test.py checks it as text.
 set -euo pipefail
@@ -24,8 +26,9 @@ setup() {
   case "$OUT" in /*) ;; *) refuse 'OUT is not absolute';; esac
   case "$WORK" in /*) ;; *) refuse 'WORK is not absolute';; esac
   [ "$(id -u)" = 0 ] || refuse 'not root'
-  # X34 (ruling S2-R1): the workflow computes the epoch as the runner user and passes it in; build.sh never does.
-  case "${SOURCE_DATE_EPOCH:-}" in ''|*[!0-9]*) refuse 'SOURCE_DATE_EPOCH missing';; esac
+  # X34 (ruling S2-R1): the workflow computes the epoch as the runner user and passes it in; build.sh never does. It
+  # must be what build_record accepts (1 to 13 digits, no leading zero, which $((...)) would read as octal; S2-R81 m8).
+  case "${SOURCE_DATE_EPOCH:-}" in ''|0*|*[!0-9]*|??????????????*) refuse 'SOURCE_DATE_EPOCH';; esac
   export SOURCE_DATE_EPOCH
   BUILD_EPOCH_MS=$((SOURCE_DATE_EPOCH*1000))
   case "${REPLICA:-}" in a|b) ;; *) refuse 'REPLICA is not a or b';; esac
@@ -45,6 +48,10 @@ setup() {
   E2FSPROGS_VERSION=1.47.0
   PY_CONFIGURE_FLAGS='--without-ensurepip --disable-test-modules'
   SAMPLE_CFLAGS='-static -nostdlib -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables -fno-ident -s -Os'
+  # S2-R81 m5: the free space start requires on each file system holding OUT or WORK: 16 GiB. INFERENCE: the run holds
+  # about 10-11 GB at once (sources, build trees, the population and its two check-pass tars, the 1 GiB base, the
+  # rdump tree and the tars).
+  MIN_FREE_KIB=16777216
 }
 
 assemble() { python3 -I -B "$APPLIANCE/assemble.py" "$@"; }
@@ -54,6 +61,13 @@ start() {
   [ ! -e "$WORK" ] || refuse 'WORK exists'
   install -d -m 0755 "$OUT" "$OUT/runtime" "$OUT/helper-samples" "$OUT/readback" "$OUT/debugfs" "$OUT/logs"
   install -d -m 0755 "$WORK" "$FACTS" "$FACTS/runner" "$FACTS/checks" "$FACTS/toolchain"
+  # S2-R81 m5: fail closed before any download unless each file system has MIN_FREE_KIB free; df's output is kept.
+  local dir
+  for dir in "$(dirname "$OUT")" "$(dirname "$WORK")"; do
+    df -Pk -- "$dir" | tee -a "$OUT/logs/free-space.txt" \
+      | awk -v min="$MIN_FREE_KIB" 'NR == 2 { ok = $4 ~ /^[0-9]+$/ && $4 + 0 >= min + 0 } END { exit !(NR == 2 && ok) }' \
+      || refuse "FREE_SPACE (each needs $MIN_FREE_KIB KiB: logs/free-space.txt)"
+  done
   printf '%s\n' "$REPLICA" > "$FACTS/replica"
   printf '%s\n' "$COMMIT" > "$FACTS/commit"
   printf '%s\n' "$SOURCE_DATE_EPOCH" > "$FACTS/source-date-epoch"
@@ -128,6 +142,21 @@ fetch_inputs() {
     esac
   done < "$WORK/inputs.tsv"
   assemble record-inputs "$HERE/inputs.json" "$OUT/inputs" "$FACTS/inputs-verified.json"
+  check_source_versions
+}
+
+# S2-R81 m3: a detached signature binds the bytes, not the release, so each signed source's own version file must name
+# the pinned release before anything is built (INFERENCE: the two line formats; a mismatch fails closed).
+check_source_versions() {
+  install -d -m 0755 "$WORK/versions"
+  tar -xJOf "$(input cpython Python-3.12.2.tar.xz)" Python-3.12.2/Include/patchlevel.h \
+    > "$WORK/versions/cpython-patchlevel.h" || refuse 'SOURCE_VERSION cpython'
+  grep -Eq '^#define[[:space:]]+PY_VERSION[[:space:]]+"3\.12\.2"$' "$WORK/versions/cpython-patchlevel.h" \
+    || refuse 'SOURCE_VERSION cpython'
+  tar -xJOf "$(input e2fsprogs "e2fsprogs-$E2FSPROGS_VERSION.tar.xz")" "e2fsprogs-$E2FSPROGS_VERSION/version.h" \
+    > "$WORK/versions/e2fsprogs-version.h" || refuse 'SOURCE_VERSION e2fsprogs'
+  grep -Eq '^#define[[:space:]]+E2FSPROGS_VERSION[[:space:]]+"1\.47\.0"$' "$WORK/versions/e2fsprogs-version.h" \
+    || refuse 'SOURCE_VERSION e2fsprogs'
 }
 
 input() { printf '%s/inputs/%s/%s' "$OUT" "$1" "$2"; }
@@ -209,18 +238,23 @@ for sample in json.load(open(sys.argv[1]))["samples"]:
   cp -p "$WORK/samples"/* "$OUT/helper-samples/"
 }
 
-# Step 6: Ubuntu Base. The committed path-exact prune list is applied first (ruling S2-R78), then the base pass of the
-# four-rule normalization, then the unchanged root filesystem admission, which reports every refused member into the
-# run directory before failing. The population root is created 0755 and owned 0:0, then the base is extracted into it.
+# Step 6: Ubuntu Base. The committed prune list is applied first (rulings S2-R78, S2-R81 I2): an input edit, not a
+# normalization rule; each entry, in the admission report's normalized form, deletes exactly one member, with no
+# recursion. Then the base pass of the four-rule normalization, then the unchanged root filesystem admission, which
+# reports every refused member into the run directory before failing. A prune or base-pass refusal names its entry or
+# member in logs/ (S2-R81 m9). The population root is created 0755 and owned 0:0, then the base is extracted into it.
 normalize_base() {
   gzip -dc "$(input ubuntu-base ubuntu-base-24.04.3-base-arm64.tar.gz)" > "$WORK/ubuntu-base.tar"
-  local member
-  while IFS= read -r member || [ -n "$member" ]; do
-    case "$member" in ''|'#'*) continue;; esac
-    tar --delete -f "$WORK/ubuntu-base.tar" -- "$member"
-  done < "$PRUNE_LIST"
-  python3 -I -B "$APPLIANCE/normalize_rootfs.py" normalize "$WORK/ubuntu-base.tar" "$OUT/rootfs.tar" \
-    > "$FACTS/normalize-base.json"
+  if ! python3 -I -B "$APPLIANCE/normalize_rootfs.py" prune "$WORK/ubuntu-base.tar" "$PRUNE_LIST" "$WORK/ubuntu-base-pruned.tar" \
+      > "$OUT/logs/rootfs-prune.json" 2> "$OUT/logs/rootfs-prune.stderr.txt"; then
+    cat "$OUT/logs/rootfs-prune.stderr.txt" >&2
+    refuse 'ROOTFS_PRUNE (the entry: logs/rootfs-prune.stderr.txt)'
+  fi
+  if ! python3 -I -B "$APPLIANCE/normalize_rootfs.py" normalize "$WORK/ubuntu-base-pruned.tar" "$OUT/rootfs.tar" \
+      > "$FACTS/normalize-base.json" 2> "$OUT/logs/normalize-base.stderr.txt"; then
+    cat "$OUT/logs/normalize-base.stderr.txt" >&2
+    refuse 'ROOTFS_NORMALIZATION (the member: logs/normalize-base.stderr.txt)'
+  fi
   if ! assemble admit-rootfs "$OUT/rootfs.tar" "$FACTS/checks/rootfs-admission.json"; then
     cp "$FACTS/checks/rootfs-admission.json" "$OUT/rootfs-admission.json"
     refuse 'ROOTFS_ADMISSION (every refused member: rootfs-admission.json)'
@@ -257,13 +291,15 @@ populate() {
   tar -xzf "$(input playwright playwright-1.58.2.tgz)" -C "$acc/node_modules/playwright" --strip-components=1
   tar -xzf "$(input playwright-core playwright-core-1.58.2.tgz)" -C "$acc/node_modules/playwright-core" \
     --strip-components=1
-  # The payload: every file of guest/ (the set the guest code imports, GUEST_MODULES among them), the two fixed probe
-  # dependencies, the contracts, the manifest schema, the samples and their inventory, and the build epoch.
+  # The payload: every file of guest/ (the set the guest code imports, GUEST_MODULES among them), the package manifest
+  # browser.cjs and browser-worker.cjs read at load (S2-R81 I1), the two fixed probe dependencies, the contracts, the
+  # manifest schema, the samples and their inventory, and the build epoch.
   for f in "$TP"/guest/*; do
     [ -f "$f" ] && [ ! -L "$f" ] || refuse "PAYLOAD $f"
     install -m 0644 -o 0 -g 0 "$f" "$acc/guest/"
   done
   chmod 0755 "$acc/guest/init.py"
+  install -m 0644 -o 0 -g 0 "$TP/package.json" "$acc/package.json"
   install -m 0644 -o 0 -g 0 "$TP/tests/guest/confinement_probe.py" "$TP/tests/guest/probe_fixtures.py" "$acc/tests/guest/"
   install -m 0644 -o 0 -g 0 "$TP"/contracts/*.json "$acc/contracts/"
   install -m 0644 -o 0 -g 0 "$APPLIANCE/manifest.schema.json" "$acc/appliance/manifest.schema.json"
@@ -341,7 +377,13 @@ write_record() {
 
 # --- main: the ten steps in order (contract S5); every step after fetch_inputs runs with no network ------------------
 if [ "${1:-}" = step ]; then
-  STEP=$2; shift 2; setup "$@"; "$STEP"; exit 0
+  STEP=$2; shift 2
+  # S2-R81 m6: only the nine steps below.
+  case "$STEP" in
+    build_kernel|make_initramfs|build_python|build_samples|normalize_base|populate|construct_image|read_back|write_record) ;;
+    *) refuse "STEP $STEP";;
+  esac
+  setup "$@"; "$STEP"; exit 0
 fi
 setup "$@"
 start

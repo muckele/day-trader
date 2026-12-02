@@ -42,12 +42,23 @@
         },
         {
           "name": "Keep the run directory",
-          "if": "${{ always() }}",
+          "if": "${{ success() }}",
           "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
           "with": {
             "name": "run-${{ matrix.replica }}",
             "path": "${{ env.CONSTRUCT_ROOT }}/run-${{ matrix.replica }}",
             "if-no-files-found": "error",
+            "retention-days": 30
+          }
+        },
+        {
+          "name": "Keep the refusal report and logs",
+          "if": "${{ failure() }}",
+          "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+          "with": {
+            "name": "refusal-${{ matrix.replica }}",
+            "path": "${{ env.CONSTRUCT_ROOT }}/run-${{ matrix.replica }}/rootfs-admission.json\n${{ env.CONSTRUCT_ROOT }}/run-${{ matrix.replica }}/logs/",
+            "if-no-files-found": "warn",
             "retention-days": 30
           }
         }

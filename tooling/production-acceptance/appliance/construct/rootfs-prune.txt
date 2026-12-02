@@ -1,2 +1,5 @@
-# The path-exact prune list (ruling S2-R78): one archive member path per line, applied with tar --delete before the
-# base pass of the normalization. No patterns. Empty until an entry is certain.
+# The path-exact prune list (rulings S2-R78, S2-R81 I2): one member path per line, written exactly as
+# rootfs-admission.json reports it, in the admission report's normalized form (no leading "./" or "/", no trailing
+# "/"). normalize_rootfs.py prune applies it to Ubuntu Base before the base pass: each entry deletes exactly one member,
+# the one named so or "./" so, with no recursion; an entry that matches no member, or names a directory that still has
+# members, is refused. No patterns. Empty until an entry is certain.

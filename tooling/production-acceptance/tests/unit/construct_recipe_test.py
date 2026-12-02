@@ -4,13 +4,16 @@ The kernel fragment, the empty initramfs, the checks build.sh calls on tool outp
 construct's population manifest and fixed mke2fs argv, the build record, and compare-builds over COMPARISON_SCOPE.
 Every input is a small synthetic fixture: no Linux tool, image tool, network or download is used, and build.sh is
 never run (Task 18b adds its text tests to this file)."""
+import fnmatch
 import hashlib
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
+import shlex
 import struct
 import sys
 import tarfile
@@ -952,6 +955,51 @@ def build_run_step():
     return next((step['run'] for step in steps() if 'build.sh' in step.get('run', '')), '')
 
 
+def payload(src=BUILD_SH):
+    """{installed path: repository source} of every file populate installs from the repository, read from its own
+    lines: the guest/ loop (every entry of the directory, as build.sh's loop sees it), each `install -m MODE -o 0 -g 0
+    SOURCE... DEST` whose sources lie in the repository (globs expanded), and the files populate writes itself (source
+    None). Build products ($WORK) and the root filesystem's own files ($POP) are not repository payload."""
+    body, result, loop = function('populate', src), {}, []
+    roots = {'$TP': ROOT, '$APPLIANCE': ROOT / 'appliance'}
+    for line in code(body).splitlines():
+        header = re.fullmatch(r'\s*for f in "\$TP"/([a-z/]+)/\*; do', line)
+        if header: loop = sorted((ROOT / header.group(1)).iterdir()); continue
+        if line.strip() == 'done': loop = []; continue
+        written = re.search(r'> "\$acc/([^"]+)"$', line)
+        if written and line.strip().startswith('printf '): result['/opt/acceptance/' + written.group(1)] = None; continue
+        install = re.fullmatch(r'\s*install -m [0-7]{4} -o 0 -g 0 (.+)', line)
+        if not install: continue
+        words = shlex.split(install.group(1))
+        sources, destination = words[:-1], words[-1]
+        if not destination.startswith('$acc'): continue
+        destination = '/opt/acceptance' + destination[len('$acc'):]
+        for word in sources:
+            if word == '$f': paths = loop
+            elif word.split('/')[0] in roots:
+                head, _, rest = word.partition('/')
+                paths = sorted(roots[head].glob(rest)) if '*' in rest else [roots[head] / rest]
+            else: continue
+            for path in paths:
+                result[destination + path.name if destination.endswith('/') else destination] = path
+    return result
+
+
+INSTALL_RUN = ("set -eu\nsudo apt-get update\nsudo apt-get install -y --no-install-recommends $(grep -v '^#' "
+               "tooling/production-acceptance/appliance/construct/apt-packages.txt)\n")
+BUILD_RUN = ('set -eu\nSOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)\nCOMMIT=$(git rev-parse HEAD)\n'
+             '[ "$COMMIT" = "$GITHUB_SHA" ]\nREPLICA=${{ matrix.replica }}\nTMPDIR=$CONSTRUCT_ROOT/tmp\nmkdir -p "$TMPDIR"\n'
+             'export SOURCE_DATE_EPOCH COMMIT REPLICA TMPDIR\nsudo --preserve-env=SOURCE_DATE_EPOCH,REPLICA,COMMIT,ImageOS,'
+             'ImageVersion,TMPDIR tooling/production-acceptance/appliance/construct/build.sh "$CONSTRUCT_ROOT/run-$REPLICA" '
+             '"$CONSTRUCT_ROOT/work"\n')
+# Ruling S2-R81 I3: the only ${{ }} expressions the workflow may hold.
+ALLOWED_EXPRESSIONS = {'matrix.replica', 'github.sha', 'github.workspace', 'env.CONSTRUCT_ROOT', 'success()', 'failure()'}
+STEP_NAMES = ['build_kernel', 'make_initramfs', 'build_python', 'build_samples', 'normalize_base', 'populate',
+              'construct_image', 'read_back', 'write_record']
+DISPATCHER = ['if [ "${1:-}" = step ]; then', 'STEP=$2; shift 2', 'case "$STEP" in', '|'.join(STEP_NAMES) + ') ;;',
+              '*) refuse "STEP $STEP";;', 'esac', 'setup "$@"; "$STEP"; exit 0', 'fi']
+
+
 class RecipeTextTests(unittest.TestCase):
     def assertBefore(self, text, first, second):
         """FIRST and SECOND both occur in TEXT, FIRST's first occurrence before SECOND's."""
@@ -989,7 +1037,8 @@ class RecipeTextTests(unittest.TestCase):
         wf = workflow()
         self.assertEqual(wf['on'], {'push': {'branches': [BRANCH]}})
         self.assertTrue(all(re.fullmatch(r'[^@]+@[0-9a-f]{40}', u) for u in uses()))
-        self.assertEqual(sorted(u.split('@')[0] for u in uses()), ['actions/checkout', 'actions/upload-artifact'])
+        # The two actions (upload-artifact twice since S2-R81 m2: the run directory on success, the refusal on failure).
+        self.assertEqual(sorted(set(u.split('@')[0] for u in uses())), ['actions/checkout', 'actions/upload-artifact'])
         self.assertEqual(wf['permissions'], {'contents': 'read'})
         self.assertEqual(wf['jobs']['build']['runs-on'], RUNNER_LABEL)
         self.assertNotIn('secrets.', WORKFLOW_TEXT)
@@ -1001,9 +1050,9 @@ class RecipeTextTests(unittest.TestCase):
         self.assertEqual([cmd.split()[5] for cmd in commands_after(BUILD_SH, 'fetch_inputs')],
                          ['build_kernel', 'make_initramfs', 'build_python', 'build_samples', 'normalize_base',
                           'populate', 'construct_image', 'read_back', 'write_record'])
-        self.assertEqual(main_commands()[:3], ['if [ "${1:-}" = step ]; then', 'STEP=$2; shift 2; setup "$@"; "$STEP"; exit 0',
-                                               'fi'])
-        self.assertEqual(main_commands()[3:6], ['setup "$@"', 'start', 'fetch_inputs'])
+        # The step dispatcher (ruling S2-R81 m6), then the main sequence.
+        self.assertEqual(main_commands()[:len(DISPATCHER)], DISPATCHER)
+        self.assertEqual(main_commands()[len(DISPATCHER):len(DISPATCHER) + 3], ['setup "$@"', 'start', 'fetch_inputs'])
         # Only step 1 reaches the network: curl appears in fetch() alone, called only by step 1's functions.
         self.assertEqual([line for line in BUILD_SH.splitlines() if 'curl ' in line], [line for line in function('fetch').splitlines() if 'curl ' in line])
         # Any call of fetch (a command line starting with it), in any function but fetch itself.
@@ -1042,7 +1091,7 @@ class RecipeTextTests(unittest.TestCase):
         self.assertBefore(run, 'SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)', 'sudo ')
         self.assertNotIn('git log', BUILD_SH)
         self.assertIn('BUILD_EPOCH_MS=$((SOURCE_DATE_EPOCH*1000))', BUILD_SH)
-        self.assertIn("case \"${SOURCE_DATE_EPOCH:-}\" in ''|*[!0-9]*) refuse 'SOURCE_DATE_EPOCH missing';; esac",
+        self.assertIn("case \"${SOURCE_DATE_EPOCH:-}\" in ''|0*|*[!0-9]*|??????????????*) refuse 'SOURCE_DATE_EPOCH';; esac",
                       function('setup'))
         self.assertIn('export KBUILD_BUILD_TIMESTAMP="@$SOURCE_DATE_EPOCH" KBUILD_BUILD_USER=acceptance '
                       'KBUILD_BUILD_HOST=acceptance', function('build_kernel'))
@@ -1074,6 +1123,11 @@ class RecipeTextTests(unittest.TestCase):
                     self.assertRegex(row[key], '^https://')
         self.assertRegex(rows['ubuntu-base']['file'], r'^ubuntu-base-24\.04\.[0-9]+-base-arm64\.tar\.gz$')
         self.assertEqual(rows['ubuntu-base']['signatureKind'], 'CHECKSUM_FILE')
+        # Ruling S2-R81 m4: the exact point release's own directory, not the releases/24.04/ alias.
+        release = rows['ubuntu-base']['file'][len('ubuntu-base-'):-len('-base-arm64.tar.gz')]
+        directory = 'https://cdimage.ubuntu.com/ubuntu-base/releases/%s/release/' % release
+        self.assertEqual((rows['ubuntu-base']['url'], rows['ubuntu-base']['checksumUrl'], rows['ubuntu-base']['signatureUrl']),
+                         (directory + rows['ubuntu-base']['file'], directory + 'SHA256SUMS', directory + 'SHA256SUMS.gpg'))
         self.assertEqual((rows['cpython']['file'], rows['cpython']['signatureKind']), ('Python-3.12.2.tar.xz', 'DETACHED'))
         version = (re.search(r'^  E2FSPROGS_VERSION=([0-9.]+)$', BUILD_SH, re.M) or re.match('()', '')).group(1)
         self.assertEqual(rows['e2fsprogs']['file'], 'e2fsprogs-%s.tar.xz' % version)
@@ -1082,11 +1136,13 @@ class RecipeTextTests(unittest.TestCase):
             self.assertEqual(rows[id]['verification'], 'SHA256_PINNED')
         if LOCAL_KERNEL.exists():
             self.assertEqual(rows['kernel']['sizeBytes'], LOCAL_KERNEL.stat().st_size)
-        # build.sh refers to each input it unpacks by its committed file name; the e2fsprogs source is only fetched,
-        # verified and kept, for Task 19's transcription of the debugfs formats (ruling S2-R77 Q8).
+        # build.sh refers to each input it unpacks by its committed file name; the e2fsprogs source is fetched,
+        # verified and kept, for Task 19's transcription of the debugfs formats (ruling S2-R77 Q8), and read only for
+        # its own version file (ruling S2-R81 m3).
         for id, row in rows.items():
             if id != 'e2fsprogs': self.assertIn('input %s %s' % (id, row['file']), BUILD_SH)
-        self.assertNotIn('input e2fsprogs', BUILD_SH)
+        self.assertIn('input e2fsprogs "e2fsprogs-$E2FSPROGS_VERSION.tar.xz"', function('check_source_versions'))
+        self.assertNotIn('input e2fsprogs', BUILD_SH.replace(function('check_source_versions'), ''))
 
     def test_check_inputs_refuses_unpinned_inputs_before_any_download(self):
         """Carry C6: an input whose sha256 is null is refused unless it is PUBLISHER_SIGNED with a fingerprint
@@ -1113,7 +1169,8 @@ class RecipeTextTests(unittest.TestCase):
                 ('missing input', json.dumps({'version': 1, 'inputs': good['inputs'][1:]}).encode(), 'INPUTS_INVALID')]:
             with self.subTest(case=label):
                 denied(self, code, assemble.input_plan, data)
-        self.assertIn('fetch_inputs', main_commands()); self.assertEqual(main_commands().index('fetch_inputs'), 5)
+        self.assertIn('fetch_inputs', main_commands())
+        self.assertEqual(main_commands().index('fetch_inputs'), len(DISPATCHER) + 2)
         body = function('fetch_inputs')
         self.assertBefore(body, 'assemble check-inputs "$HERE/inputs.json" > "$WORK/inputs.tsv"', 'fetch "$url"')
         self.assertIn('SHA256_PINNED) [ "$sha" != - ] || refuse "UNPINNED_INPUT $id";;', body)
@@ -1166,11 +1223,19 @@ class RecipeTextTests(unittest.TestCase):
         /etc/resolv.conf as a regular file, the manifest schema, helper-samples.json and the samples at their installed
         paths, the build epoch's canonical body, and the two probe modules the guest loads by path."""
         coverage = load('task18b_abi_coverage', 'tests/unit/abi_coverage_test.py')
-        guest = {path.name for path in (ROOT / 'guest').iterdir() if path.is_file()}
+        guest = {path.name for path in (ROOT / 'guest').iterdir()}
         self.assertTrue(set(coverage.GUEST_MODULES) | {'storage.py', 'protocol.py', 'observation.cjs'} <= guest)
         body = function('populate')
         self.assertIn('for f in "$TP"/guest/*; do\n    [ -f "$f" ] && [ ! -L "$f" ] || refuse "PAYLOAD $f"\n'
                       '    install -m 0644 -o 0 -g 0 "$f" "$acc/guest/"\n  done\n', body)
+        # Ruling S2-R81 m7: build.sh's loop refuses any guest/ entry that is not a regular file (a subdirectory or a
+        # link), so the test does too, and the installed guest set is the directory's every entry.
+        self.assertEqual(sorted(path.name for path in (ROOT / 'guest').iterdir() if not path.is_file() or path.is_symlink()), [])
+        self.assertEqual({path for path in payload() if path.startswith('/opt/acceptance/guest/')},
+                         {'/opt/acceptance/guest/' + name for name in guest} | {'/opt/acceptance/guest/build-epoch.json'})
+        # Ruling S2-R81 I1: the package manifest browser.cjs and browser-worker.cjs read at load.
+        self.assertIn('install -m 0644 -o 0 -g 0 "$TP/package.json" "$acc/package.json"', body)
+        self.assertEqual(payload().get('/opt/acceptance/package.json'), ROOT / 'package.json')
         self.assertIn('chmod 0755 "$acc/guest/init.py"', body)
         self.assertIn('install -d -m 0755 -o 0 -g 0 "$POP/proc" "$POP/sys" "$POP/run" "$POP/dev"', body)
         self.assertIn('rm -f "$POP/etc/resolv.conf"\n  install -m 0644 -o 0 -g 0 /dev/null "$POP/etc/resolv.conf"', body)
@@ -1187,6 +1252,31 @@ class RecipeTextTests(unittest.TestCase):
         epoch = 1764633600 * 1000
         self.assertEqual(('{"buildEpochMs":%s,"version":1}' % epoch).encode(),
                          json.dumps({'buildEpochMs': epoch, 'version': 1}, sort_keys=True, separators=(',', ':')).encode())
+
+    def test_every_relative_require_of_an_installed_module_is_installed(self):
+        """Ruling S2-R81 I1: browser.cjs and browser-worker.cjs read ../package.json at load, so without
+        /opt/acceptance/package.json the BROWSER role fails before WAITING. Every relative require('./…') or
+        require('../…') target of every installed .cjs module, and every file it reads relative to __dirname, resolves
+        exactly (no extension guessed) to an installed file; any other require is a Node built-in or a package
+        populate extracts under node_modules."""
+        installed = payload()
+        modules = {path: source for path, source in installed.items() if path.endswith('.cjs')}
+        self.assertTrue({'/opt/acceptance/guest/browser.cjs', '/opt/acceptance/guest/browser-worker.cjs'} <= set(modules))
+        targets = set()
+        for path, source in sorted(modules.items()):
+            text = source.read_text()
+            self.assertFalse(re.findall(r'require\(\s*[^\'"\s]', text), path)   # no require of a computed name
+            for target in re.findall(r'require\(\s*[\'"]([^\'"]+)[\'"]\s*\)', text) + re.findall(r'join\(__dirname,\s*[\'"]([^\'"]+)[\'"]\)', text):
+                with self.subTest(module=path, target=target):
+                    if target.startswith(('./', '../')):
+                        resolved = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+                        self.assertIn(resolved, installed); targets.add(resolved)
+                    else:
+                        self.assertTrue(target.startswith('node:') or target in ('playwright', 'playwright-core'), target)
+        self.assertTrue({'/opt/acceptance/package.json', '/opt/acceptance/contracts/routes.json',
+                         '/opt/acceptance/contracts/schema.json'} <= targets)
+        for package in ('playwright', 'playwright-core'):
+            self.assertIn('-C "$acc/node_modules/%s"' % package, function('populate'))
 
     def test_population_root_is_created_0755_and_root_owned(self):
         """18a re-review carry: normalization does not refuse a 0700 root, so build.sh creates it 0755, owned 0:0,
@@ -1298,22 +1388,35 @@ class RecipeTextTests(unittest.TestCase):
                       function('normalize_base'))
 
     def test_prune_list_is_path_exact_and_admission_reports_every_refusal(self):
-        """Ruling S2-R78 (3): a committed path-exact prune list (no patterns; it starts empty) is applied before the
-        base pass; the unchanged admission's every refused member is written into the run directory before the step
-        fails."""
-        entries = [line for line in (CONSTRUCT / 'rootfs-prune.txt').read_text().splitlines()
-                   if line.strip() and not line.startswith('#')]
+        """Rulings S2-R78 (3) and S2-R81 I2, m2, m9: the committed prune list (entries in the admission report's
+        normalized form; no patterns; it starts empty) is applied by normalize_rootfs.py prune before the base pass,
+        never by tar --delete. A prune or base-pass refusal names its entry or member in logs/, and the unchanged
+        admission's every refused member is written into the run directory before the step fails. The run directory
+        is kept on success only; on failure, only the admission report and logs/, never a rejected input."""
+        text = (CONSTRUCT / 'rootfs-prune.txt').read_text()
+        entries = [line for line in text.splitlines() if line.strip() and not line.startswith('#')]
         self.assertEqual(entries, [])
         self.assertFalse(any(ch in line for line in entries for ch in '*?[]'))
+        self.assertIn("the admission report's normalized form", ' '.join(line.lstrip('# ') for line in text.splitlines()))
         body = function('normalize_base')
-        self.assertIn('tar --delete -f "$WORK/ubuntu-base.tar" -- "$member"', body)
-        self.assertBefore(body, 'tar --delete', 'normalize_rootfs.py" normalize')
+        self.assertNotIn('tar --delete', BUILD_SH)
+        self.assertIn('  if ! python3 -I -B "$APPLIANCE/normalize_rootfs.py" prune "$WORK/ubuntu-base.tar" "$PRUNE_LIST" '
+                      '"$WORK/ubuntu-base-pruned.tar" \\\n      > "$OUT/logs/rootfs-prune.json" 2> "$OUT/logs/rootfs-prune.stderr.txt"; then\n'
+                      '    cat "$OUT/logs/rootfs-prune.stderr.txt" >&2\n', body)
+        self.assertIn('  if ! python3 -I -B "$APPLIANCE/normalize_rootfs.py" normalize "$WORK/ubuntu-base-pruned.tar" '
+                      '"$OUT/rootfs.tar" \\\n      > "$FACTS/normalize-base.json" 2> "$OUT/logs/normalize-base.stderr.txt"; then\n'
+                      '    cat "$OUT/logs/normalize-base.stderr.txt" >&2\n', body)
+        self.assertBefore(body, 'normalize_rootfs.py" prune', 'normalize_rootfs.py" normalize')
+        self.assertBefore(body, 'normalize_rootfs.py" normalize', 'assemble admit-rootfs')
         self.assertIn('if ! assemble admit-rootfs "$OUT/rootfs.tar" "$FACTS/checks/rootfs-admission.json"; then\n'
                       '    cp "$FACTS/checks/rootfs-admission.json" "$OUT/rootfs-admission.json"', body)
-        upload = step_with('actions/upload-artifact@')
-        self.assertEqual(upload.get('if'), '${{ always() }}')
-        self.assertEqual(upload.get('with', {}).get('path'), '${{ env.CONSTRUCT_ROOT }}/run-${{ matrix.replica }}')
-        self.assertEqual(upload.get('with', {}).get('name'), 'run-${{ matrix.replica }}')
+        keep = [step for step in steps() if step.get('uses', '').startswith('actions/upload-artifact@')]
+        self.assertEqual([step.get('if') for step in keep], ['${{ success() }}', '${{ failure() }}'])
+        run = '${{ env.CONSTRUCT_ROOT }}/run-${{ matrix.replica }}'
+        self.assertEqual([step.get('with') for step in keep], [
+            {'name': 'run-${{ matrix.replica }}', 'path': run, 'if-no-files-found': 'error', 'retention-days': 30},
+            {'name': 'refusal-${{ matrix.replica }}', 'path': run + '/rootfs-admission.json\n' + run + '/logs/',
+             'if-no-files-found': 'warn', 'retention-days': 30}])
 
     def test_admit_rootfs_reports_every_refused_member(self):
         """admit-rootfs runs assemble.py's own rootfs admission (_archive), collecting every member refusal instead of
@@ -1370,6 +1473,101 @@ class RecipeTextTests(unittest.TestCase):
         self.assertIn('appliance/construct/apt-packages.txt', install)
         self.assertLess(next((i for i, s in enumerate(steps()) if 'apt-get install' in s.get('run', '')), 99),
                         next((i for i, s in enumerate(steps()) if 'build.sh' in s.get('run', '')), -1))
+
+    # --- Task 18b fix round 1 (ruling S2-R81) ---------------------------------------------------------------------
+    def test_workflow_jobs_and_steps_are_exactly_the_hardened_shape(self):
+        """Ruling S2-R81 I3: the workflow, its one job and each step hold exactly their keys (so no job- or step-level
+        permissions, env, container, services or shell), the steps are exactly these five in this order, and both run
+        lines are exact (so no added download)."""
+        wf = workflow()
+        self.assertEqual(set(wf), {'name', 'on', 'permissions', 'jobs'})
+        self.assertEqual(set(wf.get('jobs', {})), {'build'})
+        job = wf.get('jobs', {}).get('build', {})
+        self.assertEqual(set(job), {'name', 'runs-on', 'timeout-minutes', 'strategy', 'env', 'steps'})
+        self.assertEqual(job.get('strategy'), {'fail-fast': False, 'matrix': {'replica': ['a', 'b']}})
+        self.assertEqual(job.get('env'), {'CONSTRUCT_ROOT': '${{ github.workspace }}/_construct'})
+        self.assertEqual([(step.get('name'), sorted(step)) for step in steps()], [
+            ('Check out the pushed commit', ['name', 'uses', 'with']),
+            ('Install the build tools', ['name', 'run']),
+            ('Construct the appliance', ['name', 'run']),
+            ('Keep the run directory', ['if', 'name', 'uses', 'with']),
+            ('Keep the refusal report and logs', ['if', 'name', 'uses', 'with'])])
+        self.assertEqual([step.get('run') for step in steps() if 'run' in step], [INSTALL_RUN, BUILD_RUN])
+        self.assertEqual([step['uses'].split('@')[0] for step in steps() if 'uses' in step],
+                         ['actions/checkout', 'actions/upload-artifact', 'actions/upload-artifact'])
+
+    def test_workflow_expressions_are_allowlisted_and_no_token_or_permission_is_added(self):
+        """Ruling S2-R81 I3: every ${{ }} expression in the file is one of six, so no github.event.*, github.head_ref
+        or github.token value reaches a run line or a step; no job or step has permissions or env of its own."""
+        expressions = {expression.strip() for expression in re.findall(r'\$\{\{(.*?)\}\}', WORKFLOW_TEXT, re.S)}
+        self.assertLessEqual(expressions, ALLOWED_EXPRESSIONS)
+        self.assertNotIn('${{', re.sub(r'\$\{\{.*?\}\}', '', WORKFLOW_TEXT, flags=re.S))
+        for word in ('token', 'TOKEN', 'secrets', 'github.event', 'head_ref', 'id-token'):
+            with self.subTest(word=word):
+                self.assertNotIn(word, WORKFLOW_TEXT)
+        self.assertEqual(workflow().get('permissions'), {'contents': 'read'})
+        self.assertNotIn('permissions', workflow().get('jobs', {}).get('build', {}))
+        self.assertEqual([step.get('name') for step in steps() if 'permissions' in step or 'env' in step], [])
+
+    def test_signed_sources_are_checked_against_their_own_version_files(self):
+        """Ruling S2-R81 m3: a detached signature binds the bytes, not the release, so once every input is verified,
+        each signed source's own version file must name the pinned release, before anything is built. INFERENCE: the
+        line formats of CPython's Include/patchlevel.h and e2fsprogs' version.h; a mismatch fails closed."""
+        body = function('check_source_versions')
+        e2fsprogs = (re.search(r'^  E2FSPROGS_VERSION=([0-9.]+)$', BUILD_SH, re.M) or re.match('()', '')).group(1)
+        self.assertEqual(e2fsprogs, '1.47.0')
+        for line in ['  install -d -m 0755 "$WORK/versions"\n',
+                     '  tar -xJOf "$(input cpython Python-3.12.2.tar.xz)" Python-3.12.2/Include/patchlevel.h \\\n'
+                     '    > "$WORK/versions/cpython-patchlevel.h" || refuse \'SOURCE_VERSION cpython\'\n',
+                     '  grep -Eq \'^#define[[:space:]]+PY_VERSION[[:space:]]+"%s"$\' "$WORK/versions/cpython-patchlevel.h" \\\n'
+                     '    || refuse \'SOURCE_VERSION cpython\'\n' % re.escape('3.12.2'),
+                     '  tar -xJOf "$(input e2fsprogs "e2fsprogs-$E2FSPROGS_VERSION.tar.xz")" "e2fsprogs-$E2FSPROGS_VERSION/version.h" \\\n'
+                     '    > "$WORK/versions/e2fsprogs-version.h" || refuse \'SOURCE_VERSION e2fsprogs\'\n',
+                     '  grep -Eq \'^#define[[:space:]]+E2FSPROGS_VERSION[[:space:]]+"%s"$\' "$WORK/versions/e2fsprogs-version.h" \\\n'
+                     '    || refuse \'SOURCE_VERSION e2fsprogs\'\n' % re.escape(e2fsprogs)]:
+            with self.subTest(line=line.split()[0:2]):
+                self.assertIn(line, body)
+        # Run last in step 1, after record-inputs, so a wrong release stops the build before anything is built.
+        self.assertEqual([line.strip() for line in code(function('fetch_inputs')).splitlines()][-3:],
+                         ['assemble record-inputs "$HERE/inputs.json" "$OUT/inputs" "$FACTS/inputs-verified.json"',
+                          'check_source_versions', '}'])
+
+    def test_free_space_is_checked_at_start_and_fails_closed(self):
+        """Ruling S2-R81 m5: before any download, the file systems holding OUT and WORK must each have MIN_FREE_KIB
+        free (16 GiB; the run holds about 10-11 GB at once, INFERENCE); the df output is kept in logs/ and anything
+        unreadable refuses."""
+        self.assertIn('  MIN_FREE_KIB=16777216\n', function('setup'))
+        body = function('start')
+        self.assertIn('  for dir in "$(dirname "$OUT")" "$(dirname "$WORK")"; do\n'
+                      '    df -Pk -- "$dir" | tee -a "$OUT/logs/free-space.txt" \\\n'
+                      "      | awk -v min=\"$MIN_FREE_KIB\" 'NR == 2 { ok = $4 ~ /^[0-9]+$/ && $4 + 0 >= min + 0 } "
+                      "END { exit !(NR == 2 && ok) }' \\\n"
+                      '      || refuse "FREE_SPACE (each needs $MIN_FREE_KIB KiB: logs/free-space.txt)"\n  done\n', body)
+        self.assertBefore(body, 'install -d -m 0755 "$OUT"', 'df -Pk')
+        self.assertBefore(code(BUILD_SH), 'df -Pk', 'fetch "$url"')
+
+    def test_step_dispatcher_runs_only_the_nine_steps(self):
+        """Ruling S2-R81 m6: `build.sh step NAME` runs NAME only if it is one of the nine steps the main sequence runs
+        under unshare --net; anything else refuses before setup."""
+        self.assertEqual([cmd.split()[5] for cmd in commands_after(BUILD_SH, 'fetch_inputs')], STEP_NAMES)
+        self.assertEqual(main_commands()[:len(DISPATCHER)], DISPATCHER)
+        allowed = next((line[:-len(') ;;')].split('|') for line in main_commands() if line.endswith(') ;;')), [])
+        self.assertEqual(allowed, STEP_NAMES)
+        self.assertBefore('\n'.join(main_commands()), '*) refuse "STEP $STEP";;', 'setup "$@"; "$STEP"; exit 0')
+
+    def test_setup_accepts_exactly_the_epochs_the_build_record_accepts(self):
+        """Ruling S2-R81 m8: setup refuses 0, a leading zero (which $((…)) would read as octal) and more than 13 digits
+        before any download, as build_record would at step 10. The case patterns are matched here as the shell
+        matches them (fnmatch: *, ? and [!…])."""
+        line = next((line for line in function('setup').splitlines() if 'case "${SOURCE_DATE_EPOCH:-}" in' in line), '')
+        patterns = (re.search(r' in (.*)\) refuse', line) or re.match('()', '')).group(1).split('|')
+        patterns = [pattern.strip("'") for pattern in patterns]
+        self.assertTrue(patterns)
+        for value in ['', '0', '00', '0123', '01764633600', '1', '9', '10', '1764633600', '1' + '0' * 12, '1' + '0' * 13,
+                      '12a', ' 1', '-1', '1e9', '+1', '1764633600\n']:
+            with self.subTest(value=value):
+                refused = any(fnmatch.fnmatchcase(value, pattern) for pattern in patterns)
+                self.assertEqual(not refused, bool(re.fullmatch('[1-9][0-9]{0,12}', value)))
 
 
 if __name__ == '__main__':

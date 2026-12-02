@@ -373,11 +373,142 @@ class NormalizeRootfsTests(unittest.TestCase):
             done = subprocess.run([sys.executable, '-B', str(script), 'normalize', str(directory / 'pop.tar'),
                                    str(directory / 'pop-out.tar'), '--exceptions', str(directory / 'exceptions.json')],
                                   capture_output=True)
-            self.assertEqual((done.returncode, done.stderr.strip()), (1, b'REFUSED EXCEPTION_DENIED'))
+            # Task 18b fix round 1 (ruling S2-R81 m9): a member's refusal names the member, as the archive holds it.
+            self.assertEqual((done.returncode, done.stderr.strip()),
+                             (1, b'REFUSED EXCEPTION_DENIED\nMEMBER "opt/acceptance/tests/fixtures/setuid-attempt"'))
             self.assertFalse((directory / 'pop-out.tar').exists())
             done = subprocess.run([sys.executable, '-B', str(script), 'normalize', str(directory / 'in.tar')],
                                   capture_output=True)
             self.assertEqual(done.returncode, 78)
+
+
+# --- Task 18b fix round 1: the prune list (ruling S2-R81 I2) and the refused member (m9) ---------------------------
+# Members the unchanged admission refuses in Ubuntu Base (INFERENCE: /root's dot files), beside the base tree. One name
+# is longer than a ustar header holds, so it carries an extended header of its own (PAX "x", GNU "L").
+LONG_NAME = './usr/share/doc/' + 'a-directory-name-long-enough-for-an-extended-header/' * 2 + 'copyright'
+PRUNE_TREE = UBUNTU_LIKE + [entry('./root/.bashrc', content=b'# ~/.bashrc\n'),
+                            entry('./root/.profile', content=b'# ~/.profile\n'),
+                            entry(LONG_NAME, content=b'copyright text\n')]
+
+
+def members_end(data):
+    """The offset of DATA's end-of-archive blocks: every member's bytes lie before it."""
+    with tarfile.open(fileobj=io.BytesIO(data), mode='r:') as archive:
+        archive.getmembers()
+        return archive.offset
+
+
+class PruneTests(unittest.TestCase):
+    """Ruling S2-R81 I2: the committed prune list is an input edit before the base pass, not a normalization rule. Its
+    entries are in the admission report's normalized form; each deletes exactly one member, the one named ENTRY or
+    ./ENTRY, with no recursion, and every other byte of the archive is copied unchanged."""
+    def prune(self, data, text):
+        self.assertTrue(hasattr(normalize_rootfs, 'prune'), 'normalize_rootfs.prune')
+        return normalize_rootfs.prune(data, text) if hasattr(normalize_rootfs, 'prune') else (b'', {})
+
+    def refused(self, code, entry, data, text):
+        self.assertTrue(hasattr(normalize_rootfs, 'prune'), 'normalize_rootfs.prune')
+        if not hasattr(normalize_rootfs, 'prune'): return
+        with self.assertRaises(NormalizeError) as caught:
+            normalize_rootfs.prune(data, text)
+        self.assertEqual((caught.exception.code, getattr(caught.exception, 'member', None)), (code, entry))
+
+    def test_prune_deletes_exactly_the_listed_members_and_copies_every_other_byte(self):
+        listed = ['root/.bashrc', 'root/.profile', LONG_NAME[2:]]
+        text = '# the committed list\n' + '\n'.join(listed) + '\n\n'
+        for format in (tarfile.PAX_FORMAT, tarfile.GNU_FORMAT):
+            with self.subTest(format=format):
+                data = tar_of(PRUNE_TREE, format)
+                out, summary = self.prune(data, text)
+                self.assertEqual(summary, {'version': 1, 'pruned': [{'entry': name, 'member': './' + name} for name in listed]})
+                # Byte for byte: the members left are exactly the archive's own, in order, and only end-of-archive
+                # zero blocks follow them (a fresh archive of the remaining entries has the same member bytes).
+                fresh = tar_of([item for item in PRUNE_TREE if item['name'][2:] not in listed], format)
+                self.assertEqual(out[:members_end(out)], fresh[:members_end(fresh)])
+                self.assertEqual(set(out[members_end(out):]), {0})
+                self.assertEqual(len(data) - len(out), members_end(data) - members_end(out))
+                self.assertEqual(records(out), [row for row in records(data) if row[0][2:] not in listed])
+        # The empty list (the committed one today) changes nothing, and so does a list of comments.
+        data = tar_of(PRUNE_TREE)
+        self.assertEqual(self.prune(data, ''), (data, {'version': 1, 'pruned': []}))
+        self.assertEqual(self.prune(data, '# nothing yet\n')[0], data)
+        # A name without "./" is matched as written; a directory goes only with every member under it listed too.
+        plain = tar_of([entry('etc', 'dir', mode=0o755), entry('etc/x', content=b'x'), entry('root', 'dir', mode=0o700),
+                        entry('root/.bashrc', content=b'b')])
+        out, summary = self.prune(plain, 'root\nroot/.bashrc\n')
+        self.assertEqual([row[0] for row in records(out)], ['etc', 'etc/x'])
+        self.assertEqual(summary.get('pruned'), [{'entry': 'root', 'member': 'root'}, {'entry': 'root/.bashrc', 'member': 'root/.bashrc'}])
+        # A global header before a pruned member stays: only the member's own header blocks and data go.
+        sink = io.BytesIO()
+        with tarfile.open(fileobj=sink, mode='w', format=tarfile.PAX_FORMAT, pax_headers={'comment': 'global'}) as archive:
+            for name in ('etc/x', 'etc/y'):
+                info = tarfile.TarInfo(name); info.size = 1; archive.addfile(info, io.BytesIO(b'z'))
+        out, _ = self.prune(sink.getvalue(), 'etc/x\n')
+        self.assertEqual(out[:1024], sink.getvalue()[:1024])
+        with tarfile.open(fileobj=io.BytesIO(out), mode='r:') as archive:
+            self.assertEqual([(m.name, m.pax_headers.get('comment')) for m in archive], [('etc/y', 'global')])
+        # It is not a normalization rule: RULES stays four.
+        self.assertEqual(len(normalize_rootfs.RULES), 4)
+
+    def test_prune_refuses_an_entry_that_matches_no_member_more_than_one_or_a_nonempty_directory(self):
+        data = tar_of(PRUNE_TREE)
+        self.refused('PRUNE_NOT_FOUND', 'root/.bash_history', data, 'root/.bashrc\nroot/.bash_history\n')
+        # No recursion: a directory with a member left under it is refused, not deleted with its subtree.
+        self.refused('PRUNE_DIRECTORY_NOT_EMPTY', 'root', data, 'root\nroot/.bashrc\n')
+        self.refused('PRUNE_DIRECTORY_NOT_EMPTY', 'usr/lib', data, 'usr/lib\n')
+        both = tar_of([entry('etc', 'dir', mode=0o755), entry('etc/x', content=b'1'), entry('./etc/x', content=b'2')])
+        self.refused('PRUNE_AMBIGUOUS', 'etc/x', both, 'etc/x\n')
+        twice = tar_of([entry('./etc/x', content=b'1'), entry('./etc/x', content=b'2')])
+        self.refused('PRUNE_AMBIGUOUS', 'etc/x', twice, 'etc/x\n')
+        # A member left behind may not hard-link to a pruned one.
+        self.refused('PRUNE_UNSAFE', 'usr/bin/mawk', data, 'usr/bin/mawk\n')
+        self.assertEqual(self.prune(data, 'usr/bin/nawk\n')[1].get('pruned'), [{'entry': 'usr/bin/nawk', 'member': './usr/bin/nawk'}])
+
+    def test_prune_list_entries_are_in_the_admission_report_normalized_form(self):
+        data = tar_of(PRUNE_TREE)
+        for label, line in [('leading ./', './root/.bashrc'), ('absolute', '/root/.bashrc'), ('trailing /', 'root/'),
+                            ('dot dot', 'root/../etc/passwd'), ('empty component', 'root//.bashrc'), ('dot', '.'),
+                            ('carriage return', 'root/.bashrc\r'), ('tab', 'root/\t.bashrc')]:
+            with self.subTest(case=label):
+                self.refused('PRUNE_INVALID', line, data, line + '\n')
+        self.refused('PRUNE_INVALID', 'root/.bashrc', data, 'root/.bashrc\nroot/.bashrc\n')
+
+    def test_prune_cli_writes_the_pruned_archive_and_names_a_refused_entry(self):
+        with tempfile.TemporaryDirectory(prefix='prune-cli-') as directory:
+            directory = Path(directory)
+            data = tar_of(PRUNE_TREE)
+            (directory / 'in.tar').write_bytes(data)
+            (directory / 'list.txt').write_text('root/.bashrc\n')
+            script = ROOT / 'appliance/normalize_rootfs.py'
+            done = subprocess.run([sys.executable, '-B', str(script), 'prune', str(directory / 'in.tar'),
+                                   str(directory / 'list.txt'), str(directory / 'out.tar')], capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual((directory / 'out.tar').read_bytes(), self.prune(data, 'root/.bashrc\n')[0])
+            self.assertEqual(json.loads(done.stdout), {'version': 1, 'pruned': [{'entry': 'root/.bashrc', 'member': './root/.bashrc'}]})
+            (directory / 'list.txt').write_text('root/.bash_history\n')
+            done = subprocess.run([sys.executable, '-B', str(script), 'prune', str(directory / 'in.tar'),
+                                   str(directory / 'list.txt'), str(directory / 'out2.tar')], capture_output=True)
+            self.assertEqual((done.returncode, done.stderr.strip()), (1, b'REFUSED PRUNE_NOT_FOUND\nMEMBER "root/.bash_history"'))
+            self.assertFalse((directory / 'out2.tar').exists())
+            done = subprocess.run([sys.executable, '-B', str(script), 'prune', str(directory / 'in.tar')], capture_output=True)
+            self.assertEqual(done.returncode, 78)
+
+    def test_base_pass_refusal_names_the_member(self):
+        """Ruling S2-R81 m9: a step-6 refusal is reported with its member, as the admission's is: the member as the
+        archive holds it. A refusal of the archive as a whole names none."""
+        data = tar_of(UBUNTU_LIKE + [entry('./opt/acceptance/x', content=b'x')])
+        with self.assertRaises(NormalizeError) as caught:
+            normalize_rootfs.normalize(data)
+        self.assertEqual((caught.exception.code, getattr(caught.exception, 'member', None)), ('UNAUTHORIZED_INPUT', './opt/acceptance/x'))
+        with self.assertRaises(NormalizeError) as caught:
+            normalize_rootfs.normalize(b'not a tar archive' * 64)
+        self.assertEqual((caught.exception.code, getattr(caught.exception, 'member', None)), ('ARCHIVE_UNSAFE', None))
+        with tempfile.TemporaryDirectory(prefix='normalize-member-') as directory:
+            directory = Path(directory)
+            (directory / 'in.tar').write_bytes(data)
+            done = subprocess.run([sys.executable, '-B', str(ROOT / 'appliance/normalize_rootfs.py'), 'normalize',
+                                   str(directory / 'in.tar'), str(directory / 'out.tar')], capture_output=True)
+            self.assertEqual((done.returncode, done.stderr), (1, b'REFUSED UNAUTHORIZED_INPUT\nMEMBER "./opt/acceptance/x"\n'))
 
 
 def _with_pax(data, headers):

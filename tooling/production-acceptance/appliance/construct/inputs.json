@@ -69,13 +69,13 @@
     {
       "id": "ubuntu-base",
       "file": "ubuntu-base-24.04.3-base-arm64.tar.gz",
-      "url": "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.3-base-arm64.tar.gz",
+      "url": "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04.3/release/ubuntu-base-24.04.3-base-arm64.tar.gz",
       "sha256": null,
       "sizeBytes": null,
       "verification": "PUBLISHER_SIGNED",
       "signatureKind": "CHECKSUM_FILE",
-      "signatureUrl": "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/SHA256SUMS.gpg",
-      "checksumUrl": "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/SHA256SUMS",
+      "signatureUrl": "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04.3/release/SHA256SUMS.gpg",
+      "checksumUrl": "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04.3/release/SHA256SUMS",
       "signingKeyUrl": "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x843938DF228D22F7B3742BC0D94AA3F0EFE21092",
       "signingKeyFingerprint": "843938DF228D22F7B3742BC0D94AA3F0EFE21092"
     },

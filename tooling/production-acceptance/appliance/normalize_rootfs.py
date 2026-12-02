@@ -27,7 +27,13 @@ refused rather than truncated (ARCHIVE_UNSAFE).
 
 Refusal codes: ARCHIVE_UNSAFE, UNAUTHORIZED_INPUT, EXCEPTION_DENIED, EXCEPTIONS_INVALID, XATTR_DENIED,
 CHECK_CHANGED, ROOT_DENIED. The CLI prints the canonical summary on success (exit 0), "REFUSED <code>" on a refusal (exit 1), and
-exits 78 on a usage error. It never extracts anything.
+exits 78 on a usage error. It never extracts anything. Task 18b fix round 1 (ruling S2-R81 m9): a refusal raised while
+a member is read names it on a second line, `MEMBER <JSON string>`, the name as the archive holds it.
+
+    normalize_rootfs.py prune IN.tar LIST OUT.tar
+
+Task 18b fix round 1 (ruling S2-R81 I2; S2-R78): the committed prune list, applied to the decompressed Ubuntu Base tar
+before the base pass. It is an input edit, not a normalization rule (RULES stays four): see prune_stream.
 """
 import hashlib
 import io
@@ -69,8 +75,9 @@ _VFS_CAP_DATA_V2 = '<5I'
 
 
 class NormalizeError(ValueError):
-    def __init__(self, code):
+    def __init__(self, code, member=None):
         self.code = code
+        self.member = member   # the refused member's name (or prune entry), when the refusal has one (S2-R81 m9)
         super().__init__(code)
 
 
@@ -176,13 +183,14 @@ def normalize_stream(source, sink, *, exceptions=None):
     or the mapping read_exceptions returns (check pass)."""
     check = exceptions is not None
     applied = {rule: [] for rule in RULES}
-    seen = set(); found = []; root_seen = False
+    seen = set(); found = []; root_seen = False; current = None
     exception_paths = {path for _, path, _ in EXCEPTIONS}
     try:
         with tarfile.open(fileobj=source, mode='r:*', encoding='utf-8', errors='surrogateescape') as archive, \
                 tarfile.open(fileobj=sink, mode='w', format=tarfile.PAX_FORMAT, encoding='utf-8',
                              errors='surrogateescape') as output:
             for member in archive:
+                current = member.name
                 name = _name(member.name)
                 xattrs = _xattrs(member)
                 if name is None:
@@ -243,7 +251,9 @@ def normalize_stream(source, sink, *, exceptions=None):
                         output.addfile(info, _Bounded(stream, member.size))
                 else:
                     output.addfile(info)
-    except NormalizeError: raise
+    except NormalizeError as error:
+        if error.member is None: error.member = current   # the member being read when it was refused (m9)
+        raise
     except (tarfile.TarError, OSError, ValueError, EOFError): _fail('ARCHIVE_UNSAFE')
     if check:
         if sorted(found) != sorted(exception_paths): _fail('EXCEPTION_DENIED')
@@ -269,9 +279,117 @@ def normalize(data, *, exceptions=None):
     return sink.getvalue(), summary
 
 
+# --- Task 18b fix round 1: the prune list (ruling S2-R81 I2; S2-R78) ------------------------------------------------
+PRUNE_LIST_MAX_BYTES = 65536
+_EXTENDED_HEADERS = (tarfile.XHDTYPE, tarfile.SOLARIS_XHDTYPE, tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK)
+
+
+def read_prune_list(data):
+    """The committed prune list: one entry per line, in the admission report's normalized form (the tree's relative
+    path: no leading "./" or "/", no trailing "/", no empty, "." or ".." component, printable ASCII); blank lines and
+    lines starting with "#" are skipped. Anything else, or an entry listed twice, is PRUNE_INVALID (naming the line)."""
+    try:
+        if type(data) is not bytes or len(data) > PRUNE_LIST_MAX_BYTES: raise UnicodeError
+        text = data.decode('ascii')
+    except UnicodeError:
+        _fail('PRUNE_INVALID')
+    entries = []
+    for line in text.split('\n'):
+        if not line or line.startswith('#'): continue
+        try:
+            valid = _name(line) == line
+        except NormalizeError:
+            valid = False
+        if not valid or line in entries: raise NormalizeError('PRUNE_INVALID', line)
+        entries.append(line)
+    return entries
+
+
+def _header_types(source, start, data_offset):
+    """The type flags of the header blocks from START to a member's data at DATA_OFFSET: zero or more extended headers
+    (each followed by its own data blocks), then the member's own header. Any other layout is PRUNE_UNSAFE."""
+    types = []; position = start
+    while position < data_offset:
+        source.seek(position)
+        block = source.read(tarfile.BLOCKSIZE)
+        if len(block) != tarfile.BLOCKSIZE: _fail('PRUNE_UNSAFE')
+        header = tarfile.TarInfo.frombuf(block, 'utf-8', 'surrogateescape')
+        types.append(header.type)
+        position += tarfile.BLOCKSIZE
+        if header.type in _EXTENDED_HEADERS:
+            position += -(-header.size // tarfile.BLOCKSIZE) * tarfile.BLOCKSIZE
+    if position != data_offset or not types or any(t not in _EXTENDED_HEADERS for t in types[:-1]) \
+            or types[-1] in _EXTENDED_HEADERS:
+        _fail('PRUNE_UNSAFE')
+    return types
+
+
+def prune_stream(source, sink, entries):
+    """Copy the uncompressed tar archive SOURCE (a seekable binary file) to SINK without the members ENTRIES name, and
+    return the summary {version:1, pruned:[{entry, member}]} in list order.
+
+    This is an input edit, not a normalization rule: each entry deletes exactly one member, the one named ENTRY or
+    "./ENTRY" (tarfile has removed a directory's trailing "/"), with no recursion. A member's bytes are its own header
+    blocks (any extended header before it) and its data; every other byte, global headers and the end-of-archive blocks
+    included, is copied unchanged and in order. Refused, naming the entry: one that matches no member
+    (PRUNE_NOT_FOUND) or more than one (PRUNE_AMBIGUOUS); a directory while any member left lies under it
+    (PRUNE_DIRECTORY_NOT_EMPTY); a member left that hard-links to a pruned one, a sparse pruned member, or one whose
+    header blocks are not extended headers followed by its own (PRUNE_UNSAFE)."""
+    wanted = set(entries); matches = {entry: [] for entry in entries}; kept = []
+    try:
+        with tarfile.open(fileobj=source, mode='r:', encoding='utf-8', errors='surrogateescape') as archive:
+            for member in archive:
+                entry = member.name[2:] if member.name.startswith('./') else member.name
+                if entry in wanted: matches[entry].append((member, archive.offset))
+                else: kept.append((entry, member))
+    except NormalizeError: raise
+    except (tarfile.TarError, OSError, ValueError, EOFError): _fail('ARCHIVE_UNSAFE')
+    for entry in entries:
+        if not matches[entry]: raise NormalizeError('PRUNE_NOT_FOUND', entry)
+        if len(matches[entry]) > 1: raise NormalizeError('PRUNE_AMBIGUOUS', entry)
+    for entry in entries:
+        member, _ = matches[entry][0]
+        if member.isdir() and any(name.startswith(entry + '/') for name, _ in kept):
+            raise NormalizeError('PRUNE_DIRECTORY_NOT_EMPTY', entry)
+    for name, member in kept:
+        target = member.linkname[2:] if member.linkname.startswith('./') else member.linkname
+        if member.islnk() and target in wanted: raise NormalizeError('PRUNE_UNSAFE', target)
+    ranges = []
+    for entry in entries:
+        member, end = matches[entry][0]
+        try:
+            if member.issparse(): _fail('PRUNE_UNSAFE')
+            _header_types(source, member.offset, member.offset_data)
+        except NormalizeError as error: raise NormalizeError(error.code, entry)
+        except (tarfile.TarError, OSError, ValueError, EOFError): raise NormalizeError('PRUNE_UNSAFE', entry)
+        ranges.append((member.offset, end))
+    position = 0
+    for start, end in sorted(ranges) + [(None, None)]:
+        source.seek(position)
+        remaining = None if start is None else start - position
+        while remaining is None or remaining > 0:
+            chunk = source.read(1048576 if remaining is None else min(remaining, 1048576))
+            if not chunk:
+                if remaining is None: break
+                _fail('ARCHIVE_UNSAFE')
+            sink.write(chunk)
+            if remaining is not None: remaining -= len(chunk)
+        position = end
+    return {'version': 1, 'pruned': [{'entry': entry, 'member': matches[entry][0][0].name} for entry in entries]}
+
+
+def prune(data, text):
+    """prune_stream over bytes, with the list as text: (output bytes, summary)."""
+    sink = io.BytesIO()
+    summary = prune_stream(io.BytesIO(data), sink, read_prune_list(text.encode('utf-8') if type(text) is str else text))
+    return sink.getvalue(), summary
+
+
 def main(argv):
+    if argv[:1] == ['prune']: return _prune_main(argv)
     if len(argv) not in (3, 5) or argv[0] != 'normalize' or (len(argv) == 5 and argv[3] != '--exceptions'):
-        print('usage: normalize_rootfs.py normalize IN.tar OUT.tar [--exceptions FILE]', file=sys.stderr)
+        print('usage: normalize_rootfs.py normalize IN.tar OUT.tar [--exceptions FILE] | prune IN.tar LIST OUT.tar',
+              file=sys.stderr)
         return 78
     source_path, output_path = argv[1], argv[2]
     try:
@@ -286,7 +404,37 @@ def main(argv):
                 os.unlink(output_path)
                 raise
     except NormalizeError as error:
-        print('REFUSED ' + error.code, file=sys.stderr)
+        _refused(error)
+        return 1
+    except OSError:
+        print('REFUSED ARCHIVE_UNSAFE', file=sys.stderr)
+        return 1
+    sys.stdout.write(canonical(summary).decode('ascii') + '\n')
+    return 0
+
+
+def _refused(error):
+    """REFUSED <code>, then the member (or prune entry) as a JSON string when the refusal names one (S2-R81 m9)."""
+    print('REFUSED ' + error.code, file=sys.stderr)
+    if error.member is not None: print('MEMBER ' + json.dumps(error.member), file=sys.stderr)
+
+
+def _prune_main(argv):
+    if len(argv) != 4:
+        print('usage: normalize_rootfs.py prune IN.tar LIST OUT.tar', file=sys.stderr)
+        return 78
+    source_path, list_path, output_path = argv[1:]
+    try:
+        with open(list_path, 'rb') as handle: entries = read_prune_list(handle.read(PRUNE_LIST_MAX_BYTES + 1))
+        with open(source_path, 'rb') as source, open(output_path, 'xb') as sink:
+            try:
+                summary = prune_stream(source, sink, entries)
+            except BaseException:
+                sink.close()
+                os.unlink(output_path)
+                raise
+    except NormalizeError as error:
+        _refused(error)
         return 1
     except OSError:
         print('REFUSED ARCHIVE_UNSAFE', file=sys.stderr)
