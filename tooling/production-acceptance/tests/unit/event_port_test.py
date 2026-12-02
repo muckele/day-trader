@@ -122,7 +122,8 @@ class Sent:
 
 
 class FakeOS:
-    """The few os functions the port may use; a path-based call is recorded in path_calls and refused."""
+    """The few os functions the port may use; a path-based call is recorded in path_calls and refused (a stat answers
+    with a foreign identity instead, so the browser-executable test's assertions see it)."""
     def __init__(self, rec): self.rec = rec
 
     def getpid(self): return RECEIVER_PID
@@ -155,6 +156,10 @@ class FakeOS:
         if name in ('stat', 'lstat', 'open', 'readlink', 'listdir'):
             def path_call(path, *args, **kwargs):
                 self.rec.path_calls.append(name)
+                if name == 'stat':
+                    # Task 17 checkpoint review m8 (Task 3 M9): a path stat answers, with an identity unlike the
+                    # pinned descriptor's, so a port that stats a path is caught by the test's own assertions.
+                    return types.SimpleNamespace(st_dev=0, st_ino=1)
                 raise AssertionError('path-based %s(%r)' % (name, path))
             return path_call
         raise AttributeError(name)
@@ -457,6 +462,34 @@ class NativeEventPortTests(unittest.TestCase):
         native = factory.bind(roles)
         self.assertIs(type(native), topology._NativeEventNative)
         self.assertRaisesRegex(topology.TopologyError, '^EVENT_FACTORY_REUSED$', factory.bind, roles)
+
+    def test_gated_cases_run_on_the_factorys_own_topology_instance(self):
+        """Task 17 checkpoint review m6 (ruling S2-R74; the S2-R23 and S2-R38 m4 class): the gated
+        tests/guest/event_port_test.py takes the composition's own topology instance from the factory it is given, not
+        the instance it loads itself, so with the real factory of another instance it configures and its bound-port
+        case passes; a factory whose class is from no instance loaded from guest/topology.py is refused. Offline
+        wiring only: the gated cases are evidence only on the guest."""
+        guest = load('task17_guest_event_port_test', 'tests/guest/event_port_test.py')
+        cases = guest.EventPortGuestTests
+        self.assertIsNot(guest.topology, topology)
+        kernel = native_kernel(Recorder())
+        factory = select(composition(2), 'linux', 'aarch64', kernel=kernel)
+        try:
+            try:
+                cases.configure_native(factory, role_set(kernel))
+            except guest.topology.RuntimeGateUnavailable:
+                self.fail("the composition's own factory was refused")
+            self.assertIs(cases.topology, topology)
+            self.assertIs(type(cases.native), topology._NativeEventNative)
+            result = unittest.TestResult()
+            cases('test_bound_port_carries_the_owner_members').run(result)
+            self.assertEqual((result.testsRun, result.failures, result.errors), (1, [], []))
+        finally:
+            cases.native, cases.topology = None, guest.topology
+        forged = type('NativeEventFactory', (), {'bind': lambda self, roles: self})()
+        with self.assertRaisesRegex(guest.topology.RuntimeGateUnavailable, '^NATIVE_EVENT_PORT_UNAVAILABLE$'):
+            cases.configure_native(forged, role_set(kernel))
+        self.assertEqual((cases.native, cases.topology), (None, guest.topology))
 
     def test_browser_executable_from_pinned_fd_fstat_not_path(self):
         port, rec = bound()
