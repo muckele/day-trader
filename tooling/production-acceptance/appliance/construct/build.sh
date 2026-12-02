@@ -4,10 +4,11 @@
 # Run by the workflow .github/workflows/stage2-appliance.yml on a pinned GitHub-hosted arm64 Ubuntu 24.04 runner, as
 # root, once per replica, on one commit:
 #
-#   sudo --preserve-env=SOURCE_DATE_EPOCH,REPLICA,COMMIT,ImageOS,ImageVersion,TMPDIR build.sh OUT WORK
+#   sudo --preserve-env=SOURCE_DATE_EPOCH,REPLICA,COMMIT,ImageOS,ImageVersion build.sh OUT WORK
 #
 # OUT is the run directory contract S5 names (the artifact CI keeps, which compare-builds and finalize read); WORK is
-# scratch.
+# scratch. No variable in glibc's UNSECURE_ENVVARS crosses sudo: the loader removes them from a set-user-ID program's
+# environment, so build.sh derives its own TMPDIR (ruling S2-R85).
 # Step 1 is the only networked step: it fetches and verifies every input of appliance/construct/inputs.json. Steps 2-10
 # each run as `unshare --net -- build.sh step NAME`, in a new network namespace with no interface up. That keeps out
 # accidental network use only: each step still runs as root and could deliberately re-enter the host's namespace, so the
@@ -34,7 +35,12 @@ setup() {
   case "${REPLICA:-}" in a|b) ;; *) refuse 'REPLICA is not a or b';; esac
   case "${COMMIT:-}" in *[!0-9a-f]*|'') refuse 'COMMIT is not lower-case hex';; esac
   [ "${#COMMIT}" = 40 ] || refuse 'COMMIT is not 40 hex'
-  case "${TMPDIR:-}" in /private/var/folders/*|'') refuse 'TMPDIR';; esac
+  # S2-R85: TMPDIR is never read from the inherited environment. glibc's UNSECURE_ENVVARS (unsecvars.h) holds it, so
+  # sudo never sees it (Task 19 run 1 stopped here). build.sh derives it under WORK, exports it for its own steps, and
+  # start creates it root-owned, mode 0700. A WORK under the per-user temporary folders is refused (S2-R49 N3's intent).
+  case "$WORK" in /private/var/folders/*) refuse 'WORK under /private/var/folders';; esac
+  TMPDIR=$WORK/tmp
+  export TMPDIR
   HERE=$(cd "$(dirname "$0")" && pwd -P)
   TP=$(cd "$HERE/../.." && pwd -P)
   APPLIANCE=$TP/appliance
@@ -61,6 +67,7 @@ start() {
   [ ! -e "$WORK" ] || refuse 'WORK exists'
   install -d -m 0755 "$OUT" "$OUT/runtime" "$OUT/helper-samples" "$OUT/readback" "$OUT/debugfs" "$OUT/logs"
   install -d -m 0755 "$WORK" "$FACTS" "$FACTS/runner" "$FACTS/checks" "$FACTS/toolchain"
+  install -d -m 0700 -o 0 -g 0 "$TMPDIR"
   # S2-R81 m5: fail closed before any download unless each file system has MIN_FREE_KIB free; df's output is kept.
   local dir
   for dir in "$(dirname "$OUT")" "$(dirname "$WORK")"; do

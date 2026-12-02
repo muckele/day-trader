@@ -38,7 +38,7 @@
         },
         {
           "name": "Construct the appliance",
-          "run": "set -eu\nSOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)\nCOMMIT=$(git rev-parse HEAD)\n[ \"$COMMIT\" = \"$GITHUB_SHA\" ]\nREPLICA=${{ matrix.replica }}\nTMPDIR=$CONSTRUCT_ROOT/tmp\nmkdir -p \"$TMPDIR\"\nexport SOURCE_DATE_EPOCH COMMIT REPLICA TMPDIR\nsudo --preserve-env=SOURCE_DATE_EPOCH,REPLICA,COMMIT,ImageOS,ImageVersion,TMPDIR tooling/production-acceptance/appliance/construct/build.sh \"$CONSTRUCT_ROOT/run-$REPLICA\" \"$CONSTRUCT_ROOT/work\"\n"
+          "run": "set -eu\nSOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)\nCOMMIT=$(git rev-parse HEAD)\n[ \"$COMMIT\" = \"$GITHUB_SHA\" ]\nREPLICA=${{ matrix.replica }}\nexport SOURCE_DATE_EPOCH COMMIT REPLICA\nsudo --preserve-env=SOURCE_DATE_EPOCH,REPLICA,COMMIT,ImageOS,ImageVersion tooling/production-acceptance/appliance/construct/build.sh \"$CONSTRUCT_ROOT/run-$REPLICA\" \"$CONSTRUCT_ROOT/work\"\n"
         },
         {
           "name": "Keep the run directory",

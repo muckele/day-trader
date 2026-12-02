@@ -987,11 +987,26 @@ def payload(src=BUILD_SH):
 
 INSTALL_RUN = ("set -eu\nsudo apt-get update\nsudo apt-get install -y --no-install-recommends $(grep -v '^#' "
                "tooling/production-acceptance/appliance/construct/apt-packages.txt)\n")
+# Ruling S2-R85: TMPDIR is no longer set here or passed through sudo (glibc strips it; build.sh derives its own).
 BUILD_RUN = ('set -eu\nSOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)\nCOMMIT=$(git rev-parse HEAD)\n'
-             '[ "$COMMIT" = "$GITHUB_SHA" ]\nREPLICA=${{ matrix.replica }}\nTMPDIR=$CONSTRUCT_ROOT/tmp\nmkdir -p "$TMPDIR"\n'
-             'export SOURCE_DATE_EPOCH COMMIT REPLICA TMPDIR\nsudo --preserve-env=SOURCE_DATE_EPOCH,REPLICA,COMMIT,ImageOS,'
-             'ImageVersion,TMPDIR tooling/production-acceptance/appliance/construct/build.sh "$CONSTRUCT_ROOT/run-$REPLICA" '
+             '[ "$COMMIT" = "$GITHUB_SHA" ]\nREPLICA=${{ matrix.replica }}\n'
+             'export SOURCE_DATE_EPOCH COMMIT REPLICA\nsudo --preserve-env=SOURCE_DATE_EPOCH,REPLICA,COMMIT,ImageOS,'
+             'ImageVersion tooling/production-acceptance/appliance/construct/build.sh "$CONSTRUCT_ROOT/run-$REPLICA" '
              '"$CONSTRUCT_ROOT/work"\n')
+# The variables the build step passes through sudo, and nothing else (ruling S2-R85).
+PRESERVED = ['SOURCE_DATE_EPOCH', 'REPLICA', 'COMMIT', 'ImageOS', 'ImageVersion']
+# glibc 2.39's UNSECURE_ENVVARS, which the dynamic loader removes from a set-user-ID program's environment (so sudo
+# never sees them): {name: line} of member glibc-2.39/sysdeps/generic/unsecvars.h (the macro spans lines 4-38), read
+# with `tar -xJOf` from the pinned glibc-2.39.tar.xz of the offline-repair M4 reference bundle (SHA-256 f77bd47c…2d926,
+# as its manifest.json records); glibc-2.39/elf/rtld.c:2578 walks the list and unsets each name.
+GLIBC_UNSECURE_ENVVARS = {
+    'GCONV_PATH': 5, 'GETCONF_DIR': 6, 'GLIBC_TUNABLES': 7, 'HOSTALIASES': 8, 'LD_AUDIT': 9, 'LD_BIND_NOT': 10,
+    'LD_BIND_NOW': 11, 'LD_DEBUG': 12, 'LD_DEBUG_OUTPUT': 13, 'LD_DYNAMIC_WEAK': 14, 'LD_HWCAP_MASK': 15,
+    'LD_LIBRARY_PATH': 16, 'LD_ORIGIN_PATH': 17, 'LD_PRELOAD': 18, 'LD_PROFILE': 19, 'LD_SHOW_AUXV': 20,
+    'LD_VERBOSE': 21, 'LD_WARN': 22, 'LOCALDOMAIN': 23, 'LOCPATH': 24, 'MALLOC_ARENA_MAX': 25, 'MALLOC_ARENA_TEST': 26,
+    'MALLOC_MMAP_MAX_': 27, 'MALLOC_MMAP_THRESHOLD_': 28, 'MALLOC_PERTURB_': 29, 'MALLOC_TOP_PAD_': 30,
+    'MALLOC_TRACE': 31, 'MALLOC_TRIM_THRESHOLD_': 32, 'NIS_PATH': 33, 'NLSPATH': 34, 'RESOLV_HOST_CONF': 35,
+    'RES_OPTIONS': 36, 'TMPDIR': 37, 'TZDIR': 38}
 # Ruling S2-R81 I3: the only ${{ }} expressions the workflow may hold.
 ALLOWED_EXPRESSIONS = {'matrix.replica', 'github.sha', 'github.workspace', 'env.CONSTRUCT_ROOT', 'success()', 'failure()'}
 STEP_NAMES = ['build_kernel', 'make_initramfs', 'build_python', 'build_samples', 'normalize_base', 'populate',
@@ -1063,7 +1078,7 @@ class RecipeTextTests(unittest.TestCase):
     def test_population_runs_as_root_and_sets_exactly_two_markers(self):
         self.assertEqual(marker_commands(BUILD_SH), ['chown 0:0 $POP/opt/acceptance/tests/fixtures/setuid-attempt', 'chmod 4755 $POP/opt/acceptance/tests/fixtures/setuid-attempt', 'setcap cap_net_raw+ep $POP/opt/acceptance/tests/fixtures/capability-attempt'])
         self.assertIn('[ "$(id -u)" = 0 ] || refuse', function('setup'))
-        self.assertIn('sudo --preserve-env=SOURCE_DATE_EPOCH,REPLICA,COMMIT,ImageOS,ImageVersion,TMPDIR '
+        self.assertIn('sudo --preserve-env=SOURCE_DATE_EPOCH,REPLICA,COMMIT,ImageOS,ImageVersion '
                       'tooling/production-acceptance/appliance/construct/build.sh', build_run_step())
         # No other setuid, setgid or capability is set anywhere.
         outside = BUILD_SH.replace('\n'.join(['  # BEGIN PRIVILEGE MARKERS', *['  ' + c for c in marker_commands()], '  # END PRIVILEGE MARKERS']), '')
@@ -1301,12 +1316,23 @@ class RecipeTextTests(unittest.TestCase):
         self.assertIn('printf \'%s\\n\' "$SAMPLE_CFLAGS" > "$FACTS/toolchain/sample-cflags"', function('start'))
 
     def test_runner_tmpdir_and_runner_image_facts(self):
-        """Carry C29 and the runner-image equality: TMPDIR lies under the job's workspace (never /private/var/folders),
-        and the facts carry ImageOS, ImageVersion, /etc/os-release, gcc --version and dpkg-query -W."""
+        """Carry C29 and the runner-image equality, as ruling S2-R85 changes them: build.sh derives TMPDIR itself as
+        $WORK/tmp (never read from its inherited environment, since glibc strips it under sudo), refuses a WORK under
+        /private/var/folders (S2-R49 N3's intent), exports it for its own steps, and start creates it root-owned, mode
+        0700, with WORK; the run text no longer names TMPDIR. The facts carry ImageOS, ImageVersion, /etc/os-release,
+        gcc --version and dpkg-query -W."""
         run = build_run_step()
-        self.assertIn('TMPDIR=$CONSTRUCT_ROOT/tmp', run)
+        self.assertNotIn('TMPDIR', run)
         self.assertEqual(workflow().get('jobs', {}).get('build', {}).get('env'), {'CONSTRUCT_ROOT': '${{ github.workspace }}/_construct'})
-        self.assertIn("case \"${TMPDIR:-}\" in /private/var/folders/*|'') refuse 'TMPDIR';; esac", function('setup'))
+        setup = function('setup')
+        for line in ["  case \"$WORK\" in /private/var/folders/*) refuse 'WORK under /private/var/folders';; esac\n",
+                     '  TMPDIR=$WORK/tmp\n', '  export TMPDIR\n']:
+            with self.subTest(line=line.strip()):
+                self.assertIn(line, setup)
+        self.assertBefore(setup, "case \"$WORK\" in /*) ;; *) refuse 'WORK is not absolute';; esac", 'TMPDIR=$WORK/tmp')
+        self.assertBefore(setup, "/private/var/folders/*) refuse 'WORK under", 'TMPDIR=$WORK/tmp')
+        self.assertNotIn('${TMPDIR', BUILD_SH)
+        self.assertBefore(function('start'), 'install -d -m 0755 "$WORK" "$FACTS"', '  install -d -m 0700 -o 0 -g 0 "$TMPDIR"\n')
         body = function('start')
         for line in ['printf \'%s\\n\' "$ImageOS" > "$FACTS/runner/image-os"',
                      'printf \'%s\\n\' "$ImageVersion" > "$FACTS/runner/image-version"',
@@ -1508,6 +1534,37 @@ class RecipeTextTests(unittest.TestCase):
         self.assertEqual(workflow().get('permissions'), {'contents': 'read'})
         self.assertNotIn('permissions', workflow().get('jobs', {}).get('build', {}))
         self.assertEqual([step.get('name') for step in steps() if 'permissions' in step or 'env' in step], [])
+
+    # --- Task 18b fix round 2 (ruling S2-R85, from Task 19's first CI run) --------------------------------------------
+    def test_no_glibc_unsecure_variable_crosses_sudo(self):
+        """Ruling S2-R85: sudo is set-user-ID, so glibc 2.39's loader removes every UNSECURE_ENVVARS name from its
+        environment before sudo runs (Task 19 run 1 stopped at REFUSED TMPDIR so), and --preserve-env cannot pass one.
+        So none may be relied on across the boundary: every --preserve-env list (the workflow's run text and build.sh's
+        own usage line) is exactly PRESERVED and holds none of them, and build.sh reads none of them from its inherited
+        environment: a name that appears in its code at all appears first as an assignment in setup(), whose value
+        does not read it, and setup is the first command of both entry paths (setUp and the dispatcher test bind
+        that)."""
+        self.assertEqual(len(GLIBC_UNSECURE_ENVVARS), 34)
+        self.assertEqual(sorted(GLIBC_UNSECURE_ENVVARS.values()), list(range(5, 39)))   # unsecvars.h:5-38, one a line
+        runs = '\n'.join(step.get('run', '') for step in steps())
+        lists = re.findall(r'--preserve-env(?:=(\S*))?', runs + '\n' + BUILD_SH)
+        self.assertEqual(len(lists), 2, lists)   # the run text's and build.sh's usage line, nothing else
+        for names in lists:
+            with self.subTest(preserved=names):
+                self.assertEqual(names.split(','), PRESERVED)
+                self.assertEqual(set(names.split(',')) & set(GLIBC_UNSECURE_ENVVARS), set())
+        self.assertNotRegex(runs, r'sudo\s+(-[A-Za-z]*E[A-Za-z]*\s|--preserve-env\s)')   # no blanket preservation either
+        body = code(BUILD_SH)
+        setup_start = body.index('setup() {\n'); setup_end = body.index('\n}\n', setup_start)
+        for name, line in GLIBC_UNSECURE_ENVVARS.items():
+            with self.subTest(name=name, unsecvars_h=line):
+                uses = [match.start() for match in re.finditer(r'(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])' % name, body)]
+                if not uses: continue
+                assignment = body.find('\n  %s=' % name, setup_start, setup_end) + 3
+                self.assertGreater(assignment, setup_start + 3, name + ' is used but not assigned in setup()')
+                self.assertEqual(uses[0], assignment, name + ' is read before setup() assigns it')
+                value = body[assignment + len(name) + 1:body.index('\n', assignment)]
+                self.assertNotRegex(value, r'(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])' % name)
 
     def test_signed_sources_are_checked_against_their_own_version_files(self):
         """Ruling S2-R81 m3: a detached signature binds the bytes, not the release, so once every input is verified,
