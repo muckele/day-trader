@@ -115,8 +115,9 @@ final class PipeSerialIO: SerialIO, @unchecked Sendable {
 
 // MARK: - Guest records the host keeps
 
-// The run's outcome on the serial channel: the first failure is kept; it never carries record bytes.
-enum SerialPortFailure: String, Error, Equatable, Sendable {
+// The run's outcome on the serial channel: the first failure is kept; it never carries record bytes. CaseIterable so the
+// receipt's port-code test covers every code (S2-R49 N2; Task 17 checkpoint review, ruling S2-R74).
+enum SerialPortFailure: String, Error, Equatable, Sendable, CaseIterable {
     case consoleNoise = "CONSOLE_NOISE"              // a byte outside a record (Review Focus 1)
     case challengeExpired = "CHALLENGE_EXPIRED"      // a check's host deadline passed (C2; Review Focus 3)
     case readyTimeout = "READY_TIMEOUT"

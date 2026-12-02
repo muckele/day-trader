@@ -191,6 +191,39 @@ class GateReceiptTests(unittest.TestCase):
                 self.assertRaisesRegex(ReceiptError, 'ARTIFACT_MISMATCH', self.verify, other,
                                        artifacts=artifacts, manifest=manifest)
 
+    def test_receipt_launcher_must_be_the_manifests_host_launcher(self):
+        """Task 17 checkpoint review I1 (ruling S2-R74; contract S9, S12): the receipt's host.launcherSHA256 must be the
+        sha256 of the manifest's one hostLauncher component (finalize --host-launcher fills it). A receipt from any
+        other launcher, or a manifest that binds none, another or two, is ARTIFACT_MISMATCH."""
+        self.assertEqual(self.verify(R), QUALIFIED)
+        self.assertEqual(R['host']['launcherSHA256'], LAUNCHER)
+        # A receipt written by another launcher (a stale or unsigned build) against the same manifest.
+        for name, digest in (('flipped', LAUNCHER[:-1] + ('0' if LAUNCHER[-1] != '0' else '1')),
+                             ('other', sha(b'another launcher'))):
+            with self.subTest(receipt=name):
+                other = copy.deepcopy(R)
+                other['host']['launcherSHA256'] = digest
+                self.assertEqual(self.refusal(other), 'ARTIFACT_MISMATCH')
+        # A manifest that binds no launcher, another launcher, or two, against the receipt (its digest updated to it).
+        others = {'none': [], 'missing': [dict(host_launcher_component(), id='hostBroker')],
+                  'other': [host_launcher_component(sha(b'another launcher'))],
+                  'two': [host_launcher_component(), host_launcher_component()],
+                  'not a list': {'hostLauncher': host_launcher_component()}, 'absent': None}
+        for name, components in others.items():
+            with self.subTest(manifest=name):
+                value = manifest_value()
+                if components is None:
+                    del value['components']
+                else:
+                    value['components'] = components
+                other = copy.deepcopy(R)
+                other['appliance']['manifestDigest'] = sha(manifest_bytes(value))
+                def write(artifacts, manifest, value=value):
+                    manifest.write_bytes(manifest_bytes(value))
+                artifacts, manifest = self.fixture.copy(write)
+                self.assertRaisesRegex(ReceiptError, 'ARTIFACT_MISMATCH', self.verify, other,
+                                       artifacts=artifacts, manifest=manifest)
+
     # MARK: carried items
 
     def test_residuals_are_exactly_appendix_b_on_every_receipt(self):  # scan X33

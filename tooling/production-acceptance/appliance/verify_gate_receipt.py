@@ -15,9 +15,9 @@ What it checks; the first refusal found is the one reported (the checks interlea
   Any value of the wrong type, an array or object included, is SCHEMA, never an uncaught exception.
 - A numeric count on an attested row (an IP receiver, attested from the zero-NIC configuration): ATTESTED_COUNT.
 - `residuals` is exactly contract Appendix B, in order, on every receipt: RESIDUALS.
-- The artifacts: the manifest's digest, outputs and provenance source revision, the kernel, initramfs and base bytes,
-  build.json and the two build records, the event reference v2 and the ABI coverage v2 beside this file:
-  ARTIFACT_MISMATCH.
+- The artifacts: the manifest's digest, outputs and provenance source revision, its hostLauncher component (the
+  receipt's launcherSHA256), the kernel, initramfs and base bytes, build.json and the two build records, the event
+  reference v2 and the ABI coverage v2 beside this file: ARTIFACT_MISMATCH.
 - The verdict rule (QUALIFIED only if every condition holds) against the receipt's own verdict: VERDICT.
 - The probe catalogue is loaded on first use; a missing or unloadable one, or one without 94 operations, refuses
   every receipt: CATALOGUE_UNAVAILABLE.
@@ -79,6 +79,7 @@ _EVENT_SOURCE_V2 = 'LINUX_AUDIT_ROUTE_UEVENT_INOTIFY_V2'
 _EVENT_REFERENCE_V2 = Path(__file__).with_name('bootstrap-event-reference-v2.json')
 _COVERAGE_V2 = Path(__file__).with_name('abi-coverage-v2.json')
 _OUTPUTS = (('base', 'baseSHA256'), ('initramfs', 'initramfsSHA256'), ('kernel', 'kernelSHA256'))
+_HOST_LAUNCHER = 'hostLauncher'   # the manifest component that binds the signed launcher (S9; Task 18 finalize)
 _BUILD_RECORDS = ('build-record-a.json', 'build-record-b.json')
 _RECEIPT_MAX, _MANIFEST_MAX, _BUILD_JSON_MAX = 262144, 65536, 4096
 _CODE = re.compile(r'[A-Z][A-Z0-9_]{0,47}')
@@ -381,6 +382,10 @@ def _artifacts(receipt, artifacts, manifest_path):
                  and manifest['provenance']['sourceRevision'] == receipt['repository']['commit']
                  and _eq(composition['version'], 2) and composition['eventSource'] == _EVENT_SOURCE_V2
                  and composition['referenceDigest'] == appliance['eventReferenceDigest']
+                 # The receipt's launcher is the one the manifest binds (Task 17 checkpoint review I1, S2-R74): exactly
+                 # one hostLauncher component, whose sha256 is host.launcherSHA256 (finalize --host-launcher fills it).
+                 and [component['sha256'] for component in manifest['components']
+                      if component['id'] == _HOST_LAUNCHER] == [receipt['host']['launcherSHA256']]
                  and [output['id'] for output in outputs] == [id for id, _ in _OUTPUTS])
         for output, (id, key) in zip(outputs, _OUTPUTS):
             bound = bound and output['sha256'] == appliance[key] and _digest_of(artifacts / id) == (

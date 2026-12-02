@@ -417,13 +417,13 @@ private func freshDirectory() throws -> URL {
     }
 
     // Review I2: every SerialPortFailure, fed straight through runFailureCode and make, is the FAILED receipt's code.
-    // The port's own failure outranks the run's error.
-    @Test(arguments:[SerialPortFailure.consoleNoise,.challengeExpired,.readyTimeout,.terminalTimeout,.recordDenied,
-                     .protocolDenied,.writeTimeout,.transportEOF,.transportFailed,.clockDenied,.guestTerminal,
-                     .receiverForbidden,.positiveDeliveryMissing,.networkDevicePresent])
+    // The port's own failure outranks the run's error. S2-R49 N2 (Task 17 checkpoint review, ruling S2-R74): the cases are
+    // the type's own (CaseIterable), never a hand list, and each code is spelled in portFailureCode's exhaustive switch,
+    // so a new SerialPortFailure fails to compile here until its receipt code is named.
+    @Test(arguments:SerialPortFailure.allCases)
     func every_port_failure_code_writes_a_failed_receipt(_ failure:SerialPortFailure) throws {
         let code = GateReceipt.runFailureCode(port:failure,error:VMFailure.admissionUnavailable)
-        #expect(code == failure.rawValue)
+        #expect(code == Self.portFailureCode(failure) && code == failure.rawValue)
         // A run that is otherwise clean: only the code makes it FAILED.
         let clean = try PathRun().outcome(checks:(15,15),admitted:true)
         let outcome = GateReceiptOutcome(hostEndedAtMs:clean.hostEndedAtMs,challengeToHandoffMs:clean.challengeToHandoffMs,
@@ -431,6 +431,26 @@ private func freshDirectory() throws -> URL {
             vsock:clean.vsock,supervision:clean.supervision,runFailure:code)
         let receipt = GateReceipt.make(identity:try testIdentity(),outcome:outcome)
         #expect(receipt.verdict == .failed && receipt.failureCode == failure.rawValue)
+    }
+    // Each port code as the receipt spells it. Exhaustive, with no default: a new SerialPortFailure does not compile here.
+    static func portFailureCode(_ failure:SerialPortFailure) -> String {
+        switch failure {
+        case .consoleNoise: "CONSOLE_NOISE"
+        case .challengeExpired: "CHALLENGE_EXPIRED"
+        case .readyTimeout: "READY_TIMEOUT"
+        case .terminalTimeout: "TERMINAL_TIMEOUT"
+        case .recordDenied: "RECORD_DENIED"
+        case .protocolDenied: "PROTOCOL_DENIED"
+        case .writeTimeout: "WRITE_TIMEOUT"
+        case .transportEOF: "TRANSPORT_EOF"
+        case .transportFailed: "TRANSPORT_FAILED"
+        case .clockDenied: "CLOCK_DENIED"
+        case .guestTerminal: "GUEST_TERMINAL"
+        case .receiverForbidden: "RECEIVER_FORBIDDEN"
+        case .positiveDeliveryMissing: "POSITIVE_DELIVERY_MISSING"
+        case .networkDevicePresent: "NETWORK_DEVICE_PRESENT"
+        case .measurementTimeout: "MEASUREMENT_TIMEOUT"
+        }
     }
 
     // Review M5: an admission proof is this run's: its runID is the identity's runId, its manifest identity the

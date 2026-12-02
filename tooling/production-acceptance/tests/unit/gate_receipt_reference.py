@@ -247,6 +247,14 @@ BUILD = {'buildRecordSHA256s': [sha(FILES['build-record-a.json']), sha(FILES['bu
          'commit': COMMIT, 'version': 1}
 REFERENCE_V2 = sha((ROOT / 'appliance/bootstrap-event-reference-v2.json').read_bytes())
 COVERAGE_V2 = sha((ROOT / 'appliance/abi-coverage-v2.json').read_bytes())
+# The launcher the manifest binds (its hostLauncher component) and the receipt's host block names (Task 17 checkpoint
+# review I1, S2-R74).
+LAUNCHER = sha(b'acceptance-host launcher')
+
+
+def host_launcher_component(digest=LAUNCHER):
+    return {'id': 'hostLauncher', 'sha256': digest, 'sizeBytes': 1048576, 'version': 'synthetic-v1',
+            'sourceId': 'synthetic-hostLauncher'}
 
 
 def composition_v2():
@@ -261,6 +269,7 @@ def manifest_value():
     outputs = [{'id': id, 'sha256': sha(FILES[id]), 'sizeBytes': len(FILES[id]), 'version': 'synthetic-v1',
                 'sourceId': 'synthetic-' + id} for id in ('base', 'initramfs', 'kernel')]
     return {'kind': 'APPLIANCE_MANIFEST', 'manifestVersion': 2, 'payloadState': 'COMPLETE', 'outputs': outputs,
+            'components': [host_launcher_component()],
             'policy': {'bootstrapComposition': composition_v2()},
             'provenance': {'assemblyMode': 'NATIVE_ARM64_LINUX', 'sourceRevision': COMMIT}}
 
@@ -273,7 +282,7 @@ def manifest_bytes(value=None):
 
 def identity():
     return {'build': {'commit': COMMIT, 'buildRecordSHA256s': list(BUILD['buildRecordSHA256s'])},
-            'host': {'osBuild': '26B131', 'launcherSHA256': sha(b'acceptance-host launcher'),
+            'host': {'osBuild': '26B131', 'launcherSHA256': LAUNCHER,
                      'launcherCDHash': sha(b'acceptance-host cdhash')[:40],
                      'entitlements': ['com.apple.security.virtualization']},
             'appliance': {'manifestDigest': sha(manifest_bytes()), 'kernelSHA256': sha(FILES['kernel']),
