@@ -405,7 +405,7 @@ def main(argv):
                 os.unlink(output_path)
                 raise
     except NormalizeError as error:
-        _refused(error)
+        _refused(error, normalized=True)
         return 1
     except OSError:
         print('REFUSED ARCHIVE_UNSAFE', file=sys.stderr)
@@ -414,16 +414,19 @@ def main(argv):
     return 0
 
 
-def _refused(error):
+def _refused(error, *, normalized=False):
     """REFUSED <code>, then the member (or prune entry) as a JSON string when the refusal names one (S2-R81 m9)."""
     print('REFUSED ' + error.code, file=sys.stderr)
     if error.member is not None:
-        # Task 18c (18b re-review d1): the normalized name, the prune list's form, when _name accepts the member;
-        # otherwise the member exactly as the archive holds it.
-        try:
-            name = _name(error.member)
-        except NormalizeError:
-            name = None
+        # Task 18c (18b re-review d1): the normalize command prints the normalized name, the prune list's form, when
+        # _name accepts the member, else the member exactly as the archive holds it. Fix round 1, m6: prune prints its
+        # entry exactly as the list holds it (contract S5's `MEMBER <entry>`), so a PRUNE_INVALID line names the line.
+        name = None
+        if normalized:
+            try:
+                name = _name(error.member)
+            except NormalizeError:
+                name = None
         print('MEMBER ' + json.dumps(error.member if name is None else name), file=sys.stderr)
 
 

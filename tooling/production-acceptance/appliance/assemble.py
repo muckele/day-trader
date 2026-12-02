@@ -54,12 +54,13 @@ MAX_EXPANDED_BYTES = 68719476736
 MAX_SYNTHETIC_BYTES = 16 * 1024 * 1024
 
 class ApplianceError(ValueError):
-    def __init__(self, code):
+    def __init__(self, code, detail=None):
         self.code = code
+        self.detail = detail   # the refused item, or None (Task 18c fix round 1, I2; finalize names every refusal's item)
         super().__init__(code)
 
 
-def _fail(code): raise ApplianceError(code)
+def _fail(code, detail=None): raise ApplianceError(code, detail)
 def _sha(data): return hashlib.sha256(data).hexdigest()
 def _rule(value):
     if type(value) is not dict: _fail('INVALID_MANIFEST')
@@ -1297,11 +1298,12 @@ def compare_builds(run_a, run_b, *, out=None, err=None) -> int:
     return 1 if differing else 0
 
 
-# Stage 2 Task 18c (contract S9, S12, S14; rulings S2-R73, S2-R77, S2-R78, S2-R82): finalize, run on the Mac after
-# Task 19's downloads. It reads the two construction runs (artifacts/run-a, artifacts/run-b, as CI uploads them), the
-# reviewed commit's `git archive --format=tar` and the two host programs, checks that every piece corresponds, and writes
-# one directory (S2-R73): the native manifest, its three outputs, the three sidecars, build.json, the two build records,
-# and run-a's read-back. Nothing is downloaded, signed or run; require_qualified still refuses what it writes.
+# Stage 2 Task 18c (contract S9, S12, S14; rulings S2-R73, S2-R77, S2-R78, S2-R82, S2-R83): finalize, run on the Mac
+# after Task 19's downloads. It reads the two construction runs (artifacts/run-a, artifacts/run-b, as CI uploads them),
+# the reviewed commit's `git archive --format=tar` and the two host programs, checks that every piece corresponds, and
+# writes one directory (S2-R73): the native manifest, its three outputs, the three sidecars, build.json, the two build
+# records, and run-a's read-back. Nothing is downloaded, signed or run; require_qualified still refuses what it writes.
+# Every refusal names its item (ApplianceError.detail; fix round 1, I2).
 SOURCE_PREFIX='tooling/production-acceptance/'
 SOURCE_MAX_BYTES=256*1024*1024
 MANIFEST_MAX_BYTES=_SCHEMA['maxBytes']   # 65536: the verifier's _MANIFEST_MAX and the host decoder's bound
@@ -1314,7 +1316,8 @@ RUNTIME_ROOTS=MappingProxyType({'node':'/opt/acceptance/runtime/node','python':'
                                 'chromium':'/opt/acceptance/runtime/chromium','playwright':'/opt/acceptance/node_modules'})
 # S2-R77 Q1/Q6: the upstream archives each runtime tar's files and links must equal, byte for byte: (inputs.json id,
 # the prefix stripped from its names, the prefix the runtime tar's names take). Python is built from source and has no
-# upstream correspondence: the build record and compare-builds' python-members equality bind it.
+# upstream correspondence: the build record and compare-builds' python-members equality bind it. Node's prefix is its
+# archive's own name, checked against the pinned file name (fix round 1, I3).
 RUNTIME_UPSTREAM=MappingProxyType({
     'node':(('node','node-v24.21.0-linux-arm64/',''),),
     'chromium':(('chromium','chrome-linux/',''),),
@@ -1329,20 +1332,33 @@ POPULATE_DIRECTORIES=('/opt/acceptance','/opt/acceptance/guest','/opt/acceptance
 ROOT_ADDITIONS=('/dev','/etc/resolv.conf','/opt','/proc','/run','/sys')
 GUEST_PROBE_FILES=('confinement_probe.py','probe_fixtures.py')
 INPUTS_PATH='appliance/construct/inputs.json'
+PACKAGE_PATH='package.json'
 MANIFEST_POLICY_PATH='appliance/construct/manifest-policy.json'
 ROLE_POLICY_PATH='appliance/construct/role-policy.json'
 SECCOMP_POLICY_PATH='appliance/construct/seccomp-policy.json'
 LIBC_PATH='/usr/lib/aarch64-linux-gnu/libc.so.6'   # one of the two paths guest/confinement.py select_native_kernel accepts
-# Ruling S2-R82 N2: the tool is the runner's own mke2fs (Ubuntu's e2fsprogs package), at the release build.sh gates.
-MKE2FS_IDENTITY=('1.47.0','runner:e2fsprogs')
+# Ruling S2-R82 N2: the tool is the runner's own mke2fs (Ubuntu's e2fsprogs package). Its version is the e2fsprogs
+# release pinned in inputs.json (the release build.sh gates the runner's package to; fix round 1, I3).
+MKE2FS_SOURCE_ID='runner:e2fsprogs'
+# Fix round 1, I3: every upstream version is read from the reviewed commit's pins, never written here: inputs.json's file
+# names (these patterns), and package.json's acceptanceRuntime for Node and Playwright (which must agree) and Chromium.
+UPSTREAM_VERSION_FILES=MappingProxyType({
+    'kernel':re.compile(r'linux-([0-9][0-9.]*)\.tar\.xz'),
+    'node':re.compile(r'node-v([0-9][0-9.]*)-linux-arm64\.tar\.xz'),
+    'playwright':re.compile(r'playwright-([0-9][0-9.]*)\.tgz'),
+    'playwright-core':re.compile(r'playwright-core-([0-9][0-9.]*)\.tgz'),
+    'ubuntu-base':re.compile(r'ubuntu-base-([0-9][0-9.]*)-base-arm64\.tar\.gz'),
+    'cpython':re.compile(r'Python-([0-9][0-9.]*)\.tar\.xz'),
+    'e2fsprogs':re.compile(r'e2fsprogs-([0-9][0-9.]*)\.tar\.xz')})
 # Ruling S2-R82 N1/N3/N4 (contract S9): each component's version and sourceId.
-# ('input', version, inputs.json id): derived from pinned upstream inputs; ('repository', path): a repository file or a
-# tar of repository files, version the reviewed commit, sourceId the path with each '/' written ':'; ('product', name):
-# a host program built on the Mac from the reviewed commit, version the commit, sourceId its Swift product.
+# ('input', key): derived from pinned upstream inputs, version upstream_versions()[key] and sourceId the inputs.json id
+# (chromium's version is package.json's browserVersion); ('repository', path): a repository file or a tar of repository
+# files, version the reviewed commit, sourceId the path with each '/' written ':'; ('product', name): a host program
+# built on the Mac from the reviewed commit, version the commit, sourceId its Swift product.
 COMPONENT_IDENTITIES=MappingProxyType({
     'base':('repository','appliance/construct/build.sh'),
     'browserWorker':('repository','guest/browser-worker.cjs'),
-    'chromium':('input','145.0.7632.6','chromium'),
+    'chromium':('input','chromium'),
     'contracts':('repository','contracts'),
     'controller':('repository','guest/controller.cjs'),
     'guestBootstrap':('repository','guest/confinement.py'),
@@ -1350,35 +1366,39 @@ COMPONENT_IDENTITIES=MappingProxyType({
     'hostBroker':('product','acceptance-broker'),
     'hostLauncher':('product','acceptance-host'),
     'initramfs':('repository','appliance/make_initramfs.py'),
-    'kernel':('input','6.8','kernel'),
-    'kernelConfig':('input','6.8','kernel'),
-    'node':('input','24.21.0','node'),
-    'playwright':('input','1.58.2','playwright'),
+    'kernel':('input','kernel'),
+    'kernelConfig':('input','kernel'),
+    'node':('input','node'),
+    'playwright':('input','playwright'),
     'proxy':('repository','guest/proxy.py'),
-    'python':('input','3.12.2','cpython'),
+    'python':('input','cpython'),
     'rolePolicy':('repository',ROLE_POLICY_PATH),
-    'rootfs':('input','24.04.3','ubuntu-base'),
+    'rootfs':('input','ubuntu-base'),
     'routePolicy':('repository','contracts/routes.json'),
     'seccompPolicy':('repository',SECCOMP_POLICY_PATH),
     'verifier':('repository','guest/verifier.cjs')})
 # The payload components that are one repository file each, and the two that are deterministic tars of installed ones.
 REPOSITORY_FILE_COMPONENTS=('browserWorker','controller','guestBootstrap','proxy','rolePolicy','routePolicy',
                             'seccompPolicy','verifier')
+# The components taken from run-a, by the run file each is (fix round 1, m3: each equals run-a's record).
+RUN_COMPONENTS=MappingProxyType({'rootfs':RUN_ROOTFS,'kernel':RUN_KERNEL,'initramfs':RUN_INITRAMFS,'kernelConfig':RUN_CONFIG,
+                                 **RUN_RUNTIMES})
 OUT_MANIFEST='manifest.json'
 BUILD_JSON='build.json'
 OUT_BUILD_RECORDS=('build-record-a.json','build-record-b.json')
-# S2-R73: everything finalize --out holds, and nothing else.
+# S2-R73: everything finalize --out holds, and nothing else; published with manifest.json last (fix round 1, m1).
 FINALIZE_LAYOUT=('base','initramfs','kernel',OUT_MANIFEST,*SIDECAR_NAMES,BUILD_JSON,*OUT_BUILD_RECORDS,READBACK_RECORD,
                  *sorted(READBACK_NAMES.values()))
+FINALIZE_PUBLISH_ORDER=(*(name for name in FINALIZE_LAYOUT if name!=OUT_MANIFEST),OUT_MANIFEST)
 if len(set(FINALIZE_LAYOUT))!=len(FINALIZE_LAYOUT): raise ValueError('FINALIZE_LAYOUT')
 _IDENTITY_TEXT=re.compile('[A-Za-z0-9._:+-]{1,128}')
 _NORMALIZE_ROOTFS=Path(__file__).with_name('normalize_rootfs.py')
+_MAKE_INITRAMFS=Path(__file__).with_name('make_initramfs.py')
 
 
-def _normalize_rootfs():
-    name='_appliance_normalize_rootfs'
+def _module(name, path):
     if name not in sys.modules:
-        spec=importlib.util.spec_from_file_location(name,_NORMALIZE_ROOTFS)
+        spec=importlib.util.spec_from_file_location(name,path)
         module=importlib.util.module_from_spec(spec); sys.modules[name]=module
         try: spec.loader.exec_module(module)
         except BaseException:
@@ -1386,9 +1406,22 @@ def _normalize_rootfs():
     return sys.modules[name]
 
 
+def _normalize_rootfs(): return _module('_appliance_normalize_rootfs',_NORMALIZE_ROOTFS)
+def _make_initramfs(): return _module('_appliance_make_initramfs',_MAKE_INITRAMFS)
+
+
+def _named(name, function, *args):
+    """FUNCTION(*ARGS), any refusal of it that names no item named NAME (fix round 1, I2)."""
+    try: return function(*args)
+    except ApplianceError as error:
+        if error.detail is None: _fail(error.code,name)
+        raise
+
+
 def bounded_manifest(data):
     """DATA, the manifest's canonical bytes, if non-empty and at most MANIFEST_MAX_BYTES (C24), else MANIFEST_TOO_LARGE."""
-    if type(data) is not bytes or not 0<len(data)<=MANIFEST_MAX_BYTES: _fail('MANIFEST_TOO_LARGE')
+    if type(data) is not bytes or not 0<len(data)<=MANIFEST_MAX_BYTES:
+        _fail('MANIFEST_TOO_LARGE',str(len(data)) if type(data) is bytes else 'manifest')
     return data
 
 
@@ -1396,9 +1429,9 @@ def repository_source_id(path):
     """Ruling S2-R82 N1: a repository file's sourceId is its path relative to tooling/production-acceptance with each
     '/' written ':'. A path that already holds ':' (or is not a plain relative path) is refused, so the mapping inverts."""
     if (type(path) is not str or not path or ':' in path or path.startswith('/') or path.endswith('/')
-            or any(part in ('','.','..') for part in path.split('/'))): _fail('SOURCE_INVALID')
+            or any(part in ('','.','..') for part in path.split('/'))): _fail('SOURCE_INVALID',str(path))
     source_id=path.replace('/',':')
-    if not _IDENTITY_TEXT.fullmatch(source_id): _fail('SOURCE_INVALID')
+    if not _IDENTITY_TEXT.fullmatch(source_id): _fail('SOURCE_INVALID',path)
     return source_id
 
 
@@ -1413,14 +1446,39 @@ def read_source(path, commit):
                 if not member.name.startswith(SOURCE_PREFIX) or not member.isfile(): continue
                 relative=member.name[len(SOURCE_PREFIX):]
                 total+=member.size
-                if total>SOURCE_MAX_BYTES or relative in files: _fail('SOURCE_INVALID')
+                if total>SOURCE_MAX_BYTES or relative in files: _fail('SOURCE_INVALID',relative)
                 with archive.extractfile(member) as stream: files[relative]=stream.read()
             header=dict(archive.pax_headers)
     except ApplianceError: raise
-    except (OSError,tarfile.TarError,ValueError,EOFError): _fail('SOURCE_INVALID')
+    except (OSError,tarfile.TarError,ValueError,EOFError): _fail('SOURCE_INVALID','source')
     if (set(header)!={'comment'} or type(header['comment']) is not str or not _COMMIT.fullmatch(header['comment'])
-            or header['comment']!=commit): _fail('SOURCE_MISMATCH')
+            or header['comment']!=commit): _fail('SOURCE_MISMATCH','comment')
     return files
+
+
+def upstream_versions(inputs_data, package_data):
+    """Fix round 1, I3: {key: version} of every upstream version the manifest names, read from the reviewed commit's
+    pins: inputs.json's file names (UPSTREAM_VERSION_FILES), package.json's acceptanceRuntime node and playwright versions
+    (which must equal inputs.json's) and Chromium's browserVersion (key 'chromium'). A pin that does not parse, or a
+    package.json version that disagrees, is SOURCE_INVALID naming it."""
+    files={item['id']:item['file'] for item in _named(INPUTS_PATH,read_inputs,inputs_data)}
+    versions={}
+    for id,pattern in UPSTREAM_VERSION_FILES.items():
+        match=pattern.fullmatch(files[id])
+        if match is None or not _IDENTITY_TEXT.fullmatch(match.group(1)): _fail('SOURCE_INVALID',id)
+        versions[id]=match.group(1)
+    try:
+        runtime=_strict_json(package_data,'SOURCE_INVALID',1<<20)['acceptanceRuntime']
+        package={'node':runtime['node']['version'],'playwright':runtime['playwright']['version'],
+                 'chromium':runtime['chromium']['browserVersion']}
+    except (ApplianceError,KeyError,TypeError): _fail('SOURCE_INVALID',PACKAGE_PATH)
+    for id in ('node','playwright'):
+        if package[id]!=versions[id]: _fail('SOURCE_INVALID',id)
+    if versions['playwright-core']!=versions['playwright']: _fail('SOURCE_INVALID','playwright-core')
+    if type(package['chromium']) is not str or not _IDENTITY_TEXT.fullmatch(package['chromium']): _fail('SOURCE_INVALID','chromium')
+    if RUNTIME_UPSTREAM['node'][0][1]!=files['node'][:-len('.tar.xz')]+'/': _fail('SOURCE_INVALID','node')
+    versions['chromium']=package['chromium']
+    return versions
 
 
 def payload_sources(paths):
@@ -1438,27 +1496,44 @@ def payload_sources(paths):
     return result
 
 
+def _record_fields(records):
+    """Fix round 1, m2: the record fields finalize reads beyond read_build_record's checks, typed before use
+    (BUILD_RECORD_INVALID naming the field): construct (with a 64-hex toolSHA256), privilegeExceptions (sample id to
+    64-hex SHA-256) and inputs (the verified-inputs rows)."""
+    for record in records:
+        construct,exceptions=record['construct'],record['privilegeExceptions']
+        if type(construct) is not dict or type(construct.get('toolSHA256')) is not str or not _HEX64.fullmatch(construct['toolSHA256']):
+            _fail('BUILD_RECORD_INVALID','construct')
+        if (type(exceptions) is not dict
+                or any(type(key) is not str or type(value) is not str or not _HEX64.fullmatch(value) for key,value in exceptions.items())):
+            _fail('BUILD_RECORD_INVALID','privilegeExceptions')
+        try: _verified_inputs({'version':1,'inputs':record['inputs']})
+        except ApplianceError: _fail('BUILD_RECORD_INVALID','inputs')
+
+
 def _reverified_inputs(plan, runs, records):
     """Ruling S2-R82 N5: each uploaded input's SHA-256 and size, recomputed in both run directories, equal both build
-    records' and the pin where one exists (INPUT_MISMATCH). Signatures were checked in CI (build.sh step 1); the Mac has
-    no gpg and installs none. {input id: run-a's file}."""
+    records' and the pin where one exists (INPUT_MISMATCH naming the input). Signatures were checked in CI (build.sh
+    step 1); the Mac has no gpg and installs none. {input id: run-a's file}."""
     rows=[{row['id']:row for row in record['inputs']} for record in records]
-    if any(sorted(row)!=sorted(INPUT_IDS) for row in rows): _fail('INPUT_MISMATCH')
+    for row in rows:
+        missing=sorted(set(INPUT_IDS)^set(row))
+        if missing: _fail('INPUT_MISMATCH',missing[0])
     result={}
-    for item in read_inputs(plan):
+    for item in _named(INPUTS_PATH,read_inputs,plan):
         observed=[]
         for run in runs:
             path=Path(run)/'inputs'/item['id']/item['file']
             try:
-                if not stat.S_ISREG(os.lstat(path).st_mode): _fail('INPUT_MISMATCH')
+                if not stat.S_ISREG(os.lstat(path).st_mode): _fail('INPUT_MISMATCH',item['id'])
                 observed.append(_file_sha(path))
-            except OSError: _fail('INPUT_MISMATCH')
+            except OSError: _fail('INPUT_MISMATCH',item['id'])
         sha,size=observed[0]
         if (observed[1]!=(sha,size) or (item['sha256'] is not None and item['sha256']!=sha)
                 or (item['sizeBytes'] is not None and item['sizeBytes']!=size)
                 or any((row[item['id']]['sha256'],row[item['id']]['sizeBytes'],row[item['id']]['verification'],
                         row[item['id']]['signingKeyFingerprint'])!=(sha,size,item['verification'],item['signingKeyFingerprint'])
-                       for row in rows)): _fail('INPUT_MISMATCH')
+                       for row in rows)): _fail('INPUT_MISMATCH',item['id'])
         result[item['id']]=Path(runs[0])/'inputs'/item['id']/item['file']
     return result
 
@@ -1469,22 +1544,22 @@ def _tool(runs, records):
     for run in runs:
         path=Path(run)/RUN_TOOL
         try:
-            if not stat.S_ISREG(os.lstat(path).st_mode): _fail('TOOL_MISMATCH')
+            if not stat.S_ISREG(os.lstat(path).st_mode): _fail('TOOL_MISMATCH',RUN_TOOL)
             digests.append(_file_sha(path))
-        except OSError: _fail('TOOL_MISMATCH')
-    if digests[0]!=digests[1] or any(record['construct'].get('toolSHA256')!=digests[0][0] for record in records):
-        _fail('TOOL_MISMATCH')
+        except OSError: _fail('TOOL_MISMATCH',RUN_TOOL)
+    if digests[0]!=digests[1] or any(record['construct']['toolSHA256']!=digests[0][0] for record in records):
+        _fail('TOOL_MISMATCH',RUN_TOOL)
     return Path(runs[0])/RUN_TOOL,digests[0]
 
 
-def _tar_tree(path, *, strip='', add='', code='RUNTIME_MISMATCH'):
+def _tar_tree(path, *, strip='', add='', code='RUNTIME_MISMATCH', label=''):
     """{name: (kind, value, mode)} of a tar archive's members: kind 'directory', 'file' (value: the content's SHA-256; a
     hard link takes its target's) or 'symlink' (value: the target). STRIP is removed from each name (a name outside it
-    is CODE; the STRIP directory itself is left out) and ADD put in front."""
+    is CODE; the STRIP directory itself is left out) and ADD put in front. A refusal names LABEL:member."""
     result={}; links=[]
     def renamed(name):
         if strip:
-            if not name.startswith(strip): _fail(code)
+            if not name.startswith(strip): _fail(code,label+':'+name)
             name=name[len(strip):]
         return add+name
     try:
@@ -1492,7 +1567,7 @@ def _tar_tree(path, *, strip='', add='', code='RUNTIME_MISMATCH'):
             for member in archive:
                 if strip and member.name==strip.rstrip('/'): continue
                 name=renamed(member.name); mode=stat.S_IMODE(member.mode)
-                if not name or name in result or any(name==link[0] for link in links): _fail(code)
+                if not name or name in result or any(name==link[0] for link in links): _fail(code,label+':'+name)
                 if member.isdir(): result[name]=('directory',None,mode)
                 elif member.issym(): result[name]=('symlink',member.linkname,mode)
                 elif member.islnk(): links.append((name,renamed(member.linkname),mode))
@@ -1501,28 +1576,29 @@ def _tar_tree(path, *, strip='', add='', code='RUNTIME_MISMATCH'):
                     with archive.extractfile(member) as stream:
                         for chunk in iter(lambda: stream.read(1048576),b''): digest.update(chunk)
                     result[name]=('file',digest.hexdigest(),mode)
-                else: _fail(code)
+                else: _fail(code,label+':'+name)
     except ApplianceError: raise
-    except (OSError,tarfile.TarError,ValueError,EOFError): _fail(code)
+    except (OSError,tarfile.TarError,ValueError,EOFError,RuntimeError): _fail(code,label)
     for name,target,mode in links:
-        if result.get(target,(None,))[0]!='file': _fail(code)
+        if result.get(target,(None,))[0]!='file': _fail(code,label+':'+name)
         result[name]=('file',result[target][1],mode)
     return result
 
 
-def _zip_tree(path, *, strip, code='RUNTIME_MISMATCH'):
+def _zip_tree(path, *, strip, code='RUNTIME_MISMATCH', label=''):
     """_tar_tree's result for a zip archive (the Chromium download, S2-R77 Q1), its Unix modes from the external
-    attributes: a name ending '/' is a directory, a link's content is its target."""
-    result={}
+    attributes: a name ending '/' is a directory, a link's content is its target. An entry zipfile cannot read (an
+    unsupported compression method among them) is CODE naming it."""
+    result={}; name=''
     try:
         with zipfile.ZipFile(path) as archive:
             for info in archive.infolist():
                 if info.filename==strip: continue
-                if not info.filename.startswith(strip): _fail(code)
+                if not info.filename.startswith(strip): _fail(code,label+':'+info.filename)
                 name=info.filename[len(strip):]; unix=info.external_attr>>16
                 kind='directory' if name.endswith('/') else 'symlink' if stat.S_ISLNK(unix) else 'file'
                 name=name.rstrip('/')
-                if not name or name in result: _fail(code)
+                if not name or name in result: _fail(code,label+':'+name)
                 if kind=='directory': result[name]=('directory',None,stat.S_IMODE(unix)); continue
                 digest=hashlib.sha256(); target=b''
                 with archive.open(info) as stream:
@@ -1530,11 +1606,11 @@ def _zip_tree(path, *, strip, code='RUNTIME_MISMATCH'):
                         digest.update(chunk)
                         if kind=='symlink':
                             target+=chunk
-                            if len(target)>4096: _fail(code)
+                            if len(target)>4096: _fail(code,label+':'+name)
                 result[name]=(('symlink',target.decode('utf-8','surrogateescape'),stat.S_IMODE(unix)) if kind=='symlink'
                               else ('file',digest.hexdigest(),stat.S_IMODE(unix)))
     except ApplianceError: raise
-    except (OSError,zipfile.BadZipFile,ValueError,EOFError,RuntimeError): _fail(code)
+    except (OSError,zipfile.BadZipFile,ValueError,EOFError,RuntimeError): _fail(code,label+(':'+name if name else ''))
     return result
 
 
@@ -1544,86 +1620,120 @@ def _files_and_links(tree):
 
 def _upstream_correspondence(component, tree, inputs):
     """S2-R77 Q1/Q6: the runtime tar's files and links equal the upstream archives', byte for byte, both ways
-    (directories are implied; modes are the admission's, never relaxed)."""
+    (directories are implied; modes are the admission's, never relaxed). RUNTIME_MISMATCH names component:member."""
     expected={}
     for input_id,strip,add in RUNTIME_UPSTREAM[component]:
-        upstream=(_zip_tree(inputs[input_id],strip=strip) if component=='chromium'
-                  else _tar_tree(inputs[input_id],strip=strip,add=add))
+        upstream=(_zip_tree(inputs[input_id],strip=strip,label=component) if component=='chromium'
+                  else _tar_tree(inputs[input_id],strip=strip,add=add,label=component))
         for name,value in _files_and_links(upstream).items():
-            if name in expected: _fail('RUNTIME_MISMATCH')
+            if name in expected: _fail('RUNTIME_MISMATCH',component+':'+name)
             expected[name]=value
-    if _files_and_links(tree)!=expected: _fail('RUNTIME_MISMATCH')
+    actual=_files_and_links(tree)
+    for name in sorted(set(actual)|set(expected)):
+        if actual.get(name)!=expected.get(name): _fail('RUNTIME_MISMATCH',component+':'+name)
 
 
 def _tree_matches_population(tree, entries, root):
     """A runtime tar is exactly its installed tree: every member is the population entry ROOT/<name> with its kind,
-    content and mode, owned 0:0 with no extended attribute, and every entry under ROOT is a member (POPULATION_MISMATCH)."""
+    content and mode, owned 0:0 with no extended attribute, and every entry under ROOT is a member (POPULATION_MISMATCH
+    naming the path)."""
     below={path[len(root)+1:]:entry for path,entry in entries.items() if path.startswith(root+'/')}
-    if entries.get(root,{}).get('type')!='directory' or set(below)!=set(tree): _fail('POPULATION_MISMATCH')
-    for name,(kind,value,mode) in tree.items():
-        entry=below[name]
+    if entries.get(root,{}).get('type')!='directory': _fail('POPULATION_MISMATCH',root)
+    for name in sorted(set(below)|set(tree)):
+        if name not in below or name not in tree: _fail('POPULATION_MISMATCH',root+'/'+name)
+        (kind,value,mode),entry=tree[name],below[name]
         if (entry['type']!=kind or entry['mode']!=mode or (entry['uid'],entry['gid'],entry['xattrs'])!=(0,0,{})
                 or (kind=='file' and entry['sha256']!=value) or (kind=='symlink' and entry['target']!=value)):
-            _fail('POPULATION_MISMATCH')
+            _fail('POPULATION_MISMATCH',root+'/'+name)
 
 
 def _rootfs_matches_population(tree, entries):
     """The rootfs component is the population's base: every member of the normalized Ubuntu Base tar is the entry of its
     path with its kind and content (the fixed /etc/resolv.conf excepted), every entry outside /opt/acceptance is a member
-    or one of populate's ROOT_ADDITIONS, and /etc/resolv.conf is an empty regular file (POPULATION_MISMATCH)."""
-    for name,(kind,value,_) in tree.items():
+    or one of populate's ROOT_ADDITIONS, and /etc/resolv.conf is an empty regular file (POPULATION_MISMATCH naming the
+    path)."""
+    for name,(kind,value,_) in sorted(tree.items()):
         path='/'+name
         if path=='/etc/resolv.conf': continue
         entry=entries.get(path)
         if (entry is None or entry['type']!=kind or (kind=='file' and entry['sha256']!=value)
-                or (kind=='symlink' and entry['target']!=value)): _fail('POPULATION_MISMATCH')
-    for path,entry in entries.items():
+                or (kind=='symlink' and entry['target']!=value)): _fail('POPULATION_MISMATCH',path)
+    for path,entry in sorted(entries.items()):
         if path=='/' or path=='/opt/acceptance' or path.startswith('/opt/acceptance/'): continue
-        if path[1:] not in tree and path not in ROOT_ADDITIONS: _fail('POPULATION_MISMATCH')
+        if path[1:] not in tree and path not in ROOT_ADDITIONS: _fail('POPULATION_MISMATCH',path)
     for path in ROOT_ADDITIONS:
         kind=('file',0) if path=='/etc/resolv.conf' else ('directory',None)
-        if (entries.get(path,{}).get('type'),entries.get(path,{}).get('size'))!=kind: _fail('POPULATION_MISMATCH')
+        if (entries.get(path,{}).get('type'),entries.get(path,{}).get('size'))!=kind: _fail('POPULATION_MISMATCH',path)
 
 
 def _payload_correspondence(entries, source, samples, build_epoch_ms):
     """Every population entry under /opt/acceptance is accounted for: a repository file equal to the reviewed commit's
     bytes (payload_sources), build-epoch.json (its canonical body), a helper sample (run-a's), a directory populate
     creates, or a member of a runtime tree (_tree_matches_population). A mismatch is PAYLOAD_MISMATCH; anything else is
-    PAYLOAD_UNMAPPED."""
+    PAYLOAD_UNMAPPED; each names the path."""
     mapped=payload_sources(source)
-    if any(path not in source for path in mapped.values()): _fail('SOURCE_INVALID')
+    for repository in mapped.values():
+        if repository not in source: _fail('SOURCE_INVALID',repository)
     built={'/opt/acceptance/guest/build-epoch.json':_sha(_sidecar({'buildEpochMs':build_epoch_ms,'version':1})),
            **{'/opt/acceptance/tests/fixtures/'+id:digest for id,digest in samples.items()}}
     for path,digest in [*((installed,_sha(source[repository])) for installed,repository in mapped.items()),*built.items()]:
         entry=entries.get(path)
-        if entry is None or entry['type']!='file' or entry['sha256']!=digest or (entry['uid'],entry['gid'])!=(0,0):
-            _fail('PAYLOAD_MISMATCH')
-    if any(entries[path]['xattrs']!={} for path in mapped): _fail('PAYLOAD_MISMATCH')
+        if (entry is None or entry['type']!='file' or entry['sha256']!=digest or (entry['uid'],entry['gid'])!=(0,0)
+                or (path in mapped and entry['xattrs']!={})): _fail('PAYLOAD_MISMATCH',path)
     roots=tuple(root+'/' for root in RUNTIME_ROOTS.values())
-    for path,entry in entries.items():
+    for path,entry in sorted(entries.items()):
         if not (path=='/opt/acceptance' or path.startswith('/opt/acceptance/')): continue
         if path in mapped or path in built or path.startswith(roots): continue
         if path in POPULATE_DIRECTORIES and entry['type']=='directory': continue
-        _fail('PAYLOAD_UNMAPPED')
+        _fail('PAYLOAD_UNMAPPED',path)
 
 
 def _marker_cross_check(entries, records):
     """S2-R78 (Q4): both records' privilegeExceptions are equal, and each of the two markers' population entries is the
     recorded sample: the setuid sample 4755 owned 0:0, the capability sample with exactly cap_net_raw+ep (normalization's
-    EXCEPTIONS and capability_value; MARKER_MISMATCH)."""
+    EXCEPTIONS and capability_value; MARKER_MISMATCH naming the path)."""
     norm=_normalize_rootfs(); exceptions=records[0]['privilegeExceptions']
-    if records[1]['privilegeExceptions']!=exceptions: _fail('MARKER_MISMATCH')
+    if records[1]['privilegeExceptions']!=exceptions: _fail('MARKER_MISMATCH','privilegeExceptions')
     for marker,path,sample in norm.EXCEPTIONS:
         entry=entries.get('/'+path)
         mode=norm._SAMPLE_PERMISSIONS|(stat.S_ISUID if marker=='SETUID_ROOT' else 0)
         xattrs={norm._CAPABILITY_XATTR:norm.capability_value().hex()} if marker=='FILE_CAPABILITY' else {}
         if (entry is None or entry['type']!='file' or entry['sha256']!=exceptions.get(sample) or entry['mode']!=mode
-                or (entry['uid'],entry['gid'])!=(0,0) or entry['xattrs']!=xattrs): _fail('MARKER_MISMATCH')
+                or (entry['uid'],entry['gid'])!=(0,0) or entry['xattrs']!=xattrs): _fail('MARKER_MISMATCH','/'+path)
 
 
-def _canonical_file(data, code):
-    value=_strict_json(data,code,65536)
-    if type(value) is not dict or _sidecar(value)!=data: _fail(code)
+def _base_matches_population(listing, entries):
+    """Fix round 1, I1 (and m5 for everything in the image): the booted image holds exactly the population. LISTING is
+    run-a's base listing (construct_checks.debugfs_listing over step 9's raw debugfs outputs; INFERENCE formats until
+    Task 19's transcription). It must hold every population entry and /lost+found (a directory owned 0:0, with no
+    attribute and nothing in it) and nothing else, each with the entry's kind, mode (special bits included), owner, size,
+    extended attributes (each value's length and SHA-256) and content SHA-256 (a link's: its target's). No entry may carry
+    an extended attribute but the capability marker. BASE_MISMATCH names the path: an mke2fs that dropped the setuid bit
+    or the capability attribute is refused, so the two privilege probes cannot pass vacuously."""
+    norm=_normalize_rootfs()
+    marker='/'+next(path for name,path,_ in norm.EXCEPTIONS if name=='FILE_CAPABILITY')
+    records={record['path']:record for record in json.loads(listing)['entries']}
+    lost=records.pop('/lost+found',None)
+    if lost is None or not stat.S_ISDIR(lost['mode']) or (lost['uid'],lost['gid'])!=(0,0) or lost['xattrs']:
+        _fail('BASE_MISMATCH','/lost+found')
+    kinds={'directory':stat.S_ISDIR,'file':stat.S_ISREG,'symlink':stat.S_ISLNK}
+    for path in sorted(set(records)|set(entries)):
+        record,entry=records.get(path),entries.get(path)
+        if record is None or entry is None or (entry['xattrs'] and path!=marker): _fail('BASE_MISMATCH',path)
+        try: values={name:bytes.fromhex(text) for name,text in entry['xattrs'].items()}
+        except (TypeError,ValueError): _fail('BASE_MISMATCH',path)
+        xattrs={name:{'length':len(value),'sha256':_sha(value)} for name,value in values.items()}
+        digest=(entry['sha256'] if entry['type']=='file' else _sha(entry['target'].encode('utf-8'))
+                if entry['type']=='symlink' else None)
+        if (not kinds[entry['type']](record['mode']) or stat.S_IMODE(record['mode'])!=entry['mode']
+                or (record['uid'],record['gid'])!=(entry['uid'],entry['gid']) or record['size']!=entry['size']
+                or record['xattrs']!=xattrs or (path!='/' and record['sha256']!=digest)): _fail('BASE_MISMATCH',path)
+
+
+def _canonical_file(data, code, name):
+    try: value=_strict_json(data,code,65536)
+    except ApplianceError: _fail(code,name)
+    if type(value) is not dict or _sidecar(value)!=data: _fail(code,name)
     return value
 
 
@@ -1631,48 +1741,51 @@ def read_manifest_policy(data):
     """appliance/construct/manifest-policy.json (S2-R77 Q3): canonical {version:1, resources, compatibility:{sdkVersion},
     inputClass}; resources has exactly the schema's names, each an integer (the schema bounds each when the manifest is
     made)."""
-    value=_canonical_file(data,'POLICY_FILE')
+    name=MANIFEST_POLICY_PATH.rpartition('/')[2]
+    value=_canonical_file(data,'POLICY_FILE',name)
     resources=value.get('resources'); fields=_SCHEMA['definitions']['policy']['fields']['resources']['fields']
     if (set(value)!={'version','resources','compatibility','inputClass'} or value['version']!=1
             or type(resources) is not dict or set(resources)!=set(fields) or any(type(v) is not int for v in resources.values())
             or type(value['compatibility']) is not dict or set(value['compatibility'])!={'sdkVersion'}
             or type(value['compatibility']['sdkVersion']) is not str or type(value['inputClass']) is not str):
-        _fail('POLICY_FILE')
+        _fail('POLICY_FILE',name)
     return value
 
 
 def read_role_policy(data):
     """appliance/construct/role-policy.json (S2-R77 Q2): canonical {version:1, policyRoles, roles:[{role, uid, argv}]};
     policyRoles is exactly the schema's policy.roles. A declarative identity the guest never reads."""
-    value=_canonical_file(data,'POLICY_FILE')
+    name=ROLE_POLICY_PATH.rpartition('/')[2]
+    value=_canonical_file(data,'POLICY_FILE',name)
     roles=_SCHEMA['definitions']['policy']['fields']['roles']['fields']
     rows=value.get('roles')
     if (set(value)!={'version','policyRoles','roles'} or value['version']!=1
-            or value['policyRoles']!={name:_fixed(rule) for name,rule in roles.items()}
+            or value['policyRoles']!={key:_fixed(rule) for key,rule in roles.items()}
             or type(rows) is not list or len(rows)!=len(roles)
             or any(type(row) is not dict or set(row)!={'role','uid','argv'} or type(row['role']) is not str
                    or type(row['uid']) is not int or type(row['argv']) is not list
                    or not all(type(word) is str for word in row['argv']) for row in rows)
             or sorted(row['uid'] for row in rows)!=sorted(value['policyRoles'].values())):
-        _fail('POLICY_FILE')
+        _fail('POLICY_FILE',name)
     return value
 
 
 def read_seccomp_policy(data, role_policy):
     """appliance/construct/seccomp-policy.json (S2-R77 Q2): canonical {version:1, roleFilterDigests}, one 64-hex digest
     for each of role-policy.json's roles. A declarative identity the guest never reads."""
-    value=_canonical_file(data,'POLICY_FILE')
+    name=SECCOMP_POLICY_PATH.rpartition('/')[2]
+    value=_canonical_file(data,'POLICY_FILE',name)
     digests=value.get('roleFilterDigests')
     if (set(value)!={'version','roleFilterDigests'} or value['version']!=1 or type(digests) is not dict
             or set(digests)!={row['role'] for row in role_policy['roles']}
-            or any(type(d) is not str or not _HEX64.fullmatch(d) for d in digests.values())): _fail('POLICY_FILE')
+            or any(type(d) is not str or not _HEX64.fullmatch(d) for d in digests.values())): _fail('POLICY_FILE',name)
     return value
 
 
 def _fixed(rule):
     if rule['type']=='enum' and len(rule['values'])==1: return rule['values'][0]
     if rule['type']=='integer' and rule['min']==rule['max']: return rule['min']
-    _fail('POLICY')
+    _fail('POLICY','schema')
 
 
 def native_policy(manifest_policy):
@@ -1690,11 +1803,11 @@ def native_policy(manifest_policy):
             'bootstrapComposition':{key:rule['values'][min(index,len(rule['values'])-1)] for key,rule in composition.items()}}
 
 
-def _identity(id, path, commit):
+def _identity(id, path, commit, versions):
     sha,size=_file_sha(path)
-    kind,*rule=COMPONENT_IDENTITIES[id]
-    version,source_id=(rule if kind=='input' else (commit,repository_source_id(rule[0])) if kind=='repository'
-                       else (commit,rule[0]))
+    kind,rule=COMPONENT_IDENTITIES[id]
+    version,source_id=((versions[rule],'chromium' if rule=='chromium' else rule) if kind=='input'
+                       else (commit,repository_source_id(rule)) if kind=='repository' else (commit,rule))
     return {'id':id,'sha256':sha,'sizeBytes':size,'version':version,'sourceId':source_id}
 
 
@@ -1711,59 +1824,88 @@ def _payload_tar(files, entries, root):
     return sink.getvalue()
 
 
-def _copy_checked(source, destination, digest):
+def _copy_checked(source, destination, digest, name):
     shutil.copyfile(source,destination)
-    if _file_sha(destination)!=digest: _fail('INPUT_CHANGED')
+    if _file_sha(destination)!=digest: _fail('INPUT_CHANGED',name)
 
 
 def finalize(*, artifacts, source, approval_id, host_launcher, host_broker, out) -> dict:
     """`finalize --artifacts D --source T --approval-id ID --host-launcher F --host-broker F --out O` (ruling S2-R82
     N5; contract S9, S12). ARTIFACTS holds run-a and run-b as CI uploads them; SOURCE is `git archive --format=tar` of
     the reviewed commit; APPROVAL_ID names the owner-approval ledger entry (never a link); the host programs are the
-    signed launcher and the broker. Returns the written manifest. Refusal codes: OUTPUT_EXISTS, APPROVAL_INVALID,
-    BUILD_RECORD_INVALID, COMPARE_BUILDS, SOURCE_INVALID, SOURCE_MISMATCH, INPUT_MISMATCH, TOOL_MISMATCH,
-    BUILD_ENVIRONMENT, MARKER_MISMATCH, PAYLOAD_MISMATCH, PAYLOAD_UNMAPPED, POPULATION_MISMATCH, RUNTIME_MISMATCH,
-    POLICY_FILE, RUNTIME_IDENTITY, READBACK_MISMATCH, BASE_SECTORS, MANIFEST_TOO_LARGE, and validate_inputs' and the
-    manifest's own (ARCHIVE_UNSAFE among them: a runtime tree the admission refuses is never relaxed, P15)."""
-    if type(approval_id) is not str or not _IDENTITY_TEXT.fullmatch(approval_id): _fail('APPROVAL_INVALID')
-    if os.path.lexists(out): _fail('OUTPUT_EXISTS')
-    out=_safe_path(out)
-    if not out.parent.is_dir(): _fail('UNAUTHORIZED_INPUT')
-    runs=[_safe_path(Path(artifacts)/('run-'+replica),'BUILD_RECORD_INVALID') for replica in 'ab']
-    try: record_bytes=[(run/BUILD_RECORD).read_bytes() for run in runs]
-    except OSError: _fail('BUILD_RECORD_INVALID')
-    records=[read_build_record(data) for data in record_bytes]
-    if [record['replica'] for record in records]!=['a','b']: _fail('BUILD_RECORD_INVALID')
-    # S2-R82 N6: finalize runs compare-builds itself (Task 19 step 5's separate run must agree).
-    if compare_builds(runs[0],runs[1],out=io.StringIO(),err=io.StringIO())!=0: _fail('COMPARE_BUILDS')
-    commit,epoch_ms=records[0]['commit'],records[0]['buildEpochMs']
+    signed launcher and the broker. Returns the written manifest. Every refusal is an ApplianceError naming its item
+    (fix round 1, I2); nothing else escapes (m2): an OSError is FINALIZE_IO naming the file, anything unforeseen
+    FINALIZE_INTERNAL naming its type. Refusal codes: OUTPUT_EXISTS, APPROVAL_INVALID, BUILD_RECORD_INVALID,
+    COMPARE_BUILDS, SOURCE_INVALID, SOURCE_MISMATCH, INPUT_MISMATCH, TOOL_MISMATCH, BUILD_ENVIRONMENT, INITRAMFS_MISMATCH,
+    MARKER_MISMATCH, PAYLOAD_MISMATCH, PAYLOAD_UNMAPPED, POPULATION_MISMATCH, RUNTIME_MISMATCH, BASE_MISMATCH, POLICY_FILE,
+    RUNTIME_IDENTITY, BASE_SECTORS, COMPONENT_MISMATCH, READBACK_MISMATCH, MANIFEST_TOO_LARGE, INPUT_CHANGED, and the
+    admission's and the manifest's own, each naming its component (ARCHIVE_UNSAFE among them: a runtime tree the
+    admission refuses is never relaxed, P15)."""
+    try: return _finalize(artifacts=artifacts,source=source,approval_id=approval_id,host_launcher=host_launcher,
+                          host_broker=host_broker,out=out)
+    except ApplianceError as error:
+        if error.detail is None: _fail(error.code,'finalize')   # a last net: every refusal names something
+        raise
+    except OSError as error: _fail('FINALIZE_IO',str(error.filename) if error.filename else type(error).__name__)
+    except Exception as error: _fail('FINALIZE_INTERNAL',type(error).__name__)
+
+
+def _finalize(*, artifacts, source, approval_id, host_launcher, host_broker, out):
+    if type(approval_id) is not str or not _IDENTITY_TEXT.fullmatch(approval_id): _fail('APPROVAL_INVALID','--approval-id')
+    if os.path.lexists(out): _fail('OUTPUT_EXISTS',str(out))
+    out=_named(str(out),_safe_path,out)
+    if not out.parent.is_dir(): _fail('UNAUTHORIZED_INPUT',str(out.parent))
+    runs=[_named('run-'+replica,_safe_path,Path(artifacts)/('run-'+replica),'BUILD_RECORD_INVALID') for replica in 'ab']
+    record_bytes=[]
+    for run in runs:
+        try: record_bytes.append((run/BUILD_RECORD).read_bytes())
+        except OSError: _fail('BUILD_RECORD_INVALID',run.name)
+    records=[]
+    for run,data in zip(runs,record_bytes):
+        try: records.append(read_build_record(data))
+        except ApplianceError: _fail('BUILD_RECORD_INVALID',run.name)
+    if [record['replica'] for record in records]!=['a','b']: _fail('BUILD_RECORD_INVALID','replica')
+    _record_fields(records)
+    # S2-R82 N6: finalize runs compare-builds itself (Task 19 step 5's separate run must agree); its items pass through.
+    items=io.StringIO()
+    if compare_builds(runs[0],runs[1],out=items,err=io.StringIO())!=0:
+        _fail('COMPARE_BUILDS',','.join(items.getvalue().split()) or 'compare-builds')
+    commit,epoch_ms,outputs_a=records[0]['commit'],records[0]['buildEpochMs'],records[0]['outputs']
+    # Fix round 1, m4: the initramfs is the generator's, regenerated here.
+    if (runs[0]/RUN_INITRAMFS).read_bytes()!=_make_initramfs().initramfs(): _fail('INITRAMFS_MISMATCH','initramfs')
     files=read_source(source,commit)
-    if any(path not in files for path in (INPUTS_PATH,MANIFEST_POLICY_PATH,ROLE_POLICY_PATH,SECCOMP_POLICY_PATH)):
-        _fail('SOURCE_INVALID')
+    for path in (INPUTS_PATH,PACKAGE_PATH,MANIFEST_POLICY_PATH,ROLE_POLICY_PATH,SECCOMP_POLICY_PATH):
+        if path not in files: _fail('SOURCE_INVALID',path)
+    versions=upstream_versions(files[INPUTS_PATH],files[PACKAGE_PATH])
     inputs=_reverified_inputs(files[INPUTS_PATH],runs,records)
     tool_path,(tool_sha,tool_size)=_tool(runs,records)
     runner=records[0]['runner']
     environment='%s:%s:%s' % (runner['imageOS'],runner['imageVersion'],runner['dpkgQuerySHA256'])
-    if not _IDENTITY_TEXT.fullmatch(environment): _fail('BUILD_ENVIRONMENT')
-    population=read_population_manifest((runs[0]/RUN_POPULATION).read_bytes())
+    if not _IDENTITY_TEXT.fullmatch(environment): _fail('BUILD_ENVIRONMENT','runner')
+    population=_named(RUN_POPULATION,read_population_manifest,(runs[0]/RUN_POPULATION).read_bytes())
     entries={entry['path']:entry for entry in population['entries']}
-    samples={id:records[0]['outputs'][RUN_SAMPLES+'/'+id]['sha256'] for id,_ in _construct_checks()._samples()}
+    samples={id:outputs_a[RUN_SAMPLES+'/'+id]['sha256'] for id,_ in _construct_checks()._samples()}
     _marker_cross_check(entries,records)
     _payload_correspondence(entries,files,samples,epoch_ms)
-    _rootfs_matches_population(_tar_tree(runs[0]/RUN_ROOTFS,code='POPULATION_MISMATCH'),entries)
+    _rootfs_matches_population(_tar_tree(runs[0]/RUN_ROOTFS,code='POPULATION_MISMATCH',label='rootfs'),entries)
     for component,name in RUN_RUNTIMES.items():
-        tree=_tar_tree(runs[0]/name)
+        tree=_tar_tree(runs[0]/name,label=component)
         _tree_matches_population(tree,entries,RUNTIME_ROOTS[component])
         if component in RUNTIME_UPSTREAM: _upstream_correspondence(component,tree,inputs)
+    checks=_construct_checks()
+    ls,ea,contents=(runs[0]/name for name in RUN_DEBUGFS)
+    try: listing=checks.debugfs_listing(ls.read_bytes(),ea.read_bytes(),contents)
+    except checks.ConstructError as error: _fail('BASE_MISMATCH','debugfs:'+error.code)
+    _base_matches_population(listing,entries)
     manifest_policy=read_manifest_policy(files[MANIFEST_POLICY_PATH])
     read_seccomp_policy(files[SECCOMP_POLICY_PATH],read_role_policy(files[ROLE_POLICY_PATH]))
-    for kind,*rule in COMPONENT_IDENTITIES.values():
-        if kind=='repository' and rule[0] not in files and not any(path.startswith(rule[0]+'/') for path in files):
-            _fail('SOURCE_INVALID')
+    for kind,rule in COMPONENT_IDENTITIES.values():
+        if kind=='repository' and rule not in files and not any(path.startswith(rule+'/') for path in files):
+            _fail('SOURCE_INVALID',rule)
     libc=entries.get(LIBC_PATH)
-    if libc is None or libc['type']!='file': _fail('RUNTIME_IDENTITY')
-    base=records[0]['outputs'][RUN_BASE]
-    if base['sizeBytes']%VZ_SECTOR_BYTES: _fail('BASE_SECTORS')
+    if libc is None or libc['type']!='file': _fail('RUNTIME_IDENTITY',LIBC_PATH)
+    base=outputs_a[RUN_BASE]
+    if base['sizeBytes']%VZ_SECTOR_BYTES: _fail('BASE_SECTORS','base')
     partial=Path(tempfile.mkdtemp(prefix='.'+out.name+'.partial-',dir=out.parent))
     s=partial.lstat(); inode=(s.st_dev,s.st_ino)
     try:
@@ -1779,54 +1921,65 @@ def finalize(*, artifacts, source, approval_id, host_launcher, host_broker, out)
              if installed.startswith('/opt/acceptance/contracts/')},entries,'/opt/acceptance/contracts'))
         locations['guestProbes']=stage('guestProbes.tar',_payload_tar(
             {name:files['tests/guest/'+name] for name in GUEST_PROBE_FILES},entries,'/opt/acceptance/tests/guest'))
-        locations.update(rootfs=runs[0]/RUN_ROOTFS,kernel=runs[0]/RUN_KERNEL,initramfs=runs[0]/RUN_INITRAMFS,
-                         kernelConfig=runs[0]/RUN_CONFIG,hostLauncher=_safe_path(host_launcher),hostBroker=_safe_path(host_broker),
-                         **{component:runs[0]/name for component,name in RUN_RUNTIMES.items()})
-        components=[_identity(id,locations[id],commit) for id in sorted(locations)]
-        tool={'id':'mke2fs','sha256':tool_sha,'sizeBytes':tool_size,'version':MKE2FS_IDENTITY[0],'sourceId':MKE2FS_IDENTITY[1]}
+        locations.update(hostLauncher=_named("--host-launcher",_safe_path,host_launcher),hostBroker=_named("--host-broker",_safe_path,host_broker),
+                         **{component:runs[0]/name for component,name in RUN_COMPONENTS.items()})
+        components=[_identity(id,locations[id],commit,versions) for id in sorted(locations)]
+        by_id={item['id']:item for item in components}
+        # Fix round 1, m3: each component taken from run-a, and the tool, is the file run-a's record names.
+        for id,name in [*RUN_COMPONENTS.items(),('mke2fs',RUN_TOOL)]:
+            identity=by_id[id] if id!='mke2fs' else {'sha256':tool_sha,'sizeBytes':tool_size}
+            if (identity['sha256'],identity['sizeBytes'])!=(outputs_a.get(name,{}).get('sha256'),outputs_a.get(name,{}).get('sizeBytes')):
+                _fail('COMPONENT_MISMATCH',id)
+        # The archives' admission, named by component (I2); validate_inputs then repeats it.
+        for id in sorted(ARCHIVE_IDS):
+            refused=[]
+            try: _archive(locations[id],id,refused=refused)
+            except ApplianceError as error: _fail(error.code,id+(':'+refused[0][0] if refused else ''))
+        tool={'id':'mke2fs','sha256':tool_sha,'sizeBytes':tool_size,'version':versions['e2fsprogs'],'sourceId':MKE2FS_SOURCE_ID}
         common={'manifestVersion':2,'architecture':'aarch64','distribution':'ubuntu-24.04','policy':native_policy(manifest_policy),
                 'payloadState':'COMPLETE','missingPayload':[]}
         provenance={'sourceRevision':commit,'approvalId':approval_id,'buildEnvironmentId':environment}
         assembly={**common,'kind':'ASSEMBLY_INPUTS','artifacts':components,'tools':[tool],
                   'provenance':{**provenance,'inputClass':manifest_policy['inputClass']}}
-        approved=validate_inputs(assembly,locations=locations,tool_locations={'mke2fs':tool_path},
-                                 expected_inputs_digest=_sha(canonical_manifest(assembly)))
-        members=derive_executable_members(approved)
-        readback=_strict_json((runs[0]/RUN_READBACK/READBACK_RECORD).read_bytes(),'READBACK_MISMATCH',65536)
+        try:
+            approved=validate_inputs(assembly,locations=locations,tool_locations={'mke2fs':tool_path},
+                                     expected_inputs_digest=_sha(canonical_manifest(assembly)))
+            members=derive_executable_members(approved)
+        except ApplianceError as error: _fail(error.code,error.detail or 'components')
+        readback=_named(READBACK_RECORD,_strict_json,(runs[0]/RUN_READBACK/READBACK_RECORD).read_bytes(),'READBACK_MISMATCH',65536)
         for row in members.rows:
             entry=entries.get(row['installedPath'])
             if (readback.get('files',{}).get(row['installedPath'])!={'sha256':row['memberSHA256'],'size':row['sizeBytes']}
                     or entry is None or entry['type']!='file'
-                    or (entry['sha256'],entry['size'])!=(row['memberSHA256'],row['sizeBytes'])): _fail('READBACK_MISMATCH')
-        by_id={item['id']:item for item in components}
+                    or (entry['sha256'],entry['size'])!=(row['memberSHA256'],row['sizeBytes'])):
+                _fail('READBACK_MISMATCH',row['installedPath'])
         outputs=[{'id':'base','sha256':base['sha256'],'sizeBytes':base['sizeBytes'],'version':commit,
                   'sourceId':repository_source_id(COMPONENT_IDENTITIES['base'][1])},by_id['initramfs'],by_id['kernel']]
         manifest={**common,'kind':'APPLIANCE_MANIFEST','inputsDigest':_sha(approved.canonical),'components':components,
                   'outputs':outputs,'provenance':{**provenance,'assemblyMode':'NATIVE_ARM64_LINUX','tools':[tool]},
                   'manifestSigning':'UNPERFORMED','runtimeQualification':'UNPERFORMED'}
-        encoded=bounded_manifest(canonical_manifest(manifest))
-        manifest=decode_appliance(encoded)
+        try:
+            encoded=bounded_manifest(canonical_manifest(manifest))
+            manifest=decode_appliance(encoded)
+        except ApplianceError as error: _fail(error.code,error.detail or 'manifest')
         written={OUT_MANIFEST:encoded,
-                 SIDECAR_NAMES[0]:executable_members_sidecar(members,manifest),
-                 SIDECAR_NAMES[1]:receiver_catalogue_sidecar(manifest,samples),
-                 SIDECAR_NAMES[2]:runtime_identity_sidecar(manifest,LIBC_PATH,libc['sha256'],epoch_ms),
+                 SIDECAR_NAMES[0]:_named(SIDECAR_NAMES[0],executable_members_sidecar,members,manifest),
+                 SIDECAR_NAMES[1]:_named(SIDECAR_NAMES[1],receiver_catalogue_sidecar,manifest,samples),
+                 SIDECAR_NAMES[2]:_named(SIDECAR_NAMES[2],runtime_identity_sidecar,manifest,LIBC_PATH,libc['sha256'],epoch_ms),
                  BUILD_JSON:_sidecar({'buildRecordSHA256s':[_sha(data) for data in record_bytes],'commit':commit,'version':1}),
                  **dict(zip(OUT_BUILD_RECORDS,record_bytes))}
         for name,data in written.items():
             with (partial/name).open('xb') as handle: handle.write(data)
-        outputs_a=records[0]['outputs']
         for name in ('base','initramfs','kernel'):
-            _copy_checked(runs[0]/name,partial/name,(outputs_a[name]['sha256'],outputs_a[name]['sizeBytes']))
+            _copy_checked(runs[0]/name,partial/name,(outputs_a[name]['sha256'],outputs_a[name]['sizeBytes']),name)
         for name in (READBACK_RECORD,*READBACK_NAMES.values()):
             item=outputs_a[RUN_READBACK+'/'+name]
-            _copy_checked(runs[0]/RUN_READBACK/name,partial/name,(item['sha256'],item['sizeBytes']))
+            _copy_checked(runs[0]/RUN_READBACK/name,partial/name,(item['sha256'],item['sizeBytes']),name)
         # Nothing read changed while finalize ran: the members' sources, and both records' bytes.
         members.recheck()
-        if [(run/BUILD_RECORD).read_bytes() for run in runs]!=record_bytes: _fail('INPUT_CHANGED')
-        _publish(partial,out,FINALIZE_LAYOUT)
+        if [(run/BUILD_RECORD).read_bytes() for run in runs]!=record_bytes: _fail('INPUT_CHANGED',BUILD_RECORD)
+        _named(str(out),_publish,partial,out,FINALIZE_PUBLISH_ORDER)
         return manifest
-    except ApplianceError: raise
-    except (OSError,ValueError,tarfile.TarError,KeyError): _fail('INPUT_CHANGED')
     finally: _cleanup_owned(partial,inode)
 
 
@@ -1904,8 +2057,11 @@ def construction_cli(argv, *, out=None, err=None, platform=None, euid=None):
                               host_broker=options['--host-broker'],out=options['--out'])
             summary={'version':1,'manifestSHA256':manifest_digest(manifest)}
         else: return _usage(err)
-    except (ApplianceError,checks.ConstructError) as error:
+    except checks.ConstructError as error:
         print('REFUSED '+error.code+(' '+error.detail if getattr(error,'detail','') else ''),file=err); return 1
+    except ApplianceError as error:
+        # Task 18c fix round 1, I2: the refused item, when the refusal names one, as a JSON string after the code.
+        print('REFUSED '+error.code+('' if error.detail is None else ' '+json.dumps(error.detail)),file=err); return 1
     except (OSError,ValueError,tarfile.TarError,EOFError) as error:
         print('REFUSED IO '+type(error).__name__,file=err); return 1
     print(_sidecar(summary).decode('ascii'),file=out)

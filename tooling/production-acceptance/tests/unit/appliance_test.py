@@ -856,6 +856,7 @@ class ApplianceTests(unittest.TestCase):
 # Every input is a small fixture: two construction runs as CI uploads them (each with its build record, written by
 # assemble.build_record), a `git archive`-shaped source tar of the reviewed commit, and the two host programs. Nothing is
 # downloaded, signed or booted.
+import posixpath
 import re
 import stat
 import zipfile
@@ -937,6 +938,47 @@ def entry(path, kind, mode, data=None, xattrs=None):
     return value
 
 
+def debugfs_outputs(directory, entries, contents, change=None):
+    """Construction step 9's three raw outputs (debugfs/ls.txt, ea.txt, contents.tar) for a base image holding exactly
+    ENTRIES (the population manifest's) plus /lost+found, written in the formats construct_checks.debugfs_listing reads
+    (INFERENCE, as recorded there; Task 19 transcribes them). CHANGE edits the image's rows first, as an mke2fs that got
+    something wrong would have: a row's 'data' overrides its file bytes. Bytes not known are zeros of the entry's size."""
+    rows=[dict(item) for item in entries]+[entry('/lost+found','dir',0o700)]
+    if change: change(rows)
+    by={row['path']:row for row in rows}
+    kinds={'directory':stat.S_IFDIR,'file':stat.S_IFREG,'symlink':stat.S_IFLNK}
+    inode={path:index+2 for index,path in enumerate(sorted(by))}
+    def line(path, name):
+        row=by[path]; size='' if row['type']=='directory' else str(row['size'])
+        return '/%d/%06o/%d/%d/%s/%s/' % (inode[path],kinds[row['type']]|row['mode'],row['uid'],row['gid'],name,size)
+    ls=[]
+    for d in sorted(path for path,row in by.items() if row['type']=='directory'):
+        ls+=['debugfs: ls -p "%s"' % d,line(d,'.'),line(posixpath.dirname(d),'..')]
+        ls+=[line(path,posixpath.basename(path)) for path in sorted(by) if path!='/' and posixpath.dirname(path)==d]
+    ea=[]
+    for path in sorted(by):
+        ea.append('debugfs: ea_list "%s"' % path)
+        if by[path]['xattrs']:
+            ea.append('Extended attributes:')
+            for name,value in sorted(by[path]['xattrs'].items()):
+                data=bytes.fromhex(value); ea.append('  %s (%d) = %s ' % (name,len(data),' '.join('%02x' % b for b in data)))
+    sink=io.BytesIO()
+    with tarfile.open(fileobj=sink,mode='w',format=tarfile.GNU_FORMAT) as archive:
+        root=tarfile.TarInfo('.'); root.type=tarfile.DIRTYPE; archive.addfile(root)
+        for path in sorted(by):
+            if path=='/': continue
+            row=by[path]; info=tarfile.TarInfo('.'+path)
+            if row['type']=='directory': info.type=tarfile.DIRTYPE; archive.addfile(info)
+            elif row['type']=='symlink': info.type=tarfile.SYMTYPE; info.linkname=row['target']; archive.addfile(info)
+            else:
+                data=row.get('data',contents.get(path))
+                if data is None or ('data' not in row and len(data)!=row['size']): data=b'\0'*row['size']
+                info.size=len(data); archive.addfile(info,io.BytesIO(data))
+    directory.mkdir(parents=True,exist_ok=True)
+    (directory/'ls.txt').write_text('\n'.join(ls)+'\n'); (directory/'ea.txt').write_text('\n'.join(ea)+'\n')
+    (directory/'contents.tar').write_bytes(sink.getvalue())
+
+
 class FinalizeFixture:
     """Two construction runs (run-a, run-b under artifacts/), the reviewed commit's source tar and the two host
     programs, consistent with each other as a real construction would leave them."""
@@ -976,19 +1018,24 @@ class FinalizeFixture:
         return {path:trees.get(path) or self.source['guest/'+PurePosixPath(path).name] for _,_,path in a.EXECUTABLE_MAPPING}
 
     def population(self):
-        entries=[entry('/','dir',0o755)]+[entry('/'+n,k,m,d) for n,k,m,d in ROOTFS_TREE]
-        entries+=[entry(path,'dir',0o755) for path in ['/dev','/run','/sys',*POPULATE_DIRS]]
+        """The population manifest; self.contents keeps each file's bytes for the image (debugfs_outputs)."""
+        self.contents={}
+        def add(path, kind, mode, data=None, xattrs=None):
+            if kind=='file': self.contents[path]=data
+            return entry(path,kind,mode,data,xattrs)
+        entries=[add('/','dir',0o755)]+[add('/'+n,k,m,d) for n,k,m,d in ROOTFS_TREE]
+        entries+=[add(path,'dir',0o755) for path in ['/dev','/run','/sys',*POPULATE_DIRS]]
         for installed,path in self.payload.items():
-            if path: entries.append(entry(installed,'file',0o755 if installed.endswith('/init.py') else 0o644,self.source[path]))
-        entries.append(entry('/opt/acceptance/guest/build-epoch.json','file',0o644,
-                             ('{"buildEpochMs":%d,"version":1}' % (EPOCH18C*1000)).encode()))
+            if path: entries.append(add(installed,'file',0o755 if installed.endswith('/init.py') else 0o644,self.source[path]))
+        entries.append(add('/opt/acceptance/guest/build-epoch.json','file',0o644,
+                           ('{"buildEpochMs":%d,"version":1}' % (EPOCH18C*1000)).encode()))
         for id,data in self.samples.items():
             mode,xattrs=0o755,{}
             if id=='setuid-attempt': mode=0o4755
             if id=='capability-attempt': xattrs={'security.capability':self.r.CAP.hex()}
-            entries.append(entry('/opt/acceptance/tests/fixtures/'+id,'file',mode,data,xattrs))
+            entries.append(add('/opt/acceptance/tests/fixtures/'+id,'file',mode,data,xattrs))
         for root,tree in RUNTIME_TREES.items():
-            entries+=[entry(root+'/'+n,k,m,d) for n,k,m,d in tree]
+            entries+=[add(root+'/'+n,k,m,d) for n,k,m,d in tree]
         entries.sort(key=lambda item:item['path'])
         return {'version':1,'sourceDateEpoch':EPOCH18C,'entries':entries}
 
@@ -1013,7 +1060,7 @@ class FinalizeFixture:
         programs=self.programs(); (run/'readback').mkdir()
         for path,data in programs.items(): (run/'readback'/a.READBACK_NAMES[path]).write_bytes(data)
         (run/'readback/readback.json').write_bytes(a.readback_record(sha(base),programs))
-        r.write_debugfs(run/'debugfs')
+        debugfs_outputs(run/'debugfs',population['entries'],self.contents,change.get('image'))
         fact={'replica':replica+'\n','commit':COMMIT18C+'\n','source-date-epoch':str(EPOCH18C)+'\n',
               'runner/image-os':'ubuntu24\n','runner/image-version':'20261201.1.0\n',
               'runner/os-release':'PRETTY_NAME="Ubuntu 24.04.3 LTS"\n','runner/gcc-version':'gcc 13.3.0\n',
@@ -1044,7 +1091,16 @@ class FinalizeFixture:
                 archive.addfile(info,io.BytesIO(data))
         return sink.getvalue()
 
+    def set_input(self, id, data):
+        """Replace upstream input ID's bytes, and its pin when it has one (before make)."""
+        self.inputs[id]=data
+        item=next(item for item in self.plan['inputs'] if item['id']==id)
+        if item['verification']=='SHA256_PINNED':
+            item['sha256']=sha(data)
+            if item['sizeBytes'] is not None: item['sizeBytes']=len(data)
+
     def make(self, a_change=None, b_change=None):
+        self.source['appliance/construct/inputs.json']=json.dumps(self.plan,indent=2).encode()
         self.make_run('a',a_change); self.make_run('b',b_change)
         (self.root/'source.tar').write_bytes(self.source_tar())
         (self.root/'acceptance-host').write_bytes(self.LAUNCHER); (self.root/'acceptance-broker').write_bytes(self.BROKER)
@@ -1069,16 +1125,23 @@ class FinalizeTests(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory(prefix='finalize-'); self.addCleanup(self.temp.cleanup)
         self.root=Path(self.temp.name)
 
-    def fixture(self, a_change=None, b_change=None, name='fx'):
+    def fixture(self, a_change=None, b_change=None, name='fx', adjust=None):
         (self.root/name).mkdir()
-        return FinalizeFixture(self.root/name).make(a_change,b_change)
+        fx=FinalizeFixture(self.root/name)
+        if adjust: adjust(fx)
+        return fx.make(a_change,b_change)
 
     def run_finalize(self, fx, **overrides):
-        """(manifest, None) on success, or (None, the refusal code); (None, 'MISSING') while finalize does not exist."""
-        finalize=getattr(a,'finalize',None)
+        """(manifest, None) on success, or (None, the refusal code); (None, 'MISSING') while finalize does not exist.
+        The refusal's item (Task 18c fix round 1, I2) is kept as self.detail; anything but a named refusal is kept as
+        self.raised (m2)."""
+        finalize=getattr(a,'finalize',None); self.detail=self.raised=None
         if finalize is None: return None,'MISSING'
         try: return finalize(**fx.arguments(**overrides)),None
-        except a.ApplianceError as error: return None,error.code
+        except a.ApplianceError as error:
+            self.detail=getattr(error,'detail',None); return None,error.code
+        except Exception as error:
+            self.raised=type(error).__name__; return None,'RAISED'
 
     def finalized(self):
         fx=self.fixture(); manifest,code=self.run_finalize(fx)
@@ -1125,6 +1188,11 @@ class FinalizeTests(unittest.TestCase):
         changed=self.fixture(name='changed'); changed.source['guest/proxy.py']+=b'# changed\n'
         (changed.root/'source.tar').write_bytes(changed.source_tar())
         self.assertEqual(self.run_finalize(changed)[1],'PAYLOAD_MISMATCH')
+        # Fix round 1 m7: a payload file that is neither a read-back program nor a component, so only the payload
+        # correspondence binds it.
+        quiet=self.fixture(name='changed-topology'); quiet.source['guest/topology.py']+=b'# changed\n'
+        (quiet.root/'source.tar').write_bytes(quiet.source_tar())
+        self.assertEqual((self.run_finalize(quiet)[1],self.detail),('PAYLOAD_MISMATCH','/opt/acceptance/guest/topology.py'))
         def unmapped(entries):
             entries.append(entry('/opt/acceptance/guest/extra.py','file',0o644,b'x')); entries.sort(key=lambda e:e['path'])
         extra=self.fixture({'population':unmapped},{'population':unmapped},name='extra')
@@ -1304,8 +1372,10 @@ class FinalizeTests(unittest.TestCase):
         drifted=[(n,k,m,b'another pak' if n=='locales/en-US.pak' else d) for n,k,m,d in CHROMIUM_TREE]
         extra=NODE_TREE+[('lib/extra.js','file',0o644,b'not upstream')]
         writable=[(n,k,0o664 if n=='lib/npm.js' else m,d) for n,k,m,d in NODE_TREE]
+        lacking=[row for row in CHROMIUM_TREE if row[0]!='locales/en-US.pak']   # fix round 1 m7: upstream has it, the tree not
         for label,name,tree,root,code in [('chromium member drifts','runtime/chromium.tar',drifted,'/opt/acceptance/runtime/chromium','RUNTIME_MISMATCH'),
                                           ('node file not upstream','runtime/node.tar',extra,'/opt/acceptance/runtime/node','RUNTIME_MISMATCH'),
+                                          ('chromium tree lacks an upstream file','runtime/chromium.tar',lacking,'/opt/acceptance/runtime/chromium','RUNTIME_MISMATCH'),
                                           ('group-writable node file','runtime/node.tar',writable,'/opt/acceptance/runtime/node','ARCHIVE_UNSAFE')]:
             change={'files':{name:tree_tar(tree)},'population':runtime(tree,root)}
             fx=self.fixture(change,change,name=label.replace(' ','-'))
@@ -1359,13 +1429,155 @@ class FinalizeTests(unittest.TestCase):
                          {'version':1,'manifestSHA256':sha(manifest.read_bytes()) if manifest.is_file() else None})
         out,err=io.StringIO(),io.StringIO()
         self.assertEqual(a.construction_cli(argv,out=out,err=err),1)
-        self.assertEqual(err.getvalue().strip(),'REFUSED OUTPUT_EXISTS')
+        self.assertEqual(err.getvalue().strip(),'REFUSED OUTPUT_EXISTS '+json.dumps(str(args['out'])))   # I2: the item
         for bad in [argv[:-2],argv[:5]+['--approval','x']+argv[7:]]:
             self.assertEqual(a.construction_cli(bad,out=io.StringIO(),err=io.StringIO()),78)
         out,err=io.StringIO(),io.StringIO()
         link=argv[:6]+['https://example.invalid/approval']+argv[7:-1]+[str(fx.root/'out2')]
         self.assertEqual(a.construction_cli(link,out=out,err=err),1)
-        self.assertEqual(err.getvalue().strip(),'REFUSED APPROVAL_INVALID')
+        self.assertEqual(err.getvalue().strip(),'REFUSED APPROVAL_INVALID "--approval-id"')
+
+
+    # --- Task 18c fix round 1 (ruling S2-R83) ------------------------------------------------------------------
+    def test_finalize_checks_the_booted_image_against_the_population(self):
+        """I1 (and m5 for everything in the image): run-a's base listing, derived on the Mac from the raw debugfs
+        outputs, must hold exactly the population manifest's entries (plus /lost+found), each with its kind, mode
+        (special bits included), owner, size, extended attributes and content SHA-256. An mke2fs that dropped the setuid
+        bit or the capability attribute in both runs is refused (BASE_MISMATCH, naming the path); and nothing in the
+        image may carry an attribute but the capability marker."""
+        self.assertIsNone(self.run_finalize(self.fixture())[1])
+        setuid='/opt/acceptance/tests/fixtures/setuid-attempt'; cap='/opt/acceptance/tests/fixtures/capability-attempt'
+        def row(path, **fields):
+            def change(rows):
+                for item in rows:
+                    if item['path']==path: item.update(fields)
+            return change
+        def added(rows): rows.append(entry('/opt/acceptance/guest/stray.py','file',0o644,b'stray'))
+        def missing(rows): rows[:]=[item for item in rows if item['path']!='/etc/os-release']
+        os_release=next(data for name,_,_,data in ROOTFS_TREE if name=='etc/os-release')
+        def attribute(entries):
+            for item in entries:
+                if item['path']=='/etc/os-release': item['xattrs']={'user.note':'6869'}
+        cases=[('setuid bit dropped',{'image':row(setuid,mode=0o755)},setuid),
+               ('capability attribute dropped',{'image':row(cap,xattrs={})},cap),
+               ('capability attribute changed',{'image':row(cap,xattrs={'security.capability':'00'*20})},cap),
+               ('file bytes differ',{'image':row('/etc/os-release',data=bytes(len(os_release)))},'/etc/os-release'),
+               ('owner differs',{'image':row('/opt/acceptance/guest/proxy.py',uid=1000)},'/opt/acceptance/guest/proxy.py'),
+               ('mode differs',{'image':row('/usr/lib/aarch64-linux-gnu/libc.so.6',mode=0o775)},'/usr/lib/aarch64-linux-gnu/libc.so.6'),
+               ('a path the population lacks',{'image':added},'/opt/acceptance/guest/stray.py'),
+               ('a path the image lacks',{'image':missing},'/etc/os-release'),
+               ('an attribute outside the marker',{'population':attribute},'/etc/os-release')]
+        for label,change,path in cases:
+            fx=self.fixture(change,change,name='image-'+label.replace(' ','-'))
+            with self.subTest(case=label):
+                self.assertEqual((self.run_finalize(fx)[1],self.detail),('BASE_MISMATCH',path))
+
+    def test_finalize_refusals_name_their_item(self):
+        """I2: every refusal carries its item (ApplianceError.detail) and the CLI prints it after the code as a JSON
+        string; compare-builds' differing items pass through finalize."""
+        cases=[('COMPARE_BUILDS',{'b_change':{'files':{'kernel':b'another Image'}}},'kernel-image'),
+               ('TOOL_MISMATCH',{'b_change':{'files':{'tools/mke2fs':b'another mke2fs'}}},'tools/mke2fs'),
+               ('PAYLOAD_UNMAPPED',{'a_change':{'population':lambda e:(e.append(entry('/opt/acceptance/x','file',0o644,b'x')),e.sort(key=lambda i:i['path']))},
+                                    'b_change':{'population':lambda e:(e.append(entry('/opt/acceptance/x','file',0o644,b'x')),e.sort(key=lambda i:i['path']))}},
+                '/opt/acceptance/x'),
+               ('POPULATION_MISMATCH',{'a_change':{'population':lambda e:(e.append(entry('/srv','dir',0o755)),e.sort(key=lambda i:i['path']))},
+                                       'b_change':{'population':lambda e:(e.append(entry('/srv','dir',0o755)),e.sort(key=lambda i:i['path']))}},
+                '/srv')]
+        for code,kwargs,detail in cases:
+            fx=self.fixture(name='detail-'+code.lower(),**kwargs)
+            with self.subTest(code=code):
+                self.assertEqual((self.run_finalize(fx)[1],self.detail),(code,detail))
+        pinned=self.fixture(name='detail-input')
+        plan=json.loads(pinned.source['appliance/construct/inputs.json'])
+        next(item for item in plan['inputs'] if item['id']=='node')['sha256']='0'*64
+        pinned.source['appliance/construct/inputs.json']=json.dumps(plan).encode()
+        (pinned.root/'source.tar').write_bytes(pinned.source_tar())
+        self.assertEqual((self.run_finalize(pinned)[1],self.detail),('INPUT_MISMATCH','node'))
+        self.assertEqual((self.run_finalize(pinned,approval_id='a/b')[1],self.detail),('APPROVAL_INVALID','--approval-id'))
+        lacking=[row for row in CHROMIUM_TREE if row[0]!='locales/en-US.pak']
+        def chromium(entries):
+            entries[:]=[e for e in entries if e['path']!='/opt/acceptance/runtime/chromium/locales/en-US.pak']
+        tree=self.fixture({'files':{'runtime/chromium.tar':tree_tar(lacking)},'population':chromium},
+                          {'files':{'runtime/chromium.tar':tree_tar(lacking)},'population':chromium},name='detail-runtime')
+        self.assertEqual((self.run_finalize(tree)[1],self.detail),('RUNTIME_MISMATCH','chromium:locales/en-US.pak'))
+        # The CLI prints the item after the code.
+        fx=self.fixture(b_change={'files':{'kernel':b'another Image'}},name='detail-cli')
+        args=fx.arguments()
+        out,err=io.StringIO(),io.StringIO()
+        self.assertEqual(a.construction_cli(['finalize','--artifacts',str(args['artifacts']),'--source',str(args['source']),
+                                             '--approval-id',APPROVAL,'--host-launcher',str(args['host_launcher']),
+                                             '--host-broker',str(args['host_broker']),'--out',str(args['out'])],out=out,err=err),1)
+        self.assertEqual(err.getvalue(),'REFUSED COMPARE_BUILDS "kernel-image"\n')
+
+    def test_finalize_versions_follow_the_pins(self):
+        """I3: every upstream version in the manifest is derived from the reviewed commit's pins (inputs.json's file
+        names, package.json's acceptanceRuntime), so a pin that changes moves the identity with it; a package.json
+        version that disagrees with inputs.json's file is refused."""
+        def bump(fx):
+            item=next(item for item in fx.plan['inputs'] if item['id']=='ubuntu-base')
+            item['file']='ubuntu-base-24.04.9-base-arm64.tar.gz'; item['url']=item['url'].replace('24.04.3','24.04.9')
+            for item in fx.plan['inputs']:
+                if item['id']=='e2fsprogs': item['file']='e2fsprogs-1.47.9.tar.xz'
+            package=json.loads(fx.source['package.json']); package['acceptanceRuntime']['chromium']['browserVersion']='146.0.7680.1'
+            fx.source['package.json']=json.dumps(package,indent=2).encode()+b'\n'
+        fx=self.fixture(name='bumped',adjust=bump); manifest,code=self.run_finalize(fx)
+        self.assertIsNone(code,self.detail)
+        identity={item['id']:item['version'] for item in (manifest or {}).get('components',[])}
+        self.assertEqual((identity.get('rootfs'),identity.get('chromium'),identity.get('node'),identity.get('kernel'),
+                          identity.get('python'),identity.get('playwright')),
+                         ('24.04.9','146.0.7680.1','24.21.0','6.8','3.12.2','1.58.2'))
+        self.assertEqual([tool['version'] for tool in (manifest or {}).get('provenance',{}).get('tools',[])],['1.47.9'])
+        def disagree(fx):
+            package=json.loads(fx.source['package.json']); package['acceptanceRuntime']['playwright']['version']='1.59.0'
+            fx.source['package.json']=json.dumps(package,indent=2).encode()+b'\n'
+        self.assertEqual((self.run_finalize(self.fixture(name='disagree',adjust=disagree))[1],self.detail),('SOURCE_INVALID','playwright'))
+
+    def test_finalize_publishes_the_manifest_last(self):
+        """m1: _publish links manifest.json last (its own rule), so an interrupted publish never leaves a manifest
+        without the files it names."""
+        fx=self.fixture()
+        with patch.object(a,'_publish',wraps=a._publish) as publish:
+            self.assertIsNone(self.run_finalize(fx)[1])
+        names=list(publish.call_args[0][2]) if publish.call_args else []
+        self.assertEqual((sorted(names),names[-1:]),(LAYOUT,['manifest.json']))
+
+    def test_finalize_raises_nothing_but_named_refusals(self):
+        """m2: malformed record fields and an archive tarfile or zipfile cannot read are named refusals, never a
+        traceback (the CLI prints REFUSED <code> and the item)."""
+        def record_field(field, value):
+            def change(run):
+                record=json.loads((run/'build-record.json').read_bytes()); record[field]=value
+                (run/'build-record.json').write_bytes(json.dumps(record,sort_keys=True,separators=(',',':')).encode())
+            return change
+        for field,value in [('construct',[]),('privilegeExceptions',[]),('inputs',{})]:
+            fx=self.fixture(name='record-'+field)
+            for replica in 'ab': record_field(field,value)(fx.root/'artifacts'/('run-'+replica))
+            with self.subTest(field=field):
+                self.assertEqual((self.run_finalize(fx)[1],self.detail,self.raised),('BUILD_RECORD_INVALID',field,None))
+        def unsupported(fx):
+            data=bytearray(chromium_zip(CHROMIUM_TREE))
+            for signature,offset in ((b'PK\x03\x04',8),(b'PK\x01\x02',10)):
+                start=0
+                while (start:=data.find(signature,start))!=-1:
+                    data[start+offset:start+offset+2]=(99).to_bytes(2,'little'); start+=4
+            fx.set_input('chromium',bytes(data))
+        fx=self.fixture(name='zip-method',adjust=unsupported)
+        self.assertEqual((self.run_finalize(fx)[1],self.raised),('RUNTIME_MISMATCH',None))
+
+    def test_finalize_components_equal_run_a_records(self):
+        """m3: each component taken from run-a is the file run-a's build record names (sha256 and size), checked when it
+        is hashed for the manifest, so a file replaced after compare-builds read it is refused."""
+        fx=self.fixture()
+        config=fx.root/'artifacts/run-a/kernel.config'
+        config.write_bytes(config.read_bytes()+b'# replaced after compare-builds\n')
+        with patch.object(a,'compare_builds',return_value=0):
+            self.assertEqual((self.run_finalize(fx)[1],self.detail),('COMPONENT_MISMATCH','kernelConfig'))
+
+    def test_finalize_regenerates_the_initramfs(self):
+        """m4: the initramfs is make_initramfs.initramfs(), regenerated on the Mac and required byte-equal."""
+        other=recipe().initramfs_module.initramfs()+bytes(512)
+        fx=self.fixture({'files':{'initramfs':other}},{'files':{'initramfs':other}})
+        self.assertEqual((self.run_finalize(fx)[1],self.detail),('INITRAMFS_MISMATCH','initramfs'))
 
 
 class FinalizePolicyTests(unittest.TestCase):
@@ -1413,15 +1625,17 @@ class FinalizePolicyTests(unittest.TestCase):
                          (1,{'sdkVersion':'27.2'},'APPROVED_CANDIDATE'))
         self.assertEqual(value.get('resources'),{'cpuCount':2,'memoryBytes':2147483648,'runTmpfsBytes':268435456,
                                                  'crashTmpfsBytes':1048576,'shmBytes':67108864,'tmpfsInodes':4096,
-                                                 'aggregateTunnelBytes':1048576,'idleTimeoutMs':10000,'runTimeoutMs':240000,
+                                                 'aggregateTunnelBytes':1048576,'idleTimeoutMs':10000,'runTimeoutMs':300000,
                                                  'maxTunnels':16})
         rules=a._SCHEMA['definitions']['policy']['fields']['resources']['fields']
         self.assertEqual(set(rules),set(value.get('resources') or {}))
         for name,rule in rules.items():
             self.assertTrue(rule['min']<=(value.get('resources') or {}).get(name,-1)<=rule['max'],name)
-        # runTimeoutMs covers C2's 120000 ms initial deadline, S13's 30000 ms window and last 2000 ms check, S13's
-        # 10000 ms guest-stop wait and S7's 60000 ms stop cleanup (222000 ms), with the S7 hash-gap floor's margin.
-        self.assertGreaterEqual((value.get('resources') or {}).get('runTimeoutMs',0),120000+30000+2000+10000+60000+8400)
+        # Fix round 1 m8: the binding expires runTimeoutMs after prepare's clock sample (NativeRun.configuration), before
+        # the VM exists. From there: S7's 60000 ms READY bound, C2's 120000 ms initial deadline, S13's 30000 ms window and
+        # its last 2000 ms check, S13's 10000 ms guest-stop wait and S7's 60000 ms stop cleanup (282000 ms), with the S7
+        # worst hash gap at the assumed floor (about 8400 ms) for the composition before INIT.
+        self.assertGreaterEqual((value.get('resources') or {}).get('runTimeoutMs',0),60000+120000+30000+2000+10000+60000+8400)
 
 
 if __name__=='__main__': unittest.main()

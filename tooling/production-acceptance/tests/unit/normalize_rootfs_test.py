@@ -493,6 +493,23 @@ class PruneTests(unittest.TestCase):
             done = subprocess.run([sys.executable, '-B', str(script), 'prune', str(directory / 'in.tar')], capture_output=True)
             self.assertEqual(done.returncode, 78)
 
+    def test_prune_cli_names_the_entry_as_listed(self):
+        """Task 18c fix round 1 m6 (restored, contract S5 unchanged): a prune refusal's MEMBER line is the entry exactly
+        as the list holds it, not normalized (d1 normalizes only the normalize command's member names), so a
+        PRUNE_INVALID line points at the line to fix."""
+        with tempfile.TemporaryDirectory(prefix='prune-entry-') as directory:
+            directory = Path(directory)
+            (directory / 'in.tar').write_bytes(tar_of(PRUNE_TREE))
+            script = ROOT / 'appliance/normalize_rootfs.py'
+            for index, (line, expected) in enumerate([('./root/.bashrc', b'REFUSED PRUNE_INVALID\nMEMBER "./root/.bashrc"'),
+                                                      ('root/.bashrc/', b'REFUSED PRUNE_INVALID\nMEMBER "root/.bashrc/"')]):
+                with self.subTest(line=line):
+                    (directory / 'list.txt').write_text(line + '\n')
+                    done = subprocess.run([sys.executable, '-B', str(script), 'prune', str(directory / 'in.tar'),
+                                           str(directory / 'list.txt'), str(directory / ('out%d.tar' % index))],
+                                          capture_output=True)
+                    self.assertEqual((done.returncode, done.stderr.strip()), (1, expected))
+
     def test_base_pass_refusal_names_the_member(self):
         """Ruling S2-R81 m9: a step-6 refusal is reported with its member, as the admission's is: the member as the
         archive holds it. A refusal of the archive as a whole names none."""

@@ -415,7 +415,7 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
             - a member left that hard-links to a pruned one, a sparse pruned member, or one whose header blocks are not extended headers followed by its own (`PRUNE_UNSAFE`).
 
             The summary is kept as `logs/rootfs-prune.json`, and any refusal as `logs/rootfs-prune.stderr.txt`;
-          - the normalization's base pass writes `OUT/rootfs.tar`, the manifest's `rootfs` component (S2-R77 Q2). A refusal is reported with its member, `MEMBER <JSON string>` after `REFUSED <code>`, kept in `logs/normalize-base.stderr.txt` (S2-R81 m9). Since Task 18c (the 18b re-review's d1), that line holds the member's normalized name whenever normalization's `_name` accepts it, so it can be copied straight into the prune list; otherwise it holds the name as the archive does;
+          - the normalization's base pass writes `OUT/rootfs.tar`, the manifest's `rootfs` component (S2-R77 Q2). A refusal is reported with its member, `MEMBER <JSON string>` after `REFUSED <code>`, kept in `logs/normalize-base.stderr.txt` (S2-R81 m9). Since Task 18c (the 18b re-review's d1), the normalize command's line holds the member's normalized name whenever normalization's `_name` accepts it, so it can be copied straight into the prune list; otherwise it holds the name as the archive does. A prune refusal's line stays the entry exactly as the list holds it (Task 18c fix round 1, m6);
           - `admit-rootfs` runs; on a refusal, every refused member is copied to `OUT/rootfs-admission.json` before the step fails (S2-R78 (3));
           - `$POP` is created 0755, owned 0:0, and the base is extracted into it;
           - `check-ldd` runs;
@@ -842,8 +842,11 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
         - No git runs inside `finalize`. The operator makes the tar at Task 19.
       - `--approval-id` names the owner-approval ledger entry: `[A-Za-z0-9._:+-]{1,128}`, so never a link (`APPROVAL_INVALID`).
       - `--host-launcher` is the signed launcher and `--host-broker` the broker.
+    - **Every refusal names its item** (fix round 1, ruling S2-R83 I2). `ApplianceError` carries it as `detail`, and the CLI prints it after the code as a JSON string: `REFUSED POPULATION_MISMATCH "/srv"`. The item is a path, a component (`chromium:locales/en-US.pak`), an input id, a file or argument name, or `compare-builds`' differing items.
+      - Nothing else escapes (m2). The record fields `finalize` reads beyond the strict reader are typed first (`BUILD_RECORD_INVALID` naming the field). An `OSError` is `FINALIZE_IO` naming the file, and anything unforeseen is `FINALIZE_INTERNAL` naming its type, never a traceback.
     - **What it checks**, before writing anything:
-      - **The runs.** Both build records are read, and `compare-builds` is run by `finalize` itself and must exit 0 (`COMPARE_BUILDS`). Under S2-R82 N6, Task 19 step 5's separate run must agree with it.
+      - **The runs.** Both build records are read, and `compare-builds` is run by `finalize` itself and must exit 0 (`COMPARE_BUILDS`, naming its differing items). Under S2-R82 N6, Task 19 step 5's separate run must agree with it.
+      - **The initramfs** (m4) is regenerated on the Mac with `make_initramfs.initramfs()` and must be byte-equal (`INITRAMFS_MISMATCH`).
       - **The source tar's commit**, as above.
       - **The inputs** (N5). Each uploaded input's SHA-256 and size are recomputed in both run directories. They must equal both records' values and the pin, where the source's `inputs.json` has one. The verification kind and fingerprint must match too (`INPUT_MISMATCH`).
         - **Limit:** signatures were verified in CI (`build.sh` step 1). The Mac has no gpg and installs none. So on the Mac a signed input is bound only by both records' equal SHA-256 and the pinned fingerprint they name.
@@ -871,9 +874,18 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
 
         Directories are implied, and modes stay with the unchanged admission.
         - **Python has no upstream byte correspondence:** it is built from source. The build record and `compare-builds`' python-members equality bind it.
+      - **The booted image against the population** (fix round 1, I1; this also closes the review's m5 for everything in the image). Run-a's base listing is derived on the Mac from step 9's raw debugfs output (`construct_checks.debugfs_listing`; INFERENCE formats until Task 19's transcription).
+        - It must hold every population entry and `/lost+found` (a directory owned 0:0, with no attribute and nothing in it), and nothing else.
+        - Each entry must have the population's kind, mode (special bits included), owner, size, extended attributes (each value's length and SHA-256) and content SHA-256 (a link's: its target's).
+        - No entry may carry an extended attribute except the capability marker.
+        - Otherwise `BASE_MISMATCH`, naming the path. So an `mke2fs` that dropped the setuid bit or the capability attribute in both runs is refused, and the two privilege probes cannot pass vacuously.
       - **The policy files** (`POLICY_FILE`), the libc entry (`RUNTIME_IDENTITY`), and a base that is a whole number of 512-byte sectors (`BASE_SECTORS`).
-      - **The components.** `validate_inputs` runs over the 20 components and the tool. Its archive admission refuses a runtime tree with a group- or world-writable file, and is never relaxed (P15). Then `derive_executable_members` runs, and the seven members are checked against run-a's `readback.json` and the population (`READBACK_MISMATCH`).
-    - **What it writes** (S2-R73; S2-R82 N6, N7): one directory holding exactly S7's eighteen names.
+      - **The components.**
+        - Each component taken from run-a, and the tool, must be the file run-a's build record names (m3; `COMPONENT_MISMATCH`).
+        - Each archive component's admission runs first, named by component and member.
+        - `validate_inputs` runs over the 20 components and the tool. Its archive admission refuses a runtime tree with a group- or world-writable file, and is never relaxed (P15).
+        - Then `derive_executable_members` runs, and the seven members are checked against run-a's `readback.json` and the population (`READBACK_MISMATCH`).
+    - **What it writes** (S2-R73; S2-R82 N6, N7): one directory holding exactly S7's eighteen names, with `manifest.json` linked last (fix round 1, m1; `_publish`'s own rule).
       - **From run-a:** `kernel`, `initramfs`, `base`, `readback.json` and the seven read-back programs. The in-scope items are equal between the runs; the base bytes are out of scope.
       - **`manifest.json`:** canonical bytes; a COMPLETE v2 `APPLIANCE_MANIFEST` with `assemblyMode` `NATIVE_ARM64_LINUX` and the v2 composition record; at most 64 KiB (`MANIFEST_TOO_LARGE`).
       - **The three sidecars**, from 14a's writers.
@@ -888,6 +900,12 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
       `role-policy.json` (`policy.roles` and the guest's role table) and `seccomp-policy.json` (the four role filter digests, equal to the Swift role table) are **declarative identities the guest never reads**. Tests bind them to the code's values: `confinement.UIDS` and `ARGV`, `ROLE_FILTER_DIGESTS`, and `BootstrapHandoff.swift`. `rolePolicyDigest` stays an asserted identity (S2-R51 Q3).
     - **The identity rule** (S2-R82 N1, N4):
       - **A component derived from pinned upstream inputs:** `version` is the pinned upstream version and `sourceId` its `inputs.json` id.
+        - Since fix round 1 (I3), every such version is read from the reviewed commit's pins, never written in the code (`upstream_versions`): `inputs.json`'s file names, and `package.json`'s `acceptanceRuntime`.
+          - Node's and Playwright's versions in both places must agree.
+          - Chromium's is `browserVersion`.
+          - Node's upstream prefix must be its pinned file's name.
+          - A pin that disagrees or does not parse is `SOURCE_INVALID`, naming it. A test bumps the pins and sees the identities follow.
+        - Today's values:
         - `rootfs`: `24.04.3`, `ubuntu-base`;
         - `kernel` and `kernelConfig`: `6.8`, `kernel`;
         - `node`: `24.21.0`, `node`;
@@ -900,7 +918,7 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
         - the `base` output is `appliance:construct:build.sh`;
         - `contracts` is `contracts`, and `guestProbes` is `tests:guest`.
       - **The host programs:** `version` is the commit and `sourceId` the Swift product: `hostLauncher` is `acceptance-host` and `hostBroker` is `acceptance-broker`.
-      - **The tool `mke2fs`** (N2): `version` is `1.47.0`, the release `build.sh` gates. The dpkg version holds a `~`, which the pattern refuses, so it stays in the build record. `sourceId` is `runner:e2fsprogs`.
+      - **The tool `mke2fs`** (N2): `version` is `1.47.0`, the release `build.sh` gates, read from `inputs.json`'s pinned e2fsprogs file (I3). The dpkg version holds a `~`, which the pattern refuses, so it stays in the build record. `sourceId` is `runner:e2fsprogs`.
     - **`guestProbes`** (N3) is a deterministic tar of exactly the two probe modules the image installs, `confinement_probe.py` and `probe_fixtures.py`. It is not a tar of the repository's `tests/guest/`, whose other seven files are tests the image never holds, so the component is what `layout.probes` holds.
       - `contracts` is the tar of the three installed `contracts/*.json`.
       - Both tars are GNU format, sorted and owned 0:0, with each member's mode and mtime taken from the population.
@@ -1548,6 +1566,7 @@ The Task 1 check (`~/day-trader-evidence/production-acceptance-tooling/20261125T
 | S2-R80 | Task 18a review, fix round 1. I1: both normalization passes check the archive's root entry (a non-directory or second root is `ARCHIVE_UNSAFE`, a root xattr `XATTR_DENIED`, a root setuid, setgid or sticky bit `ROOT_DENIED`). I2: `_ELF64_HEAD` is bound to Task 10's `EI_NIDENT` and to an independent transcription of `elf64_hdr`'s first three members. Minors m1 (unprinted xattr values refused; the listing keeps length and digest), m2 (README), m3 (the ELF check is `ET_EXEC`, not "static"), m4 (an unreadable directory fails `check-pyc`), m5 (link-target characters; sub-second mtimes refused), m6 (build-record cross-checks), m7 (compare-builds always prints an item) and m9 (`check-ldd` needs one transcript per `lib-dynload` module). m8 goes to Task 19's transcriber and 18b; m10 to final triage. | S5 |
 | S2-R81 | Task 18b fix round 1. I1: `/opt/acceptance/package.json` is installed, and a test resolves every relative `require` of every installed `.cjs` module. I2: the prune list is applied by `normalize_rootfs.py prune`, an input edit (one member per entry, no recursion), not a normalization rule. I3: the workflow's key sets, steps, run texts and `${{ }}` expressions are bound exactly. Minors m1–m9: the isolation's real strength stated; on failure only the admission report and logs are kept; the version files of the signed sources checked; the exact Ubuntu Base point-release path; a 16 GiB free-space check; a step-name allowlist; `guest/` regular files only; epoch form; a step-6 refusal names its member. | S5 |
 | S2-R82 | Task 18c's NEEDS_CONTEXT, N1–N7. N1: a repository file's `sourceId` is its path relative to `tooling/production-acceptance` with each `/` written `:`; a path holding `:` is refused, so the mapping inverts. N2: build step 8 keeps the `mke2fs` it ran as `OUT/tools/mke2fs`; `finalize` requires both runs' copies equal and equal to `construct.toolSHA256`; version `1.47.0`, `sourceId` `runner:e2fsprogs`. N3: `guestProbes` is the tar of exactly the probe files the image installs. N4: the version/`sourceId` table. N5: the CLI `finalize --artifacts --source --approval-id --host-launcher --host-broker --out` (the run directories replace `--inputs`); the inputs re-verified by SHA-256 against both records and the pin (no gpg on the Mac); the source tar's pax comment is the 40-hex reviewed commit. N6: `finalize` runs `compare-builds` itself and takes replica a's outputs; Task 19 step 5's separate run must agree. N7: the internal inputs document is not written. | S9 |
+| S2-R83 | Task 18c review, fix round 1. I1: run-a's base listing, derived on the Mac from the raw debugfs output, must equal the population manifest entry for entry (kind, mode with special bits, owner, size, extended attributes, content SHA-256), so a dropped setuid bit or capability attribute is refused (`BASE_MISMATCH`); this closes m5 for the image. I2: every refusal names its item, and `compare-builds`' differing items pass through. I3: every upstream version is read from `inputs.json`'s and `package.json`'s pins. Minors: m1 `manifest.json` published last; m2 no traceback, every error a named refusal; m3 the components equal run-a's record; m4 the initramfs regenerated and byte-equal; m6 prune's `MEMBER` line restored to the entry as listed; m7 a non-read-back payload mismatch and a tree lacking an upstream file tested; m8 `runTimeoutMs` re-derived from `prepare`. | S5, S9 |
 
 ## Scope and no-weakening
 
