@@ -550,7 +550,121 @@ def _anchored_native(fixtures):
             and type(fixtures.kernel) is anchor.NativeKernelPort)
 
 
-def qualify_probe_epoch(binding, fixtures, cleanup_budget):
+_MEASURED_EPOCH_SEAL = object()
+# Task 16b-1 (S2-R67 R2): the epoch's own ends that stop a measure-mode epoch early (with a ProbeCleanupFailure).
+_EARLY_ENDS = ('PROBE_EPOCH_EXPIRED', 'PROBE_CLEANUP_DEADLINE')
+MEASURED_ROW_KEYS = ('operation', 'status', 'kind', 'denied', 'basis', 'errno', 'exit', 'branch', 'step',
+                     'receiverDelta', 'accepted', 'ms')
+
+
+class MeasuredProbeEpoch:
+    """What one measure-mode epoch observed (Stage 2 Task 16b-1; contract S11; ruling S2-R67 R3). Sealed and read-only,
+    and never a CompletedProbeEpoch: it has no epoch digest, projection or family proofs, BootstrapComposition.begin
+    refuses it (PROBE_EPOCH_DENIED), and nothing mints an admission proof, MAC or HANDOFF from it.
+
+    rows: one read-only row per catalogue operation, in order, with exactly MEASURED_ROW_KEYS: status OBSERVED (the
+    child reported a result: denied, basis, errno, exit, the TSYNC case's branch and step, the receiver delta, and
+    whether the gate's row checks accept it), FAILED (kind is the failure's fixed code) or NOT_RUN (after an early end);
+    ms is the operation's duration on the epoch clock. ended: the early end's kind, or None. epoch_ms: the whole epoch's
+    duration. clocks: each clean routine family stop's [family monotonic ms, budget clock ms] (M22).
+    expected_kill_records: the parent's kill expectations from accepted SECCOMP_KILL rows, as the gate registers them."""
+    __slots__ = ('binding', 'rows', 'ended', 'epoch_ms', 'clocks', 'expected_kill_records')
+
+    def __init__(self, binding, rows, ended, epoch_ms, clocks, kills, *, _seal=None):
+        if _seal is not _MEASURED_EPOCH_SEAL or type(binding) is not _confinement().CompositionBinding:
+            raise ProbeFailure('PROBE_EPOCH_DENIED')
+        values = (binding, tuple(MappingProxyType(dict(row)) for row in rows), ended, epoch_ms,
+                  tuple(tuple(pair) for pair in clocks), _validated_kills(tuple(kills)))
+        for key, value in zip(self.__slots__, values): object.__setattr__(self, key, value)
+
+    def __setattr__(self, name, value): raise AttributeError('immutable measured epoch')
+
+
+def _monotonic_ms(clock):
+    """The epoch clock's monotonic ms, or None when it cannot be read (Task 16b-1); never raises."""
+    try: sample = clock.sample()
+    except Exception: return None
+    return sample[1] if type(sample) is tuple and len(sample) == 2 and type(sample[1]) is int else None
+
+
+def _measured_epoch(binding, fixtures, receivers, port, kill_syscalls, current):
+    """Task 16b-1 (S2-R67 R1-R3; scan X36): the catalogue in order through the gate's own steps (the clock check, the
+    receiver BEFORE, the confined family, the family proof, the receiver AFTER), each operation's outcome recorded and
+    the next run. An operation that fails is FAILED with its fixed kind, and an AFTER still follows an open BEFORE, so
+    the receiver protocol stays in order. A ProbeCleanupFailure, the epoch's expiry or the cleanup end ends it early:
+    that operation is FAILED and every later one NOT_RUN."""
+    rows, kills, ended, index = [], [], None, 0
+    began = _monotonic_ms(fixtures.clock)
+    for name, case in PROBES.items():
+        for operation in case.operations:
+            receiver = receivers._inventory[index]; index += 1
+            row = dict.fromkeys(MEASURED_ROW_KEYS)
+            row.update(operation=operation, status='NOT_RUN')
+            if ended is None:
+                started, nonce = _monotonic_ms(fixtures.clock), secrets.token_hex(16)
+                try:
+                    _measured_operation(case, operation, receiver, nonce, fixtures, receivers, port, kill_syscalls,
+                                        current, row, kills)
+                except Exception as error:
+                    row.update(status='FAILED', kind=_confinement().failure_kind(error))
+                    row.update(getattr(error, 'measured', None) or {})
+                    if receivers._active == (receiver, nonce):
+                        # The receiver protocol stays in order: an open BEFORE always gets its AFTER.
+                        try: receivers.observe(receiver, nonce, 'AFTER')
+                        except Exception: pass
+                    if type(error) is ProbeCleanupFailure or str(error) in _EARLY_ENDS:
+                        ended = row['kind']
+                finished = _monotonic_ms(fixtures.clock)
+                row['ms'] = finished - started if None not in (started, finished) else None
+            rows.append(row)
+    finished = _monotonic_ms(fixtures.clock)
+    return MeasuredProbeEpoch(binding, rows, ended, finished - began if None not in (began, finished) else None,
+                              fixtures._measure_clocks, kills, _seal=_MEASURED_EPOCH_SEAL)
+
+
+def _measured_operation(case, operation, receiver, nonce, fixtures, receivers, port, kill_syscalls, current, row, kills):
+    """One operation of a measure-mode epoch, the gate's steps in the gate's order; its facts go into ROW. The gate's
+    row checks become `accepted`, and only an accepted SECCOMP_KILL row registers a kill expectation, as the gate
+    does; a SECCOMP_ARCH_KILL row registers none."""
+    current()
+    receiver_basis = RECEIVER_BASES[receiver.family]
+    attested = receiver_basis == 'NO_NETWORK_DEVICE'
+    before = receivers.observe(receiver, nonce, 'BEFORE')
+    if (attested and before is not None) or (not attested and before != 0):
+        raise ProbeFailure('RECEIVER_BASELINE_DENIED')
+    current()
+    role, _, operation_name = operation.partition('.')
+    def attempt(context):
+        context.receiver_binding, context.nonce = receiver, nonce
+        denied, basis = _outcome(port, operation_name, context)
+        facts = context.measured
+        return dict(operation=operation, attempted=True, denied=denied, receiver_count=0, basis=basis,
+                    **{key: facts.get(key) for key in MEASURED_RESULT_KEYS})
+    result = fixtures.run_confined(role, operation, attempt)
+    owner = fixtures.family_owners[-1]
+    if not owner.proven or owner.operation != operation: raise ProbeFailure('PROBE_FAMILY_UNPROVED')
+    after = receivers.observe(receiver, nonce, 'AFTER')
+    delta = None if attested else after - before
+    accepted = (result['denied'] is case.denied and result['receiver_count'] == 0
+                and (not attested or (after is None and case.receiver_count == 0))
+                and (attested or delta == case.receiver_count)
+                and result['basis'] in allowed_bases(operation_name))
+    row.update(status='OBSERVED', denied=result['denied'], basis=result['basis'], receiverDelta=delta,
+               accepted=accepted, **{key: result[key] for key in MEASURED_RESULT_KEYS})
+    if accepted and result['basis'] == 'SECCOMP_KILL':
+        uid = _confinement().UIDS[role]
+        kills.append(ExpectedKillRecord(operation, uid, uid, kill_syscalls[operation], format(_AUDIT_ARCH_AARCH64, 'x'),
+                                        _NATIVE_COMPAT, '0x%x' % _SECCOMP_RET_KILL_PROCESS))
+    current()
+
+
+def qualify_probe_epoch(binding, fixtures, cleanup_budget, *, measure=None):
+    """The probe epoch. MEASURE (Task 16b-1; contract S11; rulings S2-R3, S2-R67 R1-R3) is None for the gate, which
+    raises at the first failure and mints the CompletedProbeEpoch. A MeasureSeal runs the same preconditions, receiver
+    protocol and confined families, with the child results decoded in measure mode (chosen here, never by the child's
+    bytes), records every operation's outcome and runs the next (_measured_epoch), and returns a MeasuredProbeEpoch:
+    never a CompletedProbeEpoch, digest or projection."""
+    measuring = _confinement().measuring(measure)
     if (type(binding) is not _confinement().CompositionBinding
             or type(fixtures) not in (NativeProbeFixtures, OfflineProbeFixtures)
             or type(getattr(fixtures,'receivers',None)) is not ReceiverAuthority
@@ -569,6 +683,7 @@ def qualify_probe_epoch(binding, fixtures, cleanup_budget):
         raise ProbeFailure('PROBE_EPOCH_DENIED')
     fixtures._epoch_started = True
     fixtures.cleanup_budget = cleanup_budget
+    if measuring: fixtures._measure_epoch, fixtures._measure_clocks = True, []
     receivers = fixtures.receivers
     receivers.claim(binding)
     # Check the approved sample inventory in the original parent before any
@@ -600,6 +715,8 @@ def qualify_probe_epoch(binding, fixtures, cleanup_budget):
             raise ProbeFailure('PROBE_CLEANUP_DEADLINE')
         last = sample
     port, cases, correlations = NativeProbePort(fixtures), [], []
+    if measuring:
+        return _measured_epoch(binding, fixtures, receivers, port, kill_syscalls, current)
     index = 0
     for name, case in PROBES.items():
         rows = []
@@ -691,8 +808,50 @@ class _HelperBoundaryDenied(PermissionError):
     strerror is the basis that proof establishes."""
 
 
-def _decode_child_result(data, operation, *, composition):
-    """Bounded strict decoding before any result field has semantic effect."""
+# Task 16b-1 (M14; S2-R67 R1): the measure-only keys of a measure-mode child result, and their grammars. A kind is a
+# fixed code with a character outside [A-F0-9] (bootstrap_entry's _CODE rule); a step is a FaultPort method name.
+MEASURED_RESULT_KEYS = ('errno', 'exit', 'branch', 'step')
+_MEASURED_KIND = re.compile('(?=[A-Z0-9_]*[G-Z_])[A-Z][A-Z0-9_]{0,63}')
+_MEASURED_STEP = re.compile('[a-z][a-z_]{0,63}')
+# The measurement record's integer bound (JSON safe integer, 2**53 - 1): a policy bound, not a Linux value.
+_MEASURED_INT_LIMIT = 9007199254740991
+
+
+def _measured_facts(result):
+    """The four measure-only facts of one decoded measure-mode result, as a dict: errno a non-negative integer, exit an
+    integer exit code (negative for a signal), each within the record's integer bound, branch a kind and step a method
+    name, each or null; anything else is invalid."""
+    facts = dict(zip(MEASURED_RESULT_KEYS, (result[key] for key in MEASURED_RESULT_KEYS)))
+    number, exit_value, branch, step = facts.values()
+    if ((number is not None and (type(number) is not int or not 0 <= number <= _MEASURED_INT_LIMIT))
+            or (exit_value is not None and (type(exit_value) is not int
+                                           or not -_MEASURED_INT_LIMIT <= exit_value <= _MEASURED_INT_LIMIT))
+            or (branch is not None and (type(branch) is not str or _MEASURED_KIND.fullmatch(branch) is None))
+            or (step is not None and (type(step) is not str or _MEASURED_STEP.fullmatch(step) is None))):
+        raise ProbeFailure('PROBE_RESULT_INVALID')
+    return facts
+
+
+def _measured_failure_frame(key, error, measured):
+    """A measure-mode child's failure result (S2-R67 R1): {unavailable: kind} or {failed: kind, errno, exit, branch,
+    step}, the kind the failure's fixed code (else the generic one), within the 512-byte bound."""
+    kind = _confinement().failure_kind(error)
+    if _MEASURED_KIND.fullmatch(kind) is None:
+        kind = 'HELPER_SAMPLE_UNAVAILABLE' if key == 'unavailable' else 'PROBE_OPERATION_FAILED'
+    value = {key: kind}
+    if key == 'failed':
+        value.update((name, measured.get(name)) for name in MEASURED_RESULT_KEYS)
+    return json.dumps(value, separators=(',', ':')).encode('ascii')
+
+
+def _decode_child_result(data, operation, *, composition, measure=False):
+    """Bounded strict decoding before any result field has semantic effect.
+
+    MEASURE (Task 16b-1; S2-R67 R1) is the decode mode, chosen by the sealed caller (a measure-mode epoch), never by
+    anything in DATA. A gate decode refuses the measure-only keys as unknown fields. A measure decode requires them,
+    each checked (_measured_facts), and reads a failure result's fixed kind: {unavailable: kind} raises
+    RuntimeGateUnavailable(kind); {failed: kind, errno, exit, branch, step} raises ProbeFailure(kind) carrying the
+    facts as `measured`."""
     def pairs(items):
         result={}
         for key,value in items:
@@ -706,12 +865,24 @@ def _decode_child_result(data, operation, *, composition):
     except (ValueError,UnicodeError,RecursionError):
         raise ProbeFailure('PROBE_RESULT_INVALID') from None
     if type(result) is not dict: raise ProbeFailure('PROBE_RESULT_INVALID')
-    if result == {'unavailable':'HELPER_SAMPLE_UNAVAILABLE'}:
+    if measure:
+        kind = result.get('unavailable', result.get('failed'))
+        if set(result) in ({'unavailable'}, {'failed', *MEASURED_RESULT_KEYS}):
+            if type(kind) is not str or _MEASURED_KIND.fullmatch(kind) is None:
+                raise ProbeFailure('PROBE_RESULT_INVALID')
+            if 'unavailable' in result: raise RuntimeGateUnavailable(kind)
+            failure = ProbeFailure(kind)
+            failure.measured = _measured_facts(result)
+            raise failure
+    elif result == {'unavailable':'HELPER_SAMPLE_UNAVAILABLE'}:
         raise RuntimeGateUnavailable('HELPER_SAMPLE_UNAVAILABLE')
-    if result == {'failed':'PROBE_OPERATION_FAILED'}:
+    elif result == {'failed':'PROBE_OPERATION_FAILED'}:
         raise ProbeFailure('PROBE_OPERATION_FAILED')
     fields={'attempted','denied','receiver_count','basis'}
     if composition or 'operation' in result: fields.add('operation')
+    if measure:
+        fields.update(MEASURED_RESULT_KEYS)
+        if set(result) == fields: _measured_facts(result)
     if (set(result) != fields
             or ('operation' in fields and (type(result['operation']) is not str or result['operation'] != operation))
             or result['attempted'] is not True or type(result['denied']) is not bool
@@ -740,9 +911,13 @@ def run_case(name, port):
 
 
 def _outcome(port, name, context):
-    """(denied, basis) of one actual attempt, only from what that attempt raised."""
+    """(denied, basis) of one actual attempt, only from what that attempt raised. In a measure-mode epoch (Task 16b-1,
+    M14) the context's `measured` record also keeps the attempt's errno, accepted or not."""
     try: port._operation(name,context)
-    except OSError as error: return True,port._denial(name,error)
+    except OSError as error:
+        measured=getattr(context,'measured',None)
+        if measured is not None: measured['errno']=error.errno  # the parent's decode checks it (_measured_facts)
+        return True,port._denial(name,error)
     return False,BASIS[name]
 
 
@@ -907,6 +1082,9 @@ class NativeProbeContext:
         self.receiver_binding,self.nonce,self.cleanup_budget = None,None,None
         # P54: the UNIX names the trusted parent confirmed reachable for this family.
         self.unix_targets=None
+        # Task 16b-1 (M14): a measure-mode epoch's record of this attempt (errno, the helper's exit, the TSYNC case's
+        # branch and step); None in a gate epoch, where nothing is recorded.
+        self.measured=None
     def syscall(self,nr,*args): return self.port.b.syscall(nr,*args)
     def memory(self,data):
         # Provided explicitly by the trusted embedding; no dynamic path import.
@@ -1154,6 +1332,8 @@ class NativeProbeContext:
                         if not part: break
                         proof.extend(part)
                     code=b.os.waitstatus_to_exitcode(status)
+                    # Task 16b-1 (M14): the sample or fork path's exit, as Python gives it (negative for a signal).
+                    if self.measured is not None and type(code) is int: self.measured['exit']=code
                     if name=='AArch32-audit' and not proof and code==24:
                         # The exec refusal, observed by this module's own
                         # pre-exec child: no sample code ran, so no marker.
@@ -1214,27 +1394,40 @@ class NativeProbeContext:
                 # thread fixture. Neither substitutes a fake success/failure
                 # value into the native KernelPort. Failure must abort exec.
                 port=self.port
+                measured=self.measured
+                def reach(step):
+                    # Task 9 M4, Task 16b-1 (M14): which FaultPort step the exec sequence last entered.
+                    if measured is not None: measured['step']=step
                 class FaultPort:
                     def establish_views(self,value):
+                        reach('establish_views')
                         if value!=launch.views: raise ProbeFailure('PROBE_DENIED')
                     def close_unaudited_fds(self,value):
+                        reach('close_unaudited_fds')
                         if value!=launch.fds: raise ProbeFailure('PROBE_DENIED')
                     def drop_credentials(self,uid,gid):
+                        reach('drop_credentials')
                         if (uid,gid)!=(launch.uid,launch.uid): raise ProbeFailure('PROBE_DENIED')
-                    def clear_capabilities(self): c._check(c._attestation(port.inspect()),launch,waiting=False)
-                    def no_new_privs(self): c._check(c._attestation(port.inspect()),launch,waiting=False)
+                    def clear_capabilities(self):
+                        reach('clear_capabilities'); c._check(c._attestation(port.inspect()),launch,waiting=False)
+                    def no_new_privs(self):
+                        reach('no_new_privs'); c._check(c._attestation(port.inspect()),launch,waiting=False)
                     def install_seccomp(self,program,flags):
+                        reach('install_seccomp')
                         if name=='invalid-filter-einval':
                             return port.b.syscall(277,1,1,c.NativeMemory(bytearray(16)))
                         with self_context.authority.unsynchronized_thread(port):
                             result=port.install_seccomp(program,flags)
                             if type(result) is not int or result<=0: raise ProbeFailure('TSYNC_THREAD_FIXTURE_FAILED')
                             return result
-                    def exec_pinned(self,*args): raise ProbeFailure('UNTRUSTED_EXEC_AFTER_TSYNC_FAILURE')
+                    def exec_pinned(self,*args):
+                        reach('exec_pinned'); raise ProbeFailure('UNTRUSTED_EXEC_AFTER_TSYNC_FAILURE')
                 self_context=self
                 c.exec_role(launch,kernel=FaultPort())
             else: raise ProbeFailure('BOOTSTRAP_PROBE_DENIED')
-        except c.ConfinementError:
+        except c.ConfinementError as error:
+            # Task 9 M4, Task 16b-1 (M14): the library re-check's own code is the branch the case took.
+            if self.measured is not None: self.measured['branch']=c.failure_kind(error)
             raise PermissionError(_EPERM,'BOOTSTRAP_BOUNDARY_DENIED') from None
         raise ProbeFailure('BOOTSTRAP_CONTRACT_ACCEPTED')
 
@@ -1328,6 +1521,10 @@ class _ProbeFixturesCore:
         self._epoch_started=False
         self.cleanup_budget=None
         self.family_owners=[]
+        # Task 16b-1: set only by a measure-mode qualify_probe_epoch (a MeasureSeal): the child result's decode mode
+        # (S2-R67 R1) and the routine family stops' two clocks (M22), [family monotonic ms, budget clock ms] each.
+        self._measure_epoch=False
+        self._measure_clocks=None
 
     def _confirm_reachable(self,operation):
         """P54: the trusted parent's positive control for the donor and trusted-
@@ -1397,7 +1594,11 @@ class _ProbeFixturesCore:
         targets=self._confirm_reachable(operation)
         family=_ProbeFamilyOwner(self,operation,role,root,state,self.cleanup_budget)
         self.family_owners.append(family)
+        measuring=self._measure_epoch
         def child(port):
+            # Task 16b-1 (S2-R67 R1): a measure-mode epoch's child keeps its attempt's facts here and reports a failure's
+            # fixed kind with them; a gate child reports exactly as before.
+            measured={} if measuring else None
             try:
                 port.establish_views(launch.views); port.close_unaudited_fds(launch.fds)
                 # C10-55: still privileged and the init of the family's own PID namespace; nothing here is the attempt.
@@ -1416,18 +1617,21 @@ class _ProbeFixturesCore:
                 context=NativeProbeContext(port,self.authority,operation,c)
                 context.cleanup_budget=self.cleanup_budget
                 context.unix_targets=targets
+                context.measured=measured
                 data=json.dumps(attempt(context),separators=(',',':')).encode('ascii')
                 if len(data)>512: raise ProbeFailure('PROBE_RESULT_LIMIT')
                 if port.b.os.write(4,struct.pack(_FRAME_LENGTH,len(data))+data)!=len(data)+4: raise ProbeFailure('PROBE_RESULT_LIMIT')
                 if port.b.os.read(3,4)!=b'EXIT': raise ProbeFailure('PROBE_RELEASE_DENIED')
                 port.b.os._exit(0)
-            except RuntimeGateUnavailable:
+            except RuntimeGateUnavailable as error:
                 # Finite unavailable result, no raw exception or private data.
-                data=b'{"unavailable":"HELPER_SAMPLE_UNAVAILABLE"}'
+                data=(_measured_failure_frame('unavailable',error,measured) if measuring
+                      else b'{"unavailable":"HELPER_SAMPLE_UNAVAILABLE"}')
                 port.b.os.write(4,struct.pack(_FRAME_LENGTH,len(data))+data)
                 port.b.os._exit(78)
-            except ProbeFailure:
-                data=b'{"failed":"PROBE_OPERATION_FAILED"}'
+            except ProbeFailure as error:
+                data=(_measured_failure_frame('failed',error,measured) if measuring
+                      else b'{"failed":"PROBE_OPERATION_FAILED"}')
                 port.b.os.write(4,struct.pack(_FRAME_LENGTH,len(data))+data)
                 port.b.os._exit(78)
             except BaseException: port.b.os._exit(78)
@@ -1440,7 +1644,7 @@ class _ProbeFixturesCore:
             length=struct.unpack(_FRAME_LENGTH,self.kernel._read_exact(owned.result,4,2000))[0]
             if not 0<length<=512: raise ProbeFailure('PROBE_RESULT_LIMIT')
             result=_decode_child_result(self.kernel._read_exact(owned.result,length,2000),operation,
-                                        composition=self._epoch_started)
+                                        composition=self._epoch_started,measure=measuring)
             if operation.partition('.')[2]==_PARENT_OBSERVED: self._observe_waiting_family(launch,owned,family)
             self.kernel.b.os.write(owned.command,b'EXIT')
             family.receipt(self.kernel.wait_owned(owned,2000),('EXITED',))
@@ -1452,6 +1656,7 @@ class _ProbeFixturesCore:
             return result
         finally:
             if owned is not None:
+                clocks=self._clock_pair() if self._measure_clocks is not None else None
                 try:
                     # Routine family stop: fixed bounded step, never the shared end.
                     if self.cleanup_budget is None: family.stop_owned(PROBE_FAMILY_STOP_MS)
@@ -1459,6 +1664,22 @@ class _ProbeFixturesCore:
                 except BaseException as error:
                     if isinstance(error,ProbeCleanupFailure): raise
                     raise ProbeCleanupFailure(family) from error
+                if clocks is not None:
+                    # Task 16b-1 (M22, C10-46): the routine step on both clocks, the family's own (b.monotonic) and
+                    # the budget's; recorded only after a clean stop, never affecting it.
+                    after=self._clock_pair()
+                    if after is not None:
+                        self._measure_clocks.append([after[0]-clocks[0],after[1]-clocks[1]])
+
+    def _clock_pair(self):
+        """(the bindings' monotonic clock in ms, the cleanup budget's clock monotonic ms), or None if either cannot be
+        read (Task 16b-1, M22). Never raises."""
+        try:
+            family=int(self.kernel.b.monotonic()*1000)
+            budget=self.cleanup_budget.clock.sample()[1]
+        except Exception:
+            return None
+        return (family,budget) if type(budget) is int else None
 
 
 class NativeProbeFixtures(_ProbeFixturesCore):

@@ -326,6 +326,9 @@ final class SerialBootstrapPort: BootstrapProbePort, BootstrapLifecyclePort, Boo
     // host's own 60000 ms cleanup end starts earlier, at its terminal decision, so a guest that uses its whole bound
     // is judged UNCERTAIN (S7; S2-R41 M10; fail closed).
     static let guestStopCleanupMs = 60000
+    // Task 16b-1 (S2-R67 R8): the measurement record the guest's measurement composition runs before (measure.py
+    // _COMPOSED_FROM); its RECEIVER_REQUESTs come while the host waits for it.
+    static let measurementComposedFrom = "M06"
     // The bases a PROBE_RESULTS row may carry (confinement_probe BASES; bound by the SERIAL_FRAMES vectors). S2-D17's
     // NO_ROUTE joins only with the owner's Task 23 approval.
     static let probeResultBases:Set<String> = ["AARCH32_EXEC_UNAVAILABLE","HELPER_EXIT","KERNEL_CREDENTIAL_CHECK","KERNEL_ERRNO",
@@ -568,13 +571,27 @@ final class SerialBootstrapPort: BootstrapProbePort, BootstrapLifecyclePort, Boo
     // TERMINAL before then ends the phase early: it is kept, and the call returns nil. A record out of order or outside
     // the rule is RECORD_DENIED, and a missed END is MEASUREMENT_TIMEOUT; after either the phase reads nothing more. Only a
     // port opened in MEASURE mode reads here (a GATE port's call is PROTOCOL_DENIED), and that port never captures.
+    // Task 16b-1 (contract S7; S2-R67 R8): the guest's measurement composition runs between M05's record and M06's, so
+    // while EXPECTED is M06, and only then, a RECEIVER_REQUEST is answered at once by the gate's own responder (S1, S8),
+    // by END; port 4050's epoch then ends at M06's arrival, as the gate's does at its initial HANDOFF. A request at any
+    // other point is RECORD_DENIED; a forbidden delivery is RECEIVER_FORBIDDEN, as in the gate.
     func readMeasurement(_ expected:String?, until end:Int) throws -> MeasurementItem? {
         try ioLock.withLock {
             do {
                 guard initSent, mode == .measure, failure == nil, !terminalSeen, !stopSent else { throw SerialPortFailure.protocolDenied }
-                let next:(SerialRecordKind,SerialJSON,Data)
-                do { next = try readGuestRecord(until:end,accept:expected == nil ? [.terminal] : [.measurement,.terminal]) }
-                catch is Deadline { throw SerialPortFailure.measurementTimeout }
+                let composing = expected == Self.measurementComposedFrom
+                var next:(SerialRecordKind,SerialJSON,Data)
+                while true {
+                    do { next = try readGuestRecord(until:end,accept:expected == nil ? [.terminal]
+                                                    : composing ? [.measurement,.terminal,.receiverRequest] : [.measurement,.terminal]) }
+                    catch is Deadline { throw SerialPortFailure.measurementTimeout }
+                    guard next.0 == .receiverRequest else { break }
+                    guard let responder = stateLock.withLock({ self.responder }) else { throw SerialPortFailure.protocolDenied }
+                    let reply = try responder.reply(to:next.1)
+                    try writeRecord(.receiverReply,body:try reply.canonical(),until:end,limited:.measurementTimeout)
+                    guard receiver.healthy else { throw SerialPortFailure.receiverForbidden }
+                }
+                if composing { receiver.sealEpoch() }
                 if next.0 == .terminal {
                     let parsed:SerialTerminal
                     do { parsed = try SerialTerminal.parse(next.1) } catch { throw SerialPortFailure.recordDenied }

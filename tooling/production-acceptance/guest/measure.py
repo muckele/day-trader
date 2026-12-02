@@ -1,8 +1,9 @@
-"""The fixed measurement mode (Stage 2 Task 16a; contract S11; decision S2-D12 A; rulings S2-R3, S2-R59, S2-R60).
+"""The fixed measurement mode (Stage 2 Tasks 16a, 16b-1; contract S11; decision S2-D12 A; rulings S2-R3, S2-R59, S2-R60,
+S2-R66, S2-R67).
 
 bootstrap_entry.py dispatches here when INIT's mode is MEASURE, once the guest clock is set and the native ports are
-selected. The mode never composes: it holds no capability, no admission key and no path to a HANDOFF or a verdict, and
-a measurement record is never gate evidence. main(transport, ports) runs the fixed items M01..M28 in order (contract
+selected. The mode never builds the gate composition: it holds no capability, no admission key and no path to a HANDOFF
+or a verdict, and a measurement record is never gate evidence. main(transport, ports) runs the fixed items M01..M28 in order (contract
 Appendix A) and sends one MEASUREMENT record per item on the bootstrap's RecordTransport:
 
     {version:1, id, status, value}      status: OBSERVED, FAILED or UNAVAILABLE
@@ -12,9 +13,14 @@ Appendix A) and sends one MEASUREMENT record per item on the bootstrap's RecordT
   ppid or tid) of them, nested at most 4 deep. Each item reports integers, booleans, fixed literals and kinds derived
   from what it read, never the text itself, so no raw audit text, pid or non-literal path reaches a record.
 - An item that raises, or whose value breaks the rule, is FAILED with the value {kind[, errno]} (the failure's fixed
-  kind), and the next item runs. An item not measured here is UNAVAILABLE with a null value: M06-M15, M18, M20-M22 and
-  M25 until Task 16b's observation hooks, and the host's own items M24, M27 and M28, which the host replaces with its
-  observations (ruling S2-R60 Q6).
+  kind), and the next item runs. An item not measured here is UNAVAILABLE with a null value: M06-M11 and M25 until Task
+  16b-2's event-owner hook, and the host's own items M24, M27 and M28, which the host replaces with its observations
+  (ruling S2-R60 Q6).
+- Task 16b-1 (rulings S2-R60 Q1, Q2, S2-R66, S2-R67): between M05's record and M06's, main builds topology's sealed
+  measurement composition through the bootstrap's COMPOSITION port, under the seal it minted (topology.measure_seal),
+  runs it once and holds what it recorded; the composition has stopped before M06 is sent (R8). M12-M15, M18, M21 and
+  M22 report from that record; M20 asks the native device source (DEVICES) under the seal, after the stop. An item whose
+  acquisition never ran is FAILED with the kind that ended the run (after an early probe-epoch end, the epoch's: R3).
 - Task 16a's items read /proc through the bootstrap port (LinuxBootstrapCalls.read_file: O_RDONLY, O_CLOEXEC,
   O_NOFOLLOW, bounded) and take two short native steps through the measurement port (LinuxMeasureCalls). Each procfs
   text format is an R13 format, cited where it is parsed to the linux-6.8 archive lines the independent transcription
@@ -65,7 +71,10 @@ _DECIMAL = re.compile('0|[1-9][0-9]{0,19}')
 _CAPABILITY_HEX = re.compile('[0-9a-f]{16,}')
 _DEVICE = re.compile('(0|[1-9][0-9]{0,9}):(0|[1-9][0-9]{0,9})')
 _FIELD_NAME = re.compile('([a-z_]+):')
-_SEAL_TOKEN = object()
+# A failure's own code (topology's, confinement's or the probe module's): upper case, with a character outside [A-F0-9],
+# so no hex value can pass as one (bootstrap_entry's _CODE rule).
+_CODE = re.compile('(?=[A-Z0-9_]*[G-Z_])[A-Z][A-Z0-9_]{0,63}')
+_COMPOSED_FROM = 'M06'
 
 
 class MeasureError(Exception):
@@ -75,38 +84,31 @@ class MeasureError(Exception):
         self.code = code
 
 
-class MeasureSeal:
-    """The measurement mode's seal (ruling S2-R3): it holds nothing, so no admission key, capability or HANDOFF path can
-    ride on it. Only main mints one, for its run, and hands it to each item; Task 16b's observation hooks in the owning
-    modules (the measurement composition, the event owner, the role set, the probe epoch) require it (ruling S2-R60 Q1)."""
-    __slots__ = ()
-
-    def __init__(self, token):
-        if token is not _SEAL_TOKEN:
-            raise MeasureError('MEASURE_DENIED')
-
-
 @dataclass(frozen=True)
 class MeasurePorts:
     """What the bootstrap hands the measurement (contract S11): FRAMES, its own serial records module (the transport's);
     its own port CALLS (read_file); the measurement port PROBE (LinuxMeasureCalls natively); TOPOLOGY, topology's own
     module instance (its confinement module and its /proc parsers); the guest wall clock before INIT set it (scan X16);
-    and the build epoch.
+    the build epoch; and (Task 16b-1) COMPOSITION, the bootstrap's builder of topology's measurement composition from a
+    MeasureSeal, and DEVICES, its native device source. Without COMPOSITION or DEVICES those items are FAILED.
 
     The guard here is a type check only: it refuses a bytes-like value in place of a port and a clock value that is not
     a plain integer. It does not prove that no port object carries a key. That the mode holds no capability or admission
-    key rests on the bootstrap dropping INIT's capability before anything else, and on this module naming no key
-    derivation, composition or admission call (abi_coverage_test MEASURE_FORBIDDEN_CALLS)."""
+    key rests on the bootstrap dropping INIT's capability before anything else, on the measurement composition holding
+    none (it mints its own measurement-only PROXY key), and on this module naming no key derivation, gate composition or
+    admission call (abi_coverage_test MEASURE_FORBIDDEN_CALLS)."""
     frames: object
     calls: object
     probe: object
     topology: object
     preset_wall_ms: int
     build_epoch_ms: int
+    composition: object = None
+    devices: object = None
 
     def __post_init__(self):
         if (any(isinstance(value, (bytes, bytearray, memoryview))
-                for value in (self.frames, self.calls, self.probe, self.topology))
+                for value in (self.frames, self.calls, self.probe, self.topology, self.composition, self.devices))
                 or any(type(value) is not int or not -_SAFE_INTEGER <= value <= _SAFE_INTEGER
                        for value in (self.preset_wall_ms, self.build_epoch_ms))):
             raise MeasureError('MEASURE_DENIED')
@@ -376,9 +378,129 @@ def _m26(ports, seal):
             'configBytes': len(text), 'configSHA256': hashlib.sha256(text).hexdigest()}
 
 
-# Task 16a's items; every other id is UNAVAILABLE here (Task 16b's items and the host's M24, M27, M28).
+def _m20(ports, seal):
+    """M20 (T10-14; S2-R24; Task 6 `ro`): the guest device set as the native device source reads it under the seal,
+    after the composition stopped: the network device names, each virtio device with its driver and its transport's
+    driver ('bus:driver'), the virtio_blk disk count and its 'ro' value, and the HOST_DEVICES labels the source's own
+    check gives (null when the set is not the pinned one). Names are kernel tokens, never paths."""
+    if ports.devices is None:
+        raise MeasureError('DEVICES_UNAVAILABLE')
+    observed = ports.devices.measure(seal)
+    def driver(link):
+        return None if link is None else _token(':'.join(link))
+    return {'netdevs': [_token(name) for name in observed['netdevs']],
+            'devices': [{'device': _token(row['device']), 'driver': driver(row['driver']),
+                         'transport': driver(row['transport'])} for row in observed['devices']],
+            'disks': observed['disks'], 'ro': observed['ro'],
+            'labels': None if observed['labels'] is None else [_token(label) for label in observed['labels']]}
+
+
+# --- the composition's items (Task 16b-1; S2-R67 R3, R7, R8) ------------------------------------------------------
+def _compose(ports, seal):
+    """The sealed measurement composition, built through the bootstrap's port and run once: (its record, None), or
+    (None, the failure's kind) when it could not be built or run. Never raises."""
+    if ports.composition is None:
+        return None, 'COMPOSITION_UNAVAILABLE'
+    try:
+        return ports.composition(seal).run(), None
+    except Exception as error:
+        code = error.args[0] if len(error.args) == 1 else None
+        return None, code if type(code) is str and _CODE.fullmatch(code) is not None else _failure(error)['kind']
+
+
+def _composed(composed, step):
+    """The composition's record when its STEP acquisition was taken (any STEP for None); else MeasureError with the kind
+    that ended the run first (S2-R67 R3: after an early probe-epoch end, the epoch's)."""
+    record, kind = composed
+    if record is None:
+        raise MeasureError(kind)
+    if step is not None and step not in [row[0] for row in record['acquisitions']]:
+        raise MeasureError(record['ended'] or 'COMPOSITION_UNAVAILABLE')
+    return record
+
+
+def _optional_token(text):
+    return None if text is None else _token(text)
+
+
+def _m12(composed):
+    """M12 (C10-03; S2-D11): each role's descriptors above FD4 at WAITING, as the role hook recorded them without
+    enforcing the Node profile: [fd, link class, flags] rows, compared across boots."""
+    waiting = _composed(composed, 'roles')['waiting'] or {}
+    return {'roles': {role: [[row[0], _token(row[1]), row[2]] for row in rows] for role, rows in waiting.items()}}
+
+
+def _m13(composed):
+    """M13 (C10-45; Task 12b C1): each role spawn's ready-frame and WAITING times from the fork, its outcome (WAITING or
+    the failure's kind) and, when its child ended by itself, that child's own exit code (negative for a signal)."""
+    record = _composed(composed, 'roles')
+    return {'spawns': [{'role': _token(row['role']), 'readyMs': row['readyMs'], 'waitingMs': row['waitingMs'],
+                        'outcome': _optional_token(row['outcome']), 'exitCode': row['exitCode']}
+                       for row in record['spawns'] if row['phase'] == 'ROLES']}
+
+
+def _epoch_of(composed):
+    record = _composed(composed, 'probe')
+    if record['epoch'] is None:
+        raise MeasureError(record['ended'] or 'PROBE_EPOCH_DENIED')
+    return record['epoch']
+
+
+def _m14(composed):
+    """M14 (C10-08, C10-49..53; S2-D17; X36; Task 9 M4): the 94 operations in order, each its status (OBSERVED, FAILED
+    or NOT_RUN after an early end), fixed kind, denial and basis, errno, the sample or fork path's exit, the TSYNC case's
+    branch and step, the receiver delta and whether the gate's row checks accept it; and the early end's kind."""
+    epoch = _epoch_of(composed)
+    rows = [{key: (_optional_token(value) if type(value) is str else value) for key, value in row.items()}
+            for row in epoch.rows]
+    return {'ended': _optional_token(epoch.ended), 'rows': rows}
+
+
+def _m15(composed):
+    """M15 (Review Focus 3; Task 3 m6; S2-R67 R7): the measurement composition's own acquisition durations ([name,
+    status, ms, kind]), the epoch's and each operation's duration, and each spawn's re-hash of the seven programs. These
+    are measurement-composition times, never a gate begin() receipt."""
+    record = _composed(composed, None)
+    epoch = record['epoch']
+    return {'acquisitions': [[row[0], row[1], row[2], _optional_token(row[3])] for row in record['acquisitions']],
+            'epochMs': None if epoch is None else epoch.epoch_ms,
+            'operationMs': [] if epoch is None else [row['ms'] for row in epoch.rows],
+            'rehashMs': [row['rehashMs'] for row in record['spawns']]}
+
+
+def _m18(composed):
+    """M18 (C10-59; S2-R60 Q2): the PROXY child's READY latency (or the READY failure's kind), its authenticated stop and
+    TERMINAL latency, and its own exit code when it ended by itself and was reaped. Measured under the measurement-only
+    key: never evidence of the gate's key path."""
+    record = _composed(composed, 'proxy')
+    proxy = record['proxy']
+    codes = [row['exitCode'] for row in record['spawns'] if row['phase'] == 'ROLES' and row['role'] == 'PROXY']
+    return {'ready': proxy['ready'], 'readyMs': proxy['readyMs'], 'readyKind': _optional_token(proxy['readyKind']),
+            'stop': _optional_token(proxy['stop']), 'terminalMs': proxy['terminalMs'],
+            'exitCode': codes[-1] if codes else None}
+
+
+def _m21(composed):
+    """M21 (C10-04): the forks the bootstrap made while its own threads were alive: each spawn's live thread count at
+    its fork, how many forks had another thread alive, and the most."""
+    threads = [row['threads'] for row in _composed(composed, None)['spawns'] if row['threads'] is not None]
+    return {'forks': len(threads), 'threaded': len([count for count in threads if count > 1]),
+            'maxThreads': max(threads, default=None), 'threads': threads}
+
+
+def _m22(composed):
+    """M22 (C10-46): each clean routine family stop on both clocks, [family monotonic ms, budget clock ms], and the
+    largest difference between them."""
+    clocks = [list(pair) for pair in _epoch_of(composed).clocks]
+    return {'steps': len(clocks), 'clocks': clocks,
+            'maxDeltaMs': max((abs(family - budget) for family, budget in clocks), default=None)}
+
+
+# Task 16a's items, and M20 (Task 16b-1); every other id is UNAVAILABLE here (Task 16b-2's and the host's M24, M27, M28).
 _ITEMS = {'M01': _m01, 'M02': _m02, 'M03': _m03, 'M04': _m04, 'M05': _m05, 'M16': _m16, 'M17': _m17, 'M19': _m19,
-          'M23': _m23, 'M26': _m26}
+          'M20': _m20, 'M23': _m23, 'M26': _m26}
+# Task 16b-1's items from the measurement composition's record.
+_COMPOSED_ITEMS = {'M12': _m12, 'M13': _m13, 'M14': _m14, 'M15': _m15, 'M18': _m18, 'M21': _m21, 'M22': _m22}
 
 
 def _observe(item, ports, seal):
@@ -394,14 +516,21 @@ def _observe(item, ports, seal):
 
 def main(transport, ports):
     """The measurement run: M01..M28 in order, one MEASUREMENT record each; returns 0 once all 28 are sent. A transport
-    failure ends it (its code becomes the bootstrap's TERMINAL code)."""
+    failure ends it (its code becomes the bootstrap's TERMINAL code). The seal is topology's (measure_seal), minted here
+    once per run; the measurement composition runs, and has stopped, between M05's record and M06's (S2-R67 R8)."""
     frames = ports.frames if type(ports) is MeasurePorts else None
     if frames is None or type(transport) is not frames.RecordTransport:
         raise MeasureError('MEASURE_DENIED')
-    seal = MeasureSeal(_SEAL_TOKEN)
+    seal = ports.topology.measure_seal()
+    composed = None
     for item_id in _ITEM_IDS:
+        if item_id == _COMPOSED_FROM:
+            composed = _compose(ports, seal)
         item = _ITEMS.get(item_id)
-        status, value = ('UNAVAILABLE', None) if item is None else _observe(item, ports, seal)
+        if item_id in _COMPOSED_ITEMS:
+            status, value = _observe(lambda ports, seal, item=_COMPOSED_ITEMS[item_id]: item(composed), ports, seal)
+        else:
+            status, value = ('UNAVAILABLE', None) if item is None else _observe(item, ports, seal)
         body = frames.canonical({'id': item_id, 'status': status, 'value': value, 'version': _PROTOCOL_VERSION})
         if len(body) > frames.RECORD_LIMIT:
             body = frames.canonical({'id': item_id, 'status': 'FAILED', 'value': {'kind': 'RECORD_LIMIT'},

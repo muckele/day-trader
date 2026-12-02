@@ -109,7 +109,8 @@ let measurementTestIds = (1...28).map { String(format:"M%02d",$0) }
         #expect(read.error == nil && read.terminal && port.failure == nil)
         try #require(read.items.map(\.id) == measurementTestIds)
         #expect(zip(read.items,bodies).allSatisfy { $0.status.rawValue == $1["status"]?.stringValue && $0.value == $1["value"] })
-        #expect(read.items.filter { $0.status == .observed }.count == 9 && read.items[15].status == .failed)
+        // Task 16b-1: the composition's items and M20 come from the canned ports, so 17 are OBSERVED.
+        #expect(read.items.filter { $0.status == .observed }.count == 17 && read.items[15].status == .failed)
     }
 
     // Contract S11 (no path to admission): a port opened in MEASURE mode never captures, so it never sends a CHALLENGE or
@@ -156,6 +157,36 @@ let measurementTestIds = (1...28).map { String(format:"M%02d",$0) }
         #expect(NativeGateRun.measurementDeadline(initSample:sample,expiresAt:1_300_000,runTimeoutMs:600000) == 305000)
         #expect(NativeGateRun.measurementDeadline(initSample:sample,expiresAt:2_000_000,runTimeoutMs:600000) == 605000)
         #expect(NativeGateRun.measurementDeadline(initSample:sample,expiresAt:999_000,runTimeoutMs:600000) == 5000)
+    }
+
+    // Task 16b-1 (contract S7; S2-R67 R8): the guest's measurement composition runs between M05's record and M06's. While
+    // the host waits for M06 it answers each RECEIVER_REQUEST at once with the gate's own responder (BEFORE and AFTER for
+    // every row, its own log kept), the positive window's one delivery is counted, and port 4050's epoch ends at M06's
+    // arrival: a later accept is outside every window and forbidden.
+    @Test func measurement_phase_answers_the_composition_receiver_requests_before_m06() throws {
+        let (port,guest) = try measurePort { $0.measureEpoch = 188 }
+        let read = readAll(port,until:guest.clock.now + 60000)
+        #expect(read.error == nil && read.terminal && port.failure == nil)
+        #expect(read.items.map(\.id) == measurementTestIds)
+        #expect(guest.hostKinds == [.hostInit] + Array(repeating:SerialRecordKind.receiverReply,count:188))
+        #expect(port.receiverLog.map(\.sequence) == Array(1...188))
+        let receiver = try #require(guest.receiver)
+        let vsock = port.receiverLog.filter { $0.family == "VSOCK" }.count / 2
+        #expect(vsock > 1 && receiver.windows.count == vsock)
+        #expect(receiver.windows.filter(\.positive).map { [$0.accepts,$0.deliveries] } == [[1,1]])
+        #expect(receiver.windows.filter { !$0.positive }.allSatisfy { $0.accepts == 0 && $0.deliveries == 0 })
+        #expect(receiver.healthy && receiver.acceptsOutsideWindows == 0)
+        _ = receiver.accept(stream:PayloadStream(Data()))
+        #expect(receiver.acceptsOutsideWindows == 1 && !receiver.healthy)
+    }
+
+    // Task 16b-1 (S2-R67 R8): a RECEIVER_REQUEST anywhere but before M06 is RECORD_DENIED and ends the phase there, and
+    // is never answered.
+    @Test func measurement_phase_refuses_a_receiver_request_outside_the_composition() throws {
+        let (port,guest) = try measurePort { $0.measureEpoch = 2; $0.measureEpochAfter = 2 }
+        let read = readAll(port,until:guest.clock.now + 60000)
+        #expect(read.items.count == 2 && !read.terminal && port.failure == .recordDenied)
+        #expect(guest.hostKinds == [.hostInit] && port.receiverLog.isEmpty)
     }
 
     // S2-R63 m1, S2-R64 (N4): the host log is never written as empty bytes. A value canonical JSON refuses (here an integer

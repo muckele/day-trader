@@ -23,9 +23,11 @@ main(argv) runs, in order (contract S7):
      PROBE_RESULTS, scan X15); each later CHALLENGE runs host_current and sends a fresh HANDOFF; STOP stops the
      composition (the event owner's fenced stop, then the roles) and sends TERMINAL. An event owner that latches a
      terminal code while the bootstrap waits sends TERMINAL with that code at once, after the bounded stop;
-  6. MEASURE (Task 16a; contract S11): no composition, no capability and no admission key; measure.main runs the fixed
-     items M01..M28 over this bootstrap's port, the measurement port and topology's own modules, one MEASUREMENT record
-     each, then TERMINAL with the code MEASURED (scan X16, X30; rulings S2-R59, S2-R60);
+  6. MEASURE (Tasks 16a, 16b-1; contract S11): no gate composition, no capability and no admission key; measure.main
+     runs the fixed items M01..M28 over this bootstrap's port, the measurement port and topology's own modules, one
+     MEASUREMENT record each, then TERMINAL with the code MEASURED (scan X16, X30; rulings S2-R59, S2-R60). Between M05
+     and M06 it runs topology's sealed measurement composition over these native ports, with the proxy policy built for
+     the measurement-only key topology mints (S2-R60 Q1, Q2; S2-R67);
   7. PID 1 (ruling Q10): at the admission and at each current check, the children of PID 1's tasks must be exactly
      the owned helpers, else ORPHAN_REPARENTED.
 TERMINAL is {version:1, code, generation, lostCount, cleanupStatus, currentChecks}: code is the event owner's latched
@@ -255,18 +257,15 @@ def _proxy_handoff(uid):
 
 
 def _latched(composition):
-    """The event owner's latched code (None before install or while healthy; STOPPED after a clean stop)."""
-    owner = getattr(composition, '_event_owner', None)
-    if owner is None:
-        return None
-    with owner._lock:
-        code = owner._terminal
-    return code if type(code) is str else None
+    """The event owner's latched code (None before compose, before install or while healthy; STOPPED after a clean
+    stop), through the composition's read-only accessor (S2-R38 m1)."""
+    return None if composition is None else composition.latched_code()
 
 
 def _owned_helpers(kernel):
-    """The pids this PID 1 owns as direct children: each live owned helper of the kernel port."""
-    return frozenset(state['outer'] for state in kernel._owned.values() if state.get('terminal') is None)
+    """The pids this PID 1 owns as direct children: each live owned helper of the kernel port (its read-only
+    accessor, S2-R38 m1)."""
+    return kernel.owned_helpers()
 
 
 class Bootstrap:
@@ -422,19 +421,24 @@ class Bootstrap:
         self.ports = (kernel, events, observation, devices, observations, authority, fixtures)
         return _Ports(config, events, observation, devices, observations, authority, fixtures)
 
-    def _compose(self, init, kernel, ports):
-        """GATE only: the proxy policy, the topology authority (it holds the capability) and the inert composition."""
+    def _proxy_policy(self, init, vsock_key):
+        """The PROXY child's NativeAdmissionPolicy for INIT under VSOCK_KEY: the GATE's key is derived from INIT's
+        capability (_compose), MEASURE's is topology's measurement-only key (S2-R60 Q2, S2-R67 R4)."""
         t, c, binding, proxy = self.topology, self.confinement_module, init.binding, init.proxy
         origins = tuple((name, proxy['origins'][name]) for name in _ORIGIN_NAMES)
-        run = t._PROXY.RunBinding(binding.runId, c.derive_channel_key(init.capability, 'vsock-stream'),
-                                  binding.expiresAtMs, proxy['firstSequence'], binding.manifestDigest,
-                                  binding.configIdentity, origins)
+        run = t._PROXY.RunBinding(binding.runId, vsock_key, binding.expiresAtMs, proxy['firstSequence'],
+                                  binding.manifestDigest, binding.configIdentity, origins)
         # Task 12b (R-12b-4): the proxy runtime identity is the proxy program's S2-D20 pin, which pin_programs has
         # enforced against the installed file; the native PROXY child compares it with its own program digest.
-        policy = t._PROXY.qualify_native_admission(
+        return t._PROXY.qualify_native_admission(
             run, {name: url[len(_ORIGIN_SCHEME):] for name, url in origins}, proxy['aggregateBytes'],
             proxy['idleTimeoutMs'], proxy['runTimeoutMs'], runtime_identity=init.pins[c.ARGV['PROXY'][1]],
             role_policy_identity=binding.rolePolicyDigest, handoff_validator=_proxy_handoff(c.UIDS['PROXY']))
+
+    def _compose(self, init, kernel, ports):
+        """GATE only: the proxy policy, the topology authority (it holds the capability) and the inert composition."""
+        t, c, binding = self.topology, self.confinement_module, init.binding
+        policy = self._proxy_policy(init, c.derive_channel_key(init.capability, 'vsock-stream'))
         launches = tuple(c.prepare_role(role, c.RoleConfig(ports.config, c.role_fds(role, binding.runId)))
                          for role in c.UIDS)
         expected = t.qualify_topology_authority(
@@ -461,7 +465,9 @@ class Bootstrap:
         latched = _latched(self.composition)
         if latched is not None and latched != 'STOPPED':
             return latched
-        return 'TOPOLOGY_FAILED' if getattr(self.composition, '_terminal', False) is True else None
+        # S2-R38 m1: a composition that turned terminal with no latched owner code (or a STOPPED one) ends the wait
+        # TOPOLOGY_FAILED.
+        return 'TOPOLOGY_FAILED' if self.composition is not None and self.composition.terminal else None
 
     def _next_host_record(self, watch):
         """The next host record within _HOST_RECORD_WAIT_MS; while WATCH, a latched terminal ends the wait at once."""
@@ -504,8 +510,7 @@ class Bootstrap:
         6-tuples (operation, attempted, denied, receiverDelta, basis, receiverBasis). The receiver fields are the
         host's own (Task 13/15)."""
         catalogue = [operation for case in self.probes.PROBES.values() for operation in case.operations]
-        epoch = self.composition._probe_epoch
-        rows = [dict(zip(_EPOCH_ROW, row)) for _, case_rows in epoch.cases for row in case_rows
+        rows = [dict(zip(_EPOCH_ROW, row)) for _, case_rows in self.composition.probe_epoch_cases() for row in case_rows
                 if type(row) is tuple and len(row) == len(_EPOCH_ROW)]
         _require([row['operation'] for row in rows] == catalogue
                  and all(type(row['denied']) is bool and type(row['basis']) is str for row in rows),
@@ -534,14 +539,23 @@ class Bootstrap:
             self.current_checks += 1
 
     # --- MEASURE ----------------------------------------------------------------------------------------------------
-    def _measure(self):
+    def _measure(self, init, ports):
         """MEASURE (contract S11; rulings S2-R59, S2-R60, S2-R63 m5): the fixed items over this bootstrap's serial records
         module, its port, the measurement port and topology's own module instance, with the wall clock read before it
         was set (M01). measure.py is loaded here only, so a GATE run never imports it. Nothing here holds the capability
-        (INIT's was dropped) or composes, so no HANDOFF can be sent; TERMINAL follows with MEASURED."""
-        m = _load('_acceptance_bootstrap_measure', _MEASURE)
-        m.main(self.transport, m.MeasurePorts(frames, self.calls, m.LinuxMeasureCalls(self.calls), self.topology,
-                                              self.preset_wall_ms, self.build_epoch_ms))
+        (INIT's was dropped) or builds the gate composition, so no HANDOFF can be sent; TERMINAL follows with MEASURED.
+
+        Task 16b-1 (S2-R60 Q1, Q2; S2-R67): COMPOSE builds topology's sealed measurement composition, under the seal
+        measure.main mints, over this bootstrap's own native ports (the role config, the probe fixtures and their
+        serial receiver channel) and the proxy policy for the measurement-only key topology mints; DEVICES is the
+        native device source, for M20's accessor."""
+        m, t = _load('_acceptance_bootstrap_measure', _MEASURE), self.topology
+        def compose(seal):
+            return t.MeasurementComposition(
+                seal, binding=init.binding, role_config=ports.config, fixtures=ports.fixtures, proxy_entry=_proxy_entry,
+                proxy_policy=lambda key: self._proxy_policy(init, key), cleanup_budget=t.CleanupBudget(self.clock))
+        m.main(self.transport, m.MeasurePorts(frames, self.calls, m.LinuxMeasureCalls(self.calls), t,
+                                              self.preset_wall_ms, self.build_epoch_ms, compose, ports.devices))
         return 'MEASURED'
 
     # --- the run -------------------------------------------------------------------------------------------------
@@ -556,7 +570,7 @@ class Bootstrap:
         self.kernel = self._native_kernel(init)
         ports = self._select_ports(init, self.kernel)
         if init.mode == 'MEASURE':
-            return self._measure()
+            return self._measure(init, ports)
         return self._gate(self._compose(init, self.kernel, ports))
 
     def _final_code(self, outcome):

@@ -663,6 +663,53 @@ class BootstrapEntryTests(unittest.TestCase):
         self.assertEqual(drift_run.calls.order[-1], 'write:TERMINAL')
         self.assertNotIn(frames.STOP, [kind for kind, _ in host.records])
 
+    def test_terminal_composition_with_no_latched_code_ends_the_wait_topology_failed(self):
+        """S2-R38 m1: a composition that turns terminal while the bootstrap waits, its event owner having latched
+        nothing, ends the wait at once with TOPOLOGY_FAILED (read through the composition's public terminal accessor);
+        the stop that follows still runs."""
+        holder, turned = {}, {}
+        def after_build(h, composition):
+            holder['composition'] = composition
+        def on_idle():
+            composition = holder['composition']
+            if len(host.handoffs) == 3 and not turned:
+                with composition._lock:
+                    composition._terminal = True
+                turned['mono'] = host.calls.clock.mono
+                turned['latched'] = composition.latched_code()
+            return ()
+        host = Host(on_handoff=lambda n: 'silent' if n == 3 else None, on_idle=on_idle)
+        run = self.gate_run(host, after_build=after_build)
+        self.assertIsNone(turned['latched'])
+        self.assertEqual(run.terminal['code'], 'TOPOLOGY_FAILED')
+        self.assertEqual(run.terminal['currentChecks'], 2)
+        self.assertLessEqual(dict(run.calls.written_at)['TERMINAL'] - turned['mono'], frames.POLL_SLICE_MS)
+        self.assertNotIn(frames.STOP, [kind for kind, _ in host.records])
+
+    def test_bootstrap_reads_the_composition_and_kernel_through_public_accessors(self):
+        """S2-R38 m1: the bootstrap reads the owner's latched code, the composition's terminal state, the probe epoch's
+        cases and the kernel's owned helpers only through their read-only accessors: no private attribute of the
+        composition, owner or kernel, and no getattr default. The accessors answer what the private state holds."""
+        tree = ast.parse((ROOT / 'guest/bootstrap_entry.py').read_text())
+        private = {'_event_owner', '_terminal', '_probe_epoch', '_owned', '_lock'}
+        self.assertEqual([ast.unparse(node) for node in ast.walk(tree)
+                          if isinstance(node, ast.Attribute) and node.attr in private], [])
+        self.assertEqual([ast.unparse(node) for node in ast.walk(tree)
+                          if isinstance(node, ast.Call) and getattr(node.func, 'id', None) == 'getattr'
+                          and len(node.args) == 3 and isinstance(node.args[1], ast.Constant)
+                          and node.args[1].value in private], [])
+        run = self.gate_run()
+        composition, kernel = run.composition, run.h.role_kernel
+        self.assertEqual((composition.latched_code(), composition.terminal), ('STOPPED', True))
+        self.assertIs(composition.probe_epoch_cases(), composition._probe_epoch.cases)
+        self.assertEqual(kernel.owned_helpers(), frozenset(state['outer'] for state in kernel._owned.values()
+                                                           if state.get('terminal') is None))
+        self.assertIsNone(e._latched(None))
+        fresh = self.harness()[1]
+        self.assertEqual((fresh.latched_code(), fresh.terminal), (None, False))
+        with self.assertRaisesRegex(HT.TopologyError, '^TOPOLOGY_FAILED$'):
+            fresh.probe_epoch_cases()
+
     def test_terminal_code_from_latched_owner_not_stop_status(self):
         """Task 4 carry M3: a failed final fence returns status STOPPED with generation 2; TERMINAL's code is the
         owner's latched code, while cleanupStatus still follows the composition's stop."""

@@ -304,9 +304,10 @@ final class NativeMeasureRechecks: @unchecked Sendable {
     }
     // The points for the log (S2-R64): once the sequence has ended or its budget has passed, whichever is first. The join
     // then closes, so a point still running is logged FAILED RECHECK_UNFINISHED (no time; vmRunning as of now) and no
-    // further point starts or is kept.
-    func join() -> [MeasurementHostLog.Result] {
-        _ = done.wait(timeout:deadline)
+    // further point starts or is kept. Task 16b-1 (S2-R65 N6): after a cancellation the join closes at once, without
+    // waiting out the budget; a point still running is then logged RECHECK_UNFINISHED the same way.
+    func join(cancelled:Bool = false) -> [MeasurementHostLog.Result] {
+        _ = done.wait(timeout:cancelled ? .now() : deadline)
         return lock.withLock {
             closed = true
             guard let running else { return results }
@@ -359,7 +360,7 @@ extension NativeGateRun {
         } catch let failure { error = failure; errorBeforeCancel = !cancellation.cancelled }
         let guestStop = unsupervised(parts,error:error).guestStop
         let inertUnread = parts.finish()
-        let results = rechecks?.join() ?? []
+        let results = rechecks?.join(cancelled:cancellation.cancelled) ?? []
         let port = parts.port, terminal = port?.terminal
         // S2-R56 m3, tightened by Task 16a (adopted by S2-R61): a code unless the measurement completed (all 28 records, then
         // a MEASURED TERMINAL, with no failure): the run's own code first; else a guest TERMINAL's other code; else
@@ -373,7 +374,7 @@ extension NativeGateRun {
         var host:[String:MeasurementItem] = [:]
         host["M24"] = try? MeasurementItem.host("M24",status:port == nil ? .unavailable:.observed,
                                                 value:port.map { .record(["strayBytes":.integer($0.strayBytes)]) } ?? .null)
-        host["M27"] = try? MeasurementItem.unavailable("M27")
+        host["M27"] = try? m27(parts)
         host["M28"] = try? m28(parts,port:port,stop:stop)
         return NativeMeasureRun(items:port?.measurements ?? [],host:host,composeMs:composeMs,rechecks:results,terminal:terminal,
                                 failure:failure,stopReason:stop,inertUnread:inertUnread)
@@ -386,6 +387,20 @@ extension NativeGateRun {
         case (true,.hostStopped): return "HOST_STOPPED"
         case (true,.hostStopFailed): return "HOST_STOP_FAILED"
         }
+    }
+    // M27 (S2-D9; Task 16b-1): port 4050's accepts per window, from the run's own receiver: each closed window in close
+    // order {positive, accepts, deliveries}, and the receiver's totals and health. UNAVAILABLE when the VM never started
+    // (no listener ran).
+    private static func m27(_ parts:NativeRunParts) throws -> MeasurementItem {
+        guard parts.started else { return try MeasurementItem.unavailable("M27") }
+        let receiver = parts.receiver
+        let windows = receiver.windows.map { window -> SerialJSON in
+            .record(["positive":.bool(window.positive),"accepts":.integer(window.accepts),"deliveries":.integer(window.deliveries)])
+        }
+        return try MeasurementItem.host("M27",status:.observed,value:.record([
+            "windows":.array(windows),"acceptsTotal":.integer(receiver.acceptsTotal),
+            "acceptsOutsideWindows":.integer(receiver.acceptsOutsideWindows),
+            "positiveAccepts":.integer(receiver.positiveAccepts),"healthy":.bool(receiver.healthy)]))
     }
     // M28 (S2-D10; S2-R60 Q4): whether the VM started, its start latency, READY's arrival after the start, the lag of INIT's
     // hostWallMs behind INIT's write (host monotonic, from the sample hostWallMs came from), and how the VM stopped (STOP).

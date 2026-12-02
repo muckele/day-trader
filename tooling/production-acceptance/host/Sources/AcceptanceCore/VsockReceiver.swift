@@ -37,6 +37,10 @@ struct ReceiverWindow: Equatable, Hashable, Sendable {
     }
 }
 
+// Stage 2 Task 16b-1 (measurement M27; S2-D9): one closed window's counts, in close order: whether it was the positive
+// window, every accept made while it was open (attributed or forbidden), and the matching deliveries counted at close.
+struct ReceiverWindowCount: Equatable, Sendable { let positive:Bool, accepts:Int, deliveries:Int }
+
 // One accept as attributed at the instant it was accepted: the positive window it belongs to, or none (then it was
 // already counted as forbidden and its stream closed). Only its own receiver's read(_:) consumes it, once (N2).
 final class ReceiverAttribution: @unchecked Sendable {
@@ -64,7 +68,11 @@ final class Port4050Receiver: @unchecked Sendable {
     // The open window's attributions not yet taken by a reader (N2).
     private var unread:[ObjectIdentifier:ReceiverAttribution] = [:]
     private var _onForbidden:(@Sendable () -> Void)?
+    // Task 16b-1 (M27): the accepts made while the open window was open, and every closed window's counts.
+    private var windowAccepts = 0, _windows:[ReceiverWindowCount] = []
 
+    // M27 (Task 16b-1): each closed window's counts, in close order; read-only, never part of a gate decision.
+    var windows:[ReceiverWindowCount] { condition.withLock { _windows } }
     var acceptsTotal:Int { condition.withLock { _acceptsTotal } }
     var positiveAccepts:Int { condition.withLock { _positiveAccepts } }
     var acceptsOutsideWindows:Int { condition.withLock { _acceptsOutsideWindows } }
@@ -78,7 +86,7 @@ final class Port4050Receiver: @unchecked Sendable {
     func open(window next:ReceiverWindow) throws {
         try condition.withLock {
             guard window == nil, !sealed, !forbidden else { throw VMFailure.terminal }
-            window = next; windowMatches = 0
+            window = next; windowMatches = 0; windowAccepts = 0
         }
     }
     // The count of accepts in WINDOW whose payload was exactly "BC1" plus its nonce.
@@ -101,7 +109,8 @@ final class Port4050Receiver: @unchecked Sendable {
                 for attribution in abandoned { attribution.consumed = true; inFlight -= 1 }
             }
             let count = UInt8(min(windowMatches,Int(UInt8.max)))
-            window = nil; windowMatches = 0
+            _windows.append(ReceiverWindowCount(positive:closing.positive,accepts:windowAccepts,deliveries:Int(count)))
+            window = nil; windowMatches = 0; windowAccepts = 0
             return (count,newly,abandoned)
         }
         abandoned.forEach { $0.stream.close() }
@@ -116,6 +125,7 @@ final class Port4050Receiver: @unchecked Sendable {
     func accept(stream:any ReceiverStream) -> ReceiverAttribution {
         let attribution = condition.withLock { () -> ReceiverAttribution in
             _acceptsTotal += 1
+            if window != nil { windowAccepts += 1 }
             guard let current = window, current.positive, !sealed else {
                 _acceptsOutsideWindows += 1
                 let refused = ReceiverAttribution(stream:stream,window:nil,owner:self)

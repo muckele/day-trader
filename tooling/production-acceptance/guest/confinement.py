@@ -67,6 +67,34 @@ def _deadline(value):
     if type(value) is not int or not 0 < value <= 1200000: _fail('EXIT_DENIED')
 
 
+# --- the measurement mode's seal (Stage 2 Task 16b-1; contract S11; rulings S2-R3, S2-R60 Q1, S2-R67) -------------
+_MEASURE_SEAL_TOKEN = object()
+
+
+class MeasureSeal:
+    """The measurement mode's seal (S2-R3). It holds nothing, so no admission key, capability or HANDOFF path can ride
+    on it. measure_seal() mints one; only guest/measure.py's main calls it (abi_coverage_test binds the callers). Every
+    owner-module measurement hook (this module's kernel port and role set, the probe epoch, topology's measurement
+    composition and device source) refuses any other object, MEASURE_DENIED. It lives here, moved from measure.py
+    (Task 16a), because confinement, the probe module and topology all load this one instance and each must check it."""
+    __slots__ = ()
+
+    def __init__(self, token=None):
+        if token is not _MEASURE_SEAL_TOKEN: _fail('MEASURE_DENIED')
+
+
+def measure_seal():
+    """A new MeasureSeal for one measurement run (guest/measure.py main only)."""
+    return MeasureSeal(_MEASURE_SEAL_TOKEN)
+
+
+def measuring(seal):
+    """False for None (the gate), True for a MeasureSeal; anything else is MEASURE_DENIED."""
+    if seal is None: return False
+    if type(seal) is not MeasureSeal: _fail('MEASURE_DENIED')
+    return True
+
+
 _KEY_DERIVATION_DOMAIN = b'acceptance:key-derivation:v1\0'
 CHANNEL_KEY_LABELS = ('vsock-stream', 'topology-admission')
 
@@ -647,9 +675,20 @@ class OriginalRoleSet:
                            for name in ('CONTROLLER','BROWSER')}
         # Task 16c (P76): clean BROWSER family inspections so far (LAUNCH 1, POST_LOAD 2, FINAL 3).
         self._family_ordinal=0
+        # Task 16b-1: the measurement record of a set bound under a MeasureSeal (bind_original_roles), else None.
+        self._measure=None
 
     @property
     def originals(self): return tuple(self._originals)
+
+    def observe_waiting_inventory(self):
+        """Task 16b-1 (M12; S2-R3): each role's descriptor rows above FD4 as its last unbound WAITING inspection saw
+        them, (fd, link class, flags) in fd order, recorded and never enforced against the S10 Node profile; a role
+        never inspected is absent. Only a set bound under a MeasureSeal answers (MEASURE_DENIED otherwise). Read-only:
+        it returns copies, and holds or returns no key, proof or frame."""
+        if self._measure is None: _fail('MEASURE_DENIED')
+        return {role:[list(row) for row in self._measure.waiting[role]]
+                for role in UIDS if role in self._measure.waiting}
 
     def _sample(self):
         if self._clock_failed:_fail('CLOCK')
@@ -964,13 +1003,20 @@ class OriginalRoleSet:
             self._failed(error);raise
 
 
-def bind_original_roles(config,binding,cleanup_budget):
+def bind_original_roles(config,binding,cleanup_budget,*,measure=None):
+    """The four original roles, waiting. MEASURE (Task 16b-1; S2-R3) is None in a gate run; a MeasureSeal binds them
+    for the measurement composition: the config's kernel port must already record (observe_measurement), so its
+    unbound WAITING inspections record each role's rows above FD4 instead of enforcing the Node profile, and the set
+    answers observe_waiting_inventory. Nothing else changes: the same launches, checks, keys and initial frames."""
+    measured=measuring(measure)
     if type(binding) is not CompositionBinding or type(config) is not BootstrapConfig or config.run_id!=binding.runId or any(not callable(getattr(cleanup_budget,name,None)) for name in ('remaining','call','start_terminal','clamp_end')): _fail('COMPOSITION_BINDING_DENIED')
+    if measured and type(getattr(config.kernel,'_measure',None)) is not _PortMeasure: _fail('MEASURE_DENIED')
     if id(config) in _BOUND_ROLE_CONFIGS:_fail('AUTHORITY_LOST')
     # Retain the exact configuration through the whole run, including failure;
     # a second call cannot respawn its four original children or recycle IDs.
     _BOUND_ROLE_CONFIGS[id(config)]=config
     owner=OriginalRoleSet(config,binding,cleanup_budget,_COMPOSITION_SEAL)
+    if measured: owner._measure=config.kernel._measure
     try:
         owner._check();owner._handoffs=start_roles(config,cleanup_budget=cleanup_budget,acquisition_owner=owner)
         for role,handoff in owner._handoffs.items():
@@ -1432,7 +1478,7 @@ def _proc_decimal(value):
     return int(value)
 
 
-def _native_observe(b,pid,launch,digest,pins,waiting,local=False,current_fds=None):
+def _native_observe(b,pid,launch,digest,pins,waiting,local=False,current_fds=None,inventory=None):
     """Read kernel facts, never a self-authored `confined: true` receipt.
 
     uids, gids, groups, capabilities, no_new_privs, seccomp, seccomp_filters
@@ -1442,6 +1488,10 @@ def _native_observe(b,pid,launch,digest,pins,waiting,local=False,current_fds=Non
     an unbound runtime's: it is observed as exactly one seccomp filter over
     the exact inherited descriptor set checked below (plus the role's S10 Node
     profile, empty in Phase 1), never a caller's bool.
+
+    INVENTORY (Task 16b-1, measurement M12; S2-R3) is a dict only when the kernel port records under a MeasureSeal:
+    the unbound check then still requires FD0..4 but records every descriptor above FD4 as (fd, link class, flags)
+    under its 'rows' key instead of enforcing the S10 Node profile. Every other check is unchanged.
     """
     base='/proc/'+str(pid)
     fields={}
@@ -1478,6 +1528,10 @@ def _native_observe(b,pid,launch,digest,pins,waiting,local=False,current_fds=Non
             # device, inode and flags alone cannot tell an epoll instance from a timerfd at the same FD.
             if row['kind'] in NODE_RUNTIME_KINDS and _node_runtime_kind(b.os.readlink(base+'/fd/'+fd),flags)!=row['kind']:
                 _fail('FD_DENIED')
+    elif inventory is not None:
+        # Task 16b-1 (M12): the rows above FD4 at WAITING, recorded and never compared with the Node profile.
+        if not expected<=listed: _fail('FD_DENIED')
+        inventory['rows']=[_waiting_row(b,base,name) for name in sorted(listed-expected,key=_fd_number)]
     else:
         # S10 (S2-D11 A): unbound, a role holds exactly FD0..4 plus its Node profile's descriptors, each of the
         # profile's kind and exact flags. PROXY has no profile, and while every profile is empty this is FD0..4.
@@ -1605,6 +1659,42 @@ def _node_runtime_row(b,base,fd):
     metadata=b.os.stat(path)
     link=b.os.readlink(path)
     return _node_runtime_kind(link,flags),flags,str(metadata.st_dev),str(metadata.st_ino),link
+
+
+def _fd_number(name):
+    """One /proc/<pid>/fd entry name as its descriptor number; anything else is FD_DENIED."""
+    if type(name) is not str or _FD_NAME.fullmatch(name) is None or int(name)>4095: _fail('FD_DENIED')
+    return int(name)
+
+
+def _link_class(link,flags):
+    """Task 16b-1 (M12): one descriptor's fixed link class, never its link text (R13; contract S11, from the 16b-1 format
+    transcription of linux-6.8). readlink of /proc/<pid>/fd/N is d_path of the open file's path (fs/proc/fd.c:171-192,
+    fs/proc/base.c:1770): a pseudo file's dentry gives its d_dname text, built by dynamic_dname (fs/d_path.c:281-283,
+    :301-316), and never carries d_path's " (deleted)" suffix (:288, the normal path only), so those classes match the
+    whole text. Its S10 Node kind when the link and flags name one (_node_runtime_kind, so no Linux value is spelled
+    again here); else PIPE_OTHER (another 'pipe:[%lu]' end, fs/pipe.c:879-883), SOCKET ('socket:[%lu]', net/socket.c:
+    360-364), ANON_INODE_OTHER (another 'anon_inode:%s', fs/anon_inodes.c:33-37), PATH (d_path's normal path, which
+    starts with '/', a deleted file's " (deleted)" included) or OTHER."""
+    try: return _node_runtime_kind(link,flags)
+    except ConfinementError: pass
+    if type(link) is not str: return 'OTHER'
+    if re.fullmatch(r'pipe:\[\d+\]',link): return 'PIPE_OTHER'
+    if re.fullmatch(r'socket:\[\d+\]',link): return 'SOCKET'
+    if link.startswith('anon_inode:'): return 'ANON_INODE_OTHER'
+    return 'PATH' if link.startswith('/') else 'OTHER'
+
+
+def _waiting_row(b,base,name):
+    """(fd, link class, flags) of descriptor NAME of the process whose /proc directory is BASE (Task 16b-1, M12). A link
+    readlink cannot return is the fixed class UNREADABLE: dynamic_dname refuses a d_dname text longer than 63 bytes
+    with ENAMETOOLONG and never truncates (fs/d_path.c:308-312), so an over-long 'anon_inode:<name>' link is refused
+    there, not cut; the row is still recorded and the inspection goes on."""
+    fd=_fd_number(name)
+    flags,_=fdinfo_facts(b.read_file(base+'/fdinfo/'+name,4096))
+    try: link=b.os.readlink(base+'/fd/'+name)
+    except OSError: return (fd,'UNREADABLE',flags)
+    return (fd,_link_class(link,flags),flags)
 
 
 def _node_profile(role):
@@ -1890,6 +1980,53 @@ _FAMILY_GONE=object()
 _FAMILY_CLOSED=object()
 
 
+class _PortMeasure:
+    """A kernel port's measurement record (Task 16b-1): PHASE ('PROBE' or 'ROLES', set by the measurement composition);
+    SPAWNS, one dict per spawn_waiting call in order {phase, role, threads, rehashMs, readyMs, waitingMs, outcome,
+    exitCode}; WAITING, role -> the (fd, link class, flags) rows above FD4 its last unbound WAITING inspection saw. It
+    holds integers, fixed literals and role names only, never a pid, path, key or frame."""
+    __slots__=('phase','spawns','waiting')
+
+    def __init__(self): self.phase,self.spawns,self.waiting=None,[],{}
+
+
+# Task 16b-1 (Task 12b C1): the outer helper's one record to a measuring parent when its inner child ended by itself:
+# EXIT and the inner's wait status as four big-endian bytes, on the measurement-only status pipe.
+_EXIT_FRAME=b'EXIT'
+_EXIT_FRAME_BYTES=8
+
+
+# A code with at least one character outside [A-F0-9], so no hex value is ever echoed (bootstrap_entry's _CODE rule).
+_KIND=re.compile('(?=[A-Z0-9_]*[G-Z_])[A-Z][A-Z0-9_]{0,63}')
+
+
+def failure_kind(error):
+    """A failure's fixed kind for a measurement record (Task 16b-1): its code when it carries one (a confinement, probe
+    or topology code), else its class name; never any other text."""
+    code=error.args[0] if len(getattr(error,'args',()))==1 else None
+    if type(code) is str and _KIND.fullmatch(code): return code
+    name=type(error).__name__
+    return name if re.fullmatch('[A-Za-z_][A-Za-z0-9_]{0,63}',name) else 'Exception'
+
+
+def _monotonic_seconds(b):
+    """The bindings' monotonic clock (seconds), or None when it cannot be read (Task 16b-1: a measurement stamp never
+    changes a spawn)."""
+    try:
+        return b.monotonic()
+    except Exception:
+        return None
+
+
+def _elapsed_ms(b,since):
+    """Whole milliseconds on the bindings' monotonic clock since SINCE, or None when either cannot be read."""
+    try:
+        value=int((b.monotonic()-since)*1000)
+    except Exception:
+        return None
+    return value if 0<=value<=9007199254740991 else None
+
+
 class _KernelPortCore:
     """Root bootstrap parent + fixed per-role direct-parent reaper.
 
@@ -1906,6 +2043,21 @@ class _KernelPortCore:
         self.b,self._owned,self._runtime_owners=bindings,{},{}
         # C7: roles whose storage cleanup ran (one use each) and their metadata-only crash aggregates.
         self._storage_cleaned,self._crash_aggregates=set(),{}
+        # Task 16b-1: the measurement record, set only by observe_measurement under a MeasureSeal; None in a gate run.
+        self._measure=None
+
+    def observe_measurement(self,seal):
+        """Task 16b-1 (S2-R3; contract S11): from now on record each spawn (M13, M15's re-hash, M21) and each unbound
+        WAITING inventory (M12) in the returned _PortMeasure. Only under a MeasureSeal, once per port. It holds no key
+        and changes no gate path: a port that never had it called records nothing and enforces as before."""
+        if not measuring(seal) or self._measure is not None: _fail('MEASURE_DENIED')
+        self._measure=_PortMeasure()
+        return self._measure
+
+    def owned_helpers(self):
+        """S2-R38 m1: the pids this PID 1 owns as direct children, the outer helper of each owned child still live.
+        Read-only."""
+        return frozenset(state['outer'] for state in self._owned.values() if state.get('terminal') is None)
 
     def bind_runtime_owner(self,handoff,lifecycle,runtime_owner,child_id,pipe_id,generation):
         """Trusted acquisition handoff; never populated from a runtime report.
@@ -2296,14 +2448,24 @@ class _KernelPortCore:
         if limit_ms is not None and not callable(limit_ms): _fail('ROLE_DENIED')
         runtime=getattr(self.b,'_runtime',None)
         if runtime is not None and runtime.identity.python not in launch.programs: _fail('NATIVE_RUNTIME_MISMATCH')
-        b=self.b; b.check_appliance(); pins=b.pin_programs(launch.programs)
+        # Task 16b-1: under observe_measurement each spawn is recorded (M13, M15's re-hash of the seven programs, M21),
+        # and its helper reports the inner child's own exit on a fifth, measurement-only pipe (Task 12b C1).
+        b=self.b; record=self._spawn_record(launch)
+        if record is not None: started=_monotonic_seconds(b)
+        try: b.check_appliance(); pins=b.pin_programs(launch.programs)
+        except BaseException as error:
+            if record is not None: record['outcome']=failure_kind(error)
+            raise
+        if record is not None: record['rehashMs']=_elapsed_ms(b,started)
         pairs=[]; outer=None; owned=None
         try:
-            for _ in range(4): pairs.append(b.os.pipe2(524288))
-            command,result,stop,ready=pairs
+            for _ in range(4 if record is None else 5): pairs.append(b.os.pipe2(524288))
+            command,result,stop,ready=pairs[:4]
+            exits=pairs[4] if record is not None else None
+            if record is not None: record['threads']=threading.active_count()
             outer=b.os.fork()
             if outer==0:
-                inner=None; reaped=False; kill_sent=False; outcome=78
+                inner=None; reaped=False; kill_sent=False; outcome=78; natural=None
                 def reap_inner():
                     # Only the original unreaped DIRECT child captured by fork.
                     # No supplied PID or post-reap signal; named APIs only.
@@ -2344,6 +2506,7 @@ class _KernelPortCore:
                         entry(NativeChildPort(b,launch,pins,ready[1]))
                         b.os._exit(78)
                     retained={stop[0],ready[1]}
+                    if exits is not None: retained.add(exits[1])
                     for fd in pins.values(): b.os.close(fd)
                     for fd in range(0,4096):
                         if fd not in retained:
@@ -2358,7 +2521,7 @@ class _KernelPortCore:
                             inner=None # cannot safely signal a possibly recycled PID
                             raise
                         if pid==inner:
-                            reaped=True; outcome=0; break
+                            reaped=True; outcome=0; natural=status; break
                         if pid!=0:
                             inner=None; _fail('REAP_UNCERTAIN')
                         readable,_,_=b.select([stop[0]],[],[],0.01)
@@ -2373,10 +2536,16 @@ class _KernelPortCore:
                     # Setup/control/wait errors never deliberately abandon the
                     # exact child while its direct-parent authority survives.
                     outcome=0 if reap_inner() else 78
+                if exits is not None and natural is not None:
+                    # Task 16b-1 (Task 12b C1): a measuring parent learns how the inner child ended by itself. One
+                    # write to a descriptor, no path; a failed write changes nothing.
+                    try: b.os.write(exits[1],_EXIT_FRAME+natural.to_bytes(4,'big'))
+                    except BaseException: pass
                 b.os._exit(outcome) # zero only after proven original family exit
             owned=NativeOwned(outer,launch.run_id,launch.role,command[1],result[0])
             state={'outer':outer,'stop':stop[1],'closed':False,'terminal':None,'launch':launch,
                    'ready':ready[0],'child':None,'digest':None,'links':None}
+            if exits is not None: state['exits'],state['measure']=exits[0],record
             self._owned[owned]=state
             metadata=b.os.fstat(pins[launch.argv[0]])
             state['exec_identity']=(metadata.st_dev,metadata.st_ino)
@@ -2384,13 +2553,17 @@ class _KernelPortCore:
             # BEFORE any close/read/observation that may fail in the parent.
             for fd in pins.values(): b.os.close(fd)
             for fd in (command[0],result[1],stop[0],ready[1]): b.os.close(fd)
+            if exits is not None: b.os.close(exits[1])
             b.os.set_blocking(stop[1],False)
+            if record is not None: forked=_monotonic_seconds(b)
             frame=self._read_exact(ready[0],_READY_FRAME_BYTES,self._start_step(limit_ms))
+            if record is not None: record['readyMs']=_elapsed_ms(b,forked)
             digest=frame[:64].decode('ascii')
             if not re.fullmatch('[0-9a-f]{64}',digest): _fail('ROLE_START_FAILED')
             # A worker-owned fixed waiting frame is necessary, never infer
             # readiness from a successful fork or an empty pipe.
             if self._read_exact(result[0],8,self._start_step(limit_ms))!=b'WAITING\n': _fail('ROLE_START_FAILED')
+            if record is not None: record['waitingMs']=_elapsed_ms(b,forked)
             child=self._child_pid(outer)
             # P17 (C7): the frame's last 32 bytes must bind this child's own five scope roots exactly as this
             # bootstrap observes them through /proc/<child>/root. A role launch sends its admission proof's digest.
@@ -2404,8 +2577,10 @@ class _KernelPortCore:
             # outer helper through its private state, not by this mutable PID.
             replacement=NativeOwned(child,launch.run_id,launch.role,command[1],result[0],owned.identity)
             del self._owned[owned]; self._owned[replacement]=state
+            if record is not None: record['outcome']='WAITING'
             return replacement
-        except BaseException:
+        except BaseException as error:
+            if record is not None: record['outcome']=failure_kind(error)
             if owned is not None: raise RoleStartFailure(owned) from None
             # No child exists before fork returns. A failed fork closes every
             # endpoint and pin. The child branch never returns to this cleanup.
@@ -2446,7 +2621,14 @@ class _KernelPortCore:
             runtime=runtimes[0]
             observed=self.inspect_runtime(runtime['handoff'],runtime['lifecycle'],runtime['owner'])
             a=_native_observe(self.b,pid,s['launch'],s['digest'],{},runtime['lifecycle']=='WAITING',current_fds=observed['currentFDs'])
-        else:a=_native_observe(self.b,pid,s['launch'],s['digest'],{},None)  # waiting observed (T8-09)
+        elif self._measure is None:a=_native_observe(self.b,pid,s['launch'],s['digest'],{},None)  # waiting observed (T8-09)
+        else:
+            # Task 16b-1 (M12): measuring, the unbound inspection records the role's rows above FD4 instead of
+            # enforcing its Node profile; a role's last recorded rows are kept.
+            box={}
+            try: a=_native_observe(self.b,pid,s['launch'],s['digest'],{},None,inventory=box)
+            finally:
+                if 'rows' in box: self._measure.waiting[s['launch'].role]=box['rows']
         executable=self.b.os.stat('/proc/'+str(pid)+'/exe')
         if (executable.st_dev,executable.st_ino)!=s.get('exec_identity'): _fail('PROGRAM_DENIED')
         links=tuple(self.b.os.readlink('/proc/'+str(pid)+'/fd/'+str(fd)) for fd in (3,4))
@@ -2477,7 +2659,8 @@ class _KernelPortCore:
                 if status!=0: _fail('REAP_UNCERTAIN')
                 outcome={'status':'STOPPED' if stop else 'EXITED','pid':owned.pid,'run_id':owned.run_id}
                 s['terminal']=outcome
-                for name in ('stop','ready'):
+                if 'exits' in s: self._exit_frame(s)
+                for name in ('stop','ready','exits'):
                     if name in s:
                         try: self.b.os.close(s[name])
                         except OSError: pass
@@ -2488,6 +2671,27 @@ class _KernelPortCore:
                 return dict(outcome)
             if self.b.monotonic()<until:self.b.sleep(min(0.01,max(0,until-self.b.monotonic())))
         return {'status':'TIMEOUT','pid':owned.pid,'run_id':owned.run_id}
+
+    def _exit_frame(self,s):
+        """Task 16b-1 (Task 12b C1): once the measuring helper has exited, the inner child's own exit code from the
+        helper's EXIT frame, as Python's os.waitstatus_to_exitcode gives it (negative for a signal), into the spawn's
+        record. No frame (the helper stopped it, or wrote nothing) leaves exitCode null. Never raises."""
+        try:
+            ready,_,_=self.b.select([s['exits']],[],[],0)
+            data=self.b.os.read(s['exits'],_EXIT_FRAME_BYTES) if ready else b''
+            if len(data)==_EXIT_FRAME_BYTES and data[:4]==_EXIT_FRAME:
+                s['measure']['exitCode']=self.b.os.waitstatus_to_exitcode(int.from_bytes(data[4:],'big'))
+        except Exception:
+            pass
+
+    def _spawn_record(self,launch):
+        """Task 16b-1: a new spawn record in the measurement record, or None when this port is not measuring."""
+        measure=self._measure
+        if measure is None: return None
+        record=dict(phase=measure.phase,role=launch.role,threads=None,rehashMs=None,readyMs=None,waitingMs=None,
+                    outcome=None,exitCode=None)
+        measure.spawns.append(record)
+        return record
 
     def terminal_receipt(self,owned):
         """The cached terminal receipt of one original child, or None. Read-only; no wait."""

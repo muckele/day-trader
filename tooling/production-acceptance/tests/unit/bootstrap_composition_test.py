@@ -1514,14 +1514,31 @@ class BootstrapOwnedCompositionTests(unittest.TestCase):
                 handoff_validator=lambda *_:True)
 
         def build(self):
+            stack=self.patches()
+            composition=t.compose_bootstrap_v1(binding=self.binding,expected=self.expected,
+                role_config=self.role_config,fixtures=self.fixture,
+                proxy_entry=self.stand_in_entry(stack),
+                observations=self.observations,host_devices=self.host,events=self.events,
+                cleanup_budget=self.budget)
+            return composition,stack
+
+        def measurement(self,seal):
+            """Task 16b-1: topology's sealed measurement composition over this harness's own ports and stand-in PROXY
+            child, its proxy policy built (the stand-in child's own admission) for the key the composition mints."""
+            stack=self.patches()
+            return t.MeasurementComposition(seal,binding=self.binding,role_config=self.role_config,
+                fixtures=self.fixture,proxy_entry=self.stand_in_entry(stack),proxy_policy=self.child_admission,
+                cleanup_budget=self.budget),stack
+
+        def patches(self):
             stack=contextlib.ExitStack()
             qualify=p.qualify_probe_epoch
-            def run_probes(*args):
-                value=qualify(*args);self.timeline.append('probes');return value
+            def run_probes(*args,**kwargs):
+                value=qualify(*args,**kwargs);self.timeline.append('probes');return value
             stack.enter_context(mock.patch.object(p,'qualify_probe_epoch',side_effect=run_probes))
             bind_roles=c.bind_original_roles
-            def start_roles(*args):
-                self.timeline.append('roles');self.roles=bind_roles(*args)
+            def start_roles(*args,**kwargs):
+                self.timeline.append('roles');self.roles=bind_roles(*args,**kwargs)
                 self.event_native.audit_role_pids={
                     handoff.attestation.pid:role
                     for role,handoff in self.roles._handoffs.items()}
@@ -1530,6 +1547,9 @@ class BootstrapOwnedCompositionTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(proxy_fixture,'proxy',t._PROXY))
             stack.enter_context(mock.patch.object(topology_fixture,'topology',t))
             stack.enter_context(mock.patch.object(topology_fixture,'confinement',c))
+            return stack
+
+        def stand_in_entry(self,stack):
             self.proxy_entry_args=None
             def proxy_entry(roles,binding,budget,vsock_key):
                 # P10: the 4th argument is the key the bootstrap's initializer carries as
@@ -1561,12 +1581,7 @@ class BootstrapOwnedCompositionTests(unittest.TestCase):
                     if thread.is_alive():raise AssertionError('stand-in proxy loop did not terminate')
                 stack.callback(finish)
                 self.timeline.append('proxy')
-            composition=t.compose_bootstrap_v1(binding=self.binding,expected=self.expected,
-                role_config=self.role_config,fixtures=self.fixture,
-                proxy_entry=proxy_entry,
-                observations=self.observations,host_devices=self.host,events=self.events,
-                cleanup_budget=self.budget)
-            return composition,stack
+            return proxy_entry
 
     # --- Stage 2 Task 4 (scan X5, X12, X21, X27, X30) ------------------------------------------------------------
     def native_factory(self):

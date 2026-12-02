@@ -45,6 +45,9 @@ ITEM_IDS = ['M%02d' % n for n in range(1, 29)]
 # The items Task 16a measures; the others wait for Task 16b's hooks or are the host's own (S2-R59, S2-R60 Q6).
 OBSERVED_HERE = ('M01', 'M02', 'M03', 'M04', 'M05', 'M16', 'M17', 'M19', 'M23', 'M26')
 HOST_ITEMS = ('M24', 'M27', 'M28')
+# Task 16b-1 (S2-R66): the measurement composition's items, M20's accessor, and the items Task 16b-2 still owes.
+COMPOSED_ITEMS = ('M12', 'M13', 'M14', 'M15', 'M18', 'M21', 'M22')
+TASK_16B2_ITEMS = ('M06', 'M07', 'M08', 'M09', 'M10', 'M11', 'M25')
 PRESET_WALL_MS, BUILD_EPOCH_MS = 1700000000123, bt.BUILD_EPOCH_MS
 CONFIG_TEXT = b'#\n# Automatically generated file; DO NOT EDIT.\n#\nCONFIG_AUDIT=y\nCONFIG_COMPAT=n\n'
 CONFIG_GZ = gzip.compress(CONFIG_TEXT, mtime=0)
@@ -171,11 +174,87 @@ class Run:
         return self.by_id.get(item_id, {}).get('value')
 
 
-def measure(files=None, probe=None, preset=PRESET_WALL_MS, epoch=BUILD_EPOCH_MS):
-    """One measure.main run over the doubles; returns its code and the records it sent."""
+def measure(files=None, probe=None, preset=PRESET_WALL_MS, epoch=BUILD_EPOCH_MS, composition=None, devices=None):
+    """One measure.main run over the doubles; returns its code and the records it sent. COMPOSITION and DEVICES are the
+    Task 16b-1 ports (none by default, so those items are FAILED)."""
     calls, probe, wire = ProcCalls(proc_files() if files is None else files), probe or Probe(), Wire()
-    code = m.main(transport(wire), m.MeasurePorts(frames, calls, probe, t, preset, epoch))
+    code = m.main(transport(wire), m.MeasurePorts(frames, calls, probe, t, preset, epoch, composition, devices))
     return Run(code, wire.records(), calls, probe)
+
+
+# --- Task 16b-1: a canned measurement-composition record (test values only, never a measured value) ---------------
+CATALOGUE = [operation for case in bt.p.PROBES.values() for operation in case.operations]
+
+
+class CannedEpoch:
+    """Stands in for a MeasuredProbeEpoch: the attributes measure.py reads."""
+    def __init__(self, rows, ended=None, epoch_ms=900, clocks=((5, 4), (7, 7))):
+        self.rows, self.ended, self.epoch_ms, self.clocks = tuple(rows), ended, epoch_ms, tuple(clocks)
+
+
+def canned_rows(failed_at=1):
+    """94 rows in catalogue order: OBSERVED KERNEL_ERRNO denials with errno 1, row FAILED_AT FAILED with its kind and
+    errno, and the TSYNC row with its branch and step."""
+    rows = []
+    for index, operation in enumerate(CATALOGUE):
+        row = dict(operation=operation, status='OBSERVED', kind=None, denied=True, basis='KERNEL_ERRNO', errno=1,
+                   exit=None, branch=None, step=None, receiverDelta=0, accepted=True, ms=index + 1)
+        if index == failed_at:
+            row.update(status='FAILED', kind='UNEXPECTED_KERNEL_ERROR', denied=None, basis=None, errno=38,
+                       receiverDelta=None, accepted=None)
+        if operation.endswith('TSYNC-unsynchronized-tid'):
+            row.update(basis='LIBRARY_RECHECK', branch='TSYNC_FAILED', step='install_seccomp')
+        rows.append(row)
+    return rows
+
+
+def canned_spawn(phase, role, threads=1, exit_code=None, outcome='WAITING'):
+    return dict(phase=phase, role=role, threads=threads, rehashMs=40, readyMs=150, waitingMs=180, outcome=outcome,
+                exitCode=exit_code)
+
+
+def canned_record(**changes):
+    record = {
+        'acquisitions': [['probe', 'OBSERVED', 900, None], ['roles', 'OBSERVED', 120, None],
+                         ['proxy', 'OBSERVED', 30, None], ['runtime', 'OBSERVED', 8, None]],
+        'epoch': CannedEpoch(canned_rows()),
+        'spawns': [canned_spawn('PROBE', 'BROWSER'), canned_spawn('PROBE', 'CONTROLLER', threads=3)]
+                  + [canned_spawn('ROLES', role, threads=2) for role in ('CONTROLLER', 'BROWSER', 'VERIFIER')]
+                  + [canned_spawn('ROLES', 'PROXY', threads=2, exit_code=0)],
+        'waiting': {'CONTROLLER': [(5, 'NODE_EPOLL', 524290)], 'BROWSER': [], 'VERIFIER': [], 'PROXY': []},
+        'proxy': {'ready': True, 'readyMs': 12, 'readyKind': None, 'stop': 'STOPPED', 'terminalMs': 20},
+        'stop': 'STOPPED', 'ended': None}
+    record.update(changes)
+    return record
+
+
+class CannedComposition:
+    """The bootstrap's composition port over a canned record: it keeps the seal it was built with."""
+    def __init__(self, record):
+        self.record, self.seals, self.runs = record, [], 0
+
+    def __call__(self, seal):
+        self.seals.append(seal)
+        return self
+
+    def run(self):
+        self.runs += 1
+        return self.record
+
+
+class CannedDevices:
+    """The native device source's measurement accessor over a canned answer."""
+    def __init__(self, answer=None):
+        self.seals = []
+        self.answer = answer or {'netdevs': ['lo'],
+                                 'devices': [{'device': 'virtio0', 'driver': ('virtio', 'virtio_blk'),
+                                              'transport': ('pci', 'virtio-pci')},
+                                             {'device': 'virtio1', 'driver': None, 'transport': None}],
+                                 'disks': 1, 'ro': 1, 'labels': None}
+
+    def measure(self, seal):
+        self.seals.append(seal)
+        return self.answer
 
 
 class MeasureCalls(bt.Calls):
@@ -193,7 +272,7 @@ class MeasureTests(unittest.TestCase):
     def bootstrap_measure(self):
         """A whole bootstrap run in MEASURE mode (READY, INIT, the clock, the native ports, the items, TERMINAL), with
         every key derivation recorded: (entry, host, the labels derived)."""
-        host = bt.Host(bt.init_with(mode='MEASURE'))
+        host = bt.Host(bt.init_with(mode='MEASURE'), first=[])   # a MEASURE host sends no CHALLENGE
         calls = MeasureCalls(host)
         calls.files = proc_files()
         labels, original = [], c.derive_channel_key
@@ -221,7 +300,12 @@ class MeasureTests(unittest.TestCase):
         self.assertNotIn('topology-admission', derived_labels)
         self.assertNotIn(0x82, sent_kinds)
         self.assertEqual(derived_labels, [])
-        self.assertEqual(sent_kinds, [frames.READY] + [frames.MEASUREMENT] * 28 + [frames.TERMINAL])
+        # Task 16b-1 (S2-R67 R4, R8): the measurement composition's probe epoch exchanges its receiver records between M05
+        # and M06, and still no key is derived (no topology-admission or vsock-stream label).
+        requests = len(host.requests)
+        self.assertTrue(requests > 0 and requests % 2 == 0)
+        self.assertEqual(sent_kinds, [frames.READY] + [frames.MEASUREMENT] * 5 + [frames.RECEIVER_REQUEST] * requests
+                         + [frames.MEASUREMENT] * 23 + [frames.TERMINAL])
         self.assertEqual(host.terminal()['code'], 'MEASURED')
         self.assertIsNone(entry.composition)
         # The capability never leaves INIT: not in any record the guest wrote.
@@ -269,10 +353,12 @@ class MeasureTests(unittest.TestCase):
         With MEASUREMENT_EXCHANGE set to an absent directory they are written to measurement.json there, and Swift's
         MeasurePhaseTests reads them (MEASUREMENT_INPUT) through the host's own measurement phase, so the guest's body
         and the host's parser are bound byte for byte."""
-        run = measure(probe=Probe(epoll=OSError(24, 'Too many open files')))
+        # Task 16b-1: the composition's items and M20 from the canned ports, so the host parses their real bodies too.
+        run = measure(probe=Probe(epoll=OSError(24, 'Too many open files')),
+                      composition=CannedComposition(canned_record()), devices=CannedDevices())
         records = [frames.canonical(item).decode('ascii') for item in run.sent]
         self.assertEqual(len(records), 28)
-        self.assertEqual([item['status'] for item in run.sent].count('OBSERVED'), 9)
+        self.assertEqual([item['status'] for item in run.sent].count('OBSERVED'), 17)
         self.assertEqual(run.status_of('M16'), 'FAILED')
         target = os.environ.get('MEASUREMENT_EXCHANGE')
         if target is None:
@@ -299,19 +385,28 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual((run.status_of('M04'), len(run.sent)), ('OBSERVED', 28))
 
     def test_host_items_and_task_16b_items_are_unavailable_with_null(self):
+        """Task 16b-1 narrowed this: only Task 16b-2's items and the host's own are UNAVAILABLE (null). Without the
+        composition and device ports, the composition's items and M20 are FAILED with their fixed kinds."""
         run = measure()
         unavailable = [i['id'] for i in run.sent if i['status'] == 'UNAVAILABLE']
-        self.assertEqual(unavailable, [i for i in ITEM_IDS if i not in OBSERVED_HERE])
+        self.assertEqual(unavailable, [i for i in ITEM_IDS if i in TASK_16B2_ITEMS + HOST_ITEMS])
         self.assertTrue(set(HOST_ITEMS) <= set(unavailable))
         self.assertTrue(all(i['value'] is None for i in run.sent if i['status'] == 'UNAVAILABLE'))
+        self.assertEqual({item: run.value_of(item) for item in COMPOSED_ITEMS},
+                         dict.fromkeys(COMPOSED_ITEMS, {'kind': 'COMPOSITION_UNAVAILABLE'}))
+        self.assertEqual((run.status_of('M20'), run.value_of('M20')), ('FAILED', {'kind': 'DEVICES_UNAVAILABLE'}))
 
     def test_measure_ports_and_seal_hold_no_key(self):
-        """S2-R3: the seal holds nothing and only measure mints it. The ports' guard is a type check: it refuses a
-        bytes-like port and a clock value that is not a plain integer (S2-R63 m7); the no-key guarantee is the capability
-        drop and the forbidden-call table, which other tests bind."""
-        self.assertEqual(m.MeasureSeal.__slots__, ())
-        with self.assertRaises(m.MeasureError):
-            m.MeasureSeal(object())
+        """S2-R3: the seal holds nothing and only measure mints it (Task 16b-1: confinement's MeasureSeal, which every
+        owner module checks; topology.measure_seal is measure.py's one way to one). The ports' guard is a type check: it
+        refuses a bytes-like port and a clock value that is not a plain integer (S2-R63 m7); the no-key guarantee is the
+        capability drop and the forbidden-call table, which other tests bind."""
+        self.assertEqual(c.MeasureSeal.__slots__, ())
+        self.assertFalse(hasattr(m, 'MeasureSeal'))
+        for token in (None, object()):
+            with self.subTest(token=token), self.assertRaisesRegex(c.ConfinementError, '^MEASURE_DENIED$'):
+                c.MeasureSeal(token)
+        self.assertIs(type(t.measure_seal()), c.MeasureSeal)
         for preset, epoch, probe in ((bt.CAPABILITY, BUILD_EPOCH_MS, Probe()), (PRESET_WALL_MS, BUILD_EPOCH_MS, b'k'),
                                      (True, BUILD_EPOCH_MS, Probe()), (PRESET_WALL_MS, None, Probe())):
             with self.subTest(preset=preset, epoch=epoch), self.assertRaises(m.MeasureError):

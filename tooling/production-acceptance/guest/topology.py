@@ -199,6 +199,15 @@ def _fail(code):
     raise TopologyError(code)
 
 
+def _measure_sealed(seal):
+    """Task 16b-1 (S2-R3): True only for confinement's MeasureSeal; a topology hook then refuses anything else with its
+    own TopologyError MEASURE_DENIED."""
+    try:
+        return _CONFINEMENT.measuring(seal)
+    except _CONFINEMENT.ConfinementError:
+        return False
+
+
 def _dependency(filename, name):
     target = pathlib.Path(__file__).with_name(filename).resolve()
     if name in sys.modules:
@@ -798,6 +807,13 @@ class BootstrapEventOwner:
 
     @property
     def descriptor_count(self): return len(self._sources)
+
+    def latched_code(self):
+        """S2-R38 m1: the owner's latched code, read under its lock: None while healthy, STOPPED after a clean stop,
+        else the terminal code."""
+        with self._lock:
+            code = self._terminal
+        return code if type(code) is str else None
 
     @property
     def wakeup_descriptor_count(self):
@@ -3631,6 +3647,56 @@ class NativeGuestDeviceSource:
             _fail('DEVICE_DENIED')
         return HOST_DEVICES
 
+    def measure(self, seal):
+        """Task 16b-1 (M20; S2-R3; Task 6 `ro`): the guest device set as this source reads it, never compared with an
+        authority. Only under a MeasureSeal (MEASURE_DENIED otherwise); it needs no TopologyAuthority and holds nothing.
+        {netdevs: the /sys/class/net names; devices: each /sys/bus/virtio/devices entry with its (bus, driver) link
+        and its transport's, each null when not that shape or absent; disks: the virtio_blk device's disk count (null
+        unless exactly one virtio_blk device); ro: that one vd<letters> disk's 'ro' value, the "%d\\n" of block/
+        genhd.c:944 read as its integer (null otherwise); labels: the HOST_DEVICES labels observe's own check gives,
+        null when the set is not the pinned one}. Names are the kernel's text; the measurement narrows them."""
+        if not _measure_sealed(seal):
+            _fail('MEASURE_DENIED')
+        os_api = self._kernel.b.os
+        devices = []
+        for name in sorted(os_api.listdir(_SYS_VIRTIO)):
+            device = _SYS_VIRTIO + '/' + name
+            devices.append({'device': name, 'driver': self._measured_link(os_api, device + '/driver'),
+                            'transport': self._measured_link(os_api, device + '/../driver')})
+        block = [row['device'] for row in devices if row['driver'] == _BLOCK_DRIVER]
+        disks = ro = None
+        if len(block) == 1:
+            names = tuple(os_api.listdir(_SYS_VIRTIO + '/' + block[0] + '/block'))
+            disks = len(names)
+            if disks == 1 and type(names[0]) is str and _VIRTIO_DISK.fullmatch(names[0]) is not None:
+                ro = self._ro_value(os_api, _SYS_VIRTIO + '/' + block[0] + '/block/' + names[0] + '/ro')
+        try:
+            labels = self._labels()
+        except Exception:
+            labels = None
+        return {'netdevs': sorted(os_api.listdir(_SYS_NET)), 'devices': devices, 'disks': disks, 'ro': ro,
+                'labels': None if labels is None else list(labels)}
+
+    @classmethod
+    def _measured_link(cls, os_api, path):
+        """(bus, driver) of the driver link at PATH, or None when absent or not that shape (M20)."""
+        try:
+            return cls._link(os_api, path)
+        except OSError:
+            return None
+
+    @staticmethod
+    def _ro_value(os_api, path):
+        """The disk 'ro' attribute at PATH as its integer, opened and read as _read_only does; None unless exactly one
+        unsigned decimal and a newline (M20)."""
+        fd = os_api.open(path, _OBSERVATION_FLAGS)
+        try:
+            data = NativeTopologyObservationPort._bounded(os_api, fd)
+        finally:
+            os_api.close(fd)
+        match = re.fullmatch(rb'(0|[1-9][0-9]{0,9})\n', data) if type(data) is bytes else None
+        return None if match is None else int(match.group(1))
+
     def _labels(self):
         """The observed HOST_DEVICES labels in order, or None when the device set is not exactly the pinned one."""
         os_api = self._kernel.b.os
@@ -3971,6 +4037,59 @@ def _proxy_initializer(binding, row, channel_key, policy, vsock_key):
     return len(body).to_bytes(2, 'big') + body
 
 
+def _start_proxy_child(roles, binding, budget, policy, vsock_key, proxy_entry, clock):
+    """The original PROXY child's start up to READY, shared by the gate composition and the measurement composition
+    (Task 16b-1): POLICY's vsock key must be VSOCK_KEY; the PROXY runtime owner is bound while the child still waits,
+    the v2 initializer is written on its original FD3, and the trusted embedding starts the child. Returns the child
+    authority; its caller reads READY (authority._ready()). The key crosses only into that initializer and the entry's
+    explicit argument (P10, R6)."""
+    if not hmac.compare_digest(vsock_key, policy.binding.vsock_key):
+        _fail('AUTHORITY_LOST')
+    operation = proxy_entry if callable(proxy_entry) else proxy_entry.activate_original
+    handoff, row = roles._handoffs['PROXY'], roles._map['PROXY']
+    owned, facts = handoff._owned, roles._facts['PROXY']
+    def provenance(child, pipe):
+        return (child is owned and pipe == (owned.command, owned.result)
+                and _CONFINEMENT._ownership_facts(owned) == facts)
+    client = _PROXY.ProxyCompositionClient(_PROXY.qualify_composition_proxy(
+        binding, child=owned, pipe=(owned.command, owned.result),
+        child_id=row['childId'], pipe_id=row['pipeId'], channel_key=roles._keys['PROXY'],
+        admission_policy=policy, cleanup_budget=budget,
+        provenance_validator=provenance), clock)
+    authority = ProxyChildAuthority(handoff, client, handoff._kernel, binding, seal=_PROXY_CHILD_SEAL)
+    # Inherited FD0..4 identities are captured while the child still waits.
+    handoff._kernel.bind_runtime_owner(
+        handoff, 'SERVICE', authority, row['childId'], row['pipeId'], 1)
+    handoff._kernel.write_proxy_frame(owned, _proxy_initializer(
+        binding, row, roles._keys['PROXY'], policy, vsock_key))
+    started = operation(roles, binding, budget, vsock_key)
+    if started is not None:
+        # R11: a returned in-process ProxyRuntimeOwner (or any object) is never
+        # proxy authority; it is kept only for its own cleanup.
+        error = TopologyError('ADAPTER_DENIED')
+        error.cleanup = started
+        raise error
+    return authority
+
+
+def _bind_role_runtime_owners(roles, proxy_authority):
+    """The 'runtime' acquisition, shared by both compositions: every role but PROXY bound to the role set (PROXY was
+    bound to its child authority while waiting), then the first bracketed PROXY observation."""
+    for role in _CONFINEMENT.UIDS:
+        handoff = roles._handoffs[role]
+        if type(handoff._kernel) not in _KERNEL_PORTS:
+            _fail('NATIVE_CURRENT_INVENTORY_UNAVAILABLE')
+        if role == 'PROXY':
+            continue  # bound to its child authority while waiting (_start_proxy_child)
+        row = roles._map[role]
+        lifecycle = 'SERVICE' if role == 'CONTROLLER' else 'WAITING'
+        handoff._kernel.bind_runtime_owner(
+            handoff, lifecycle, roles, row['childId'], row['pipeId'], 1)
+    # E4/C5: nothing is registered. The first bracketed observation adopts the
+    # complete PROXY inventory, and every later one carries it again.
+    proxy_authority.observe_current()
+
+
 class _CompositionCurrentSource:
     def __init__(self, owner): self._owner = owner
     def require_current(self): return self._owner._role_current()
@@ -4055,6 +4174,25 @@ class BootstrapComposition:
     def native(self) -> bool:
         """False whenever the fixtures are offline; never upgraded later."""
         return type(self._fixtures) is _PROBES.NativeProbeFixtures
+
+    # --- S2-R38 m1: the bootstrap's read-only accessors (no getattr defaults, no private reads) -------------------
+    @property
+    def terminal(self) -> bool:
+        """Whether the composition has turned terminal (its first terminal event); read-only."""
+        with self._lock:
+            return self._terminal
+
+    def latched_code(self):
+        """The event owner's latched code: None before install or while healthy, STOPPED after a clean stop."""
+        owner = self._event_owner
+        return None if owner is None else owner.latched_code()
+
+    def probe_epoch_cases(self):
+        """The completed probe epoch's cases, (name, rows) in catalogue order, read-only; TOPOLOGY_FAILED before it."""
+        epoch = self._probe_epoch
+        if type(epoch) is not _PROBES.CompletedProbeEpoch:
+            _fail('TOPOLOGY_FAILED')
+        return epoch.cases
 
     def _retain_cleanup(self, owner):
         if owner is None or not callable(getattr(owner, 'stop_owned', None)):
@@ -4153,57 +4291,17 @@ class BootstrapComposition:
         owner while the child still waits, writes the v2 initializer on the
         original FD3, lets the trusted embedding start the child, and reads READY.
         """
-        operation = (self._proxy_entry if callable(self._proxy_entry) else
-                     self._proxy_entry.activate_original)
-        roles = self._roles
-        handoff, row = roles._handoffs['PROXY'], roles._map['PROXY']
-        owned, facts = handoff._owned, roles._facts['PROXY']
         # P10/R6 (C3): only the vsock-stream key crosses into the PROXY child, inside the
-        # initializer below and as the entry's explicit argument; the run capability stays
+        # initializer and as the entry's explicit argument; the run capability stays
         # with the bootstrap and the host.
         vsock_key = _CONFINEMENT.derive_channel_key(self._expected.capability, _VSOCK_STREAM)
-        policy = self._expected.proxy_policy
-        if not hmac.compare_digest(vsock_key, policy.binding.vsock_key):
-            _fail('AUTHORITY_LOST')
-        def provenance(child, pipe):
-            return (child is owned and pipe == (owned.command, owned.result)
-                    and _CONFINEMENT._ownership_facts(owned) == facts)
-        client = _PROXY.ProxyCompositionClient(_PROXY.qualify_composition_proxy(
-            self.binding, child=owned, pipe=(owned.command, owned.result),
-            child_id=row['childId'], pipe_id=row['pipeId'], channel_key=roles._keys['PROXY'],
-            admission_policy=policy, cleanup_budget=self._budget,
-            provenance_validator=provenance), self._expected.clock)
-        authority = ProxyChildAuthority(handoff, client, handoff._kernel, self.binding,
-                                        seal=_PROXY_CHILD_SEAL)
-        # Inherited FD0..4 identities are captured while the child still waits.
-        handoff._kernel.bind_runtime_owner(
-            handoff, 'SERVICE', authority, row['childId'], row['pipeId'], 1)
-        handoff._kernel.write_proxy_frame(owned, _proxy_initializer(
-            self.binding, row, roles._keys['PROXY'], policy, vsock_key))
-        started = operation(roles, self.binding, self._budget, vsock_key)
-        if started is not None:
-            # R11: a returned in-process ProxyRuntimeOwner (or any object) is never
-            # proxy authority; it is kept only for its own cleanup.
-            error = TopologyError('ADAPTER_DENIED')
-            error.cleanup = started
-            raise error
+        authority = _start_proxy_child(self._roles, self.binding, self._budget, self._expected.proxy_policy,
+                                       vsock_key, self._proxy_entry, self._expected.clock)
         authority._ready()
         return authority
 
     def _bind_runtime_owners(self):
-        for role in _CONFINEMENT.UIDS:
-            handoff = self._roles._handoffs[role]
-            if type(handoff._kernel) not in _KERNEL_PORTS:
-                _fail('NATIVE_CURRENT_INVENTORY_UNAVAILABLE')
-            if role == 'PROXY':
-                continue  # bound to its child authority while waiting (_activate_proxy)
-            row = self._roles._map[role]
-            lifecycle = 'SERVICE' if role == 'CONTROLLER' else 'WAITING'
-            handoff._kernel.bind_runtime_owner(
-                handoff, lifecycle, self._roles, row['childId'], row['pipeId'], 1)
-        # E4/C5: nothing is registered. The first bracketed observation adopts the
-        # complete PROXY inventory, and every later one carries it again.
-        self._proxy_authority.observe_current()
+        _bind_role_runtime_owners(self._roles, self._proxy_authority)
 
     def _install_events(self):
         """The 'event' acquisition (scan X27). The native factory binds only now,
@@ -4617,6 +4715,157 @@ def compose_bootstrap_v1(*, binding, expected, role_config, fixtures,
         role_config=role_config, fixtures=fixtures, proxy_entry=proxy_entry,
         observations=observations, host_devices=host_devices, events=events,
         cleanup_budget=cleanup_budget, seal=_BOOTSTRAP_COMPOSITION_OWNER_SEAL)
+
+
+# --- the sealed measurement composition (Stage 2 Task 16b-1; contract S11; rulings S2-R60 Q1, Q2, S2-R67) ----------
+def measure_seal():
+    """A new MeasureSeal (confinement's; S2-R3), for guest/measure.py's main only: the one way it gets one."""
+    return _CONFINEMENT.measure_seal()
+
+
+MEASUREMENT_STEPS = ('probe', 'roles', 'proxy', 'runtime')
+_MEASUREMENT_KEY_BYTES = 32
+_MEASUREMENT_STOP_MS = 60000
+
+
+class MeasurementComposition:
+    """The sealed measurement composition (Stage 2 Task 16b-1; S2-R60 Q1, Q2; S2-R67 R3, R4, R7, R8).
+
+    Built only under a MeasureSeal. run() takes begin()'s acquisitions in begin()'s order through the owner-module
+    hooks, records what each did, and stops:
+    - probe: qualify_probe_epoch in measure mode, a MeasuredProbeEpoch (M14, M15, M22). An early end (S2-R67 R2) ends
+      the run here: the roles never start, and their items carry the epoch's kind (R3).
+    - roles: bind_original_roles under the seal, so each role's WAITING inventory is recorded, not enforced (M12).
+    - proxy: the PROXY child on a measurement-only vsock key (S2-R60 Q2, R4): secrets.token_bytes(32), minted here,
+      never derived from a capability and never sent to the host or written to any record or file; it goes only into
+      the PROXY child's v2 initializer on its FD3 (and the entry's explicit argument). PROXY_POLICY(key) is the
+      bootstrap's policy builder for that key. READY is timed (M18).
+    - runtime: the shared runtime binding and the first bracketed PROXY observation. Then it stops (R8): the event
+      owner is never installed, and current-source and capture never run.
+    - The stop starts the shared cleanup end, stops the PROXY child authority (its TERMINAL, timed: M18) and the roles.
+    Both kernel ports record every spawn (M13, M15's re-hash, M21). The composition holds no TopologyAuthority,
+    capability or admission key, derives no key, and has no path to a capture, AdmissionProof, MAC or HANDOFF.
+    A measurement is never gate evidence."""
+    __slots__ = ('_seal', '_binding', '_role_config', '_fixtures', '_proxy_entry', '_proxy_policy', '_budget',
+                 '_clock', '_used')
+
+    def __init__(self, seal, *, binding, role_config, fixtures, proxy_entry, proxy_policy, cleanup_budget):
+        if not _measure_sealed(seal):
+            _fail('MEASURE_DENIED')
+        native = type(fixtures) is _PROBES.NativeProbeFixtures
+        port = _CONFINEMENT.NativeKernelPort if native else _CONFINEMENT.OfflineKernelPort
+        if (type(binding) is not _CONFINEMENT.CompositionBinding
+                or type(role_config) is not _CONFINEMENT.BootstrapConfig or role_config.run_id != binding.runId
+                or type(fixtures) not in (_PROBES.NativeProbeFixtures, _PROBES.OfflineProbeFixtures)
+                or type(getattr(fixtures, 'kernel', None)) is not port or type(role_config.kernel) is not port
+                or type(cleanup_budget) is not CleanupBudget
+                or not callable(getattr(cleanup_budget.clock, 'sample', None))
+                or not callable(proxy_policy)
+                or not (callable(proxy_entry) or callable(getattr(proxy_entry, 'activate_original', None)))):
+            _fail('ADAPTER_DENIED')
+        self._seal, self._binding, self._role_config, self._fixtures = seal, binding, role_config, fixtures
+        self._proxy_entry, self._proxy_policy, self._budget = proxy_entry, proxy_policy, cleanup_budget
+        self._clock, self._used = cleanup_budget.clock, False
+
+    def _monotonic(self):
+        try:
+            sample = self._clock.sample()
+        except Exception:
+            return None
+        return sample[1] if _sample(sample) else None
+
+    def _since(self, began):
+        now = self._monotonic()
+        return now - began if None not in (began, now) and now >= began else None
+
+    def _acquire(self, record, name, operation):
+        """One timed acquisition into RECORD's acquisitions ([name, status, ms, kind]); a failure is recorded with its
+        fixed kind, ends the run (record['ended']) and is raised to the run's stop."""
+        began = self._monotonic()
+        try:
+            value = operation()
+        except Exception as error:
+            kind = _CONFINEMENT.failure_kind(error)
+            record['acquisitions'].append([name, 'FAILED', self._since(began), kind])
+            record['ended'] = kind
+            raise
+        record['acquisitions'].append([name, 'OBSERVED', self._since(began), None])
+        return value
+
+    def run(self):
+        """One measurement (once per composition): {acquisitions, epoch, spawns, waiting, proxy, stop, ended}."""
+        if self._used:
+            _fail('MEASURE_DENIED')
+        self._used = True
+        record = {'acquisitions': [], 'epoch': None, 'spawns': [], 'waiting': None,
+                  'proxy': {'ready': False, 'readyMs': None, 'readyKind': None, 'stop': None, 'terminalMs': None},
+                  'stop': None, 'ended': None}
+        measures = []
+        for kernel in (self._fixtures.kernel, self._role_config.kernel):
+            if not any(kernel is seen for seen, _ in measures):
+                measures.append((kernel, kernel.observe_measurement(self._seal)))
+        roles = authority = None
+        try:
+            for _, measure in measures: measure.phase = 'PROBE'
+            epoch = self._acquire(record, 'probe', lambda: _PROBES.qualify_probe_epoch(
+                self._binding, self._fixtures, self._budget, measure=self._seal))
+            if type(epoch) is not _PROBES.MeasuredProbeEpoch:
+                record['ended'] = 'PROBE_EPOCH_DENIED'
+                return record
+            record['epoch'] = epoch
+            if epoch.ended is not None:
+                record['ended'] = epoch.ended
+                return record
+            for _, measure in measures: measure.phase = 'ROLES'
+            try:
+                roles = self._acquire(record, 'roles', lambda: _CONFINEMENT.bind_original_roles(
+                    self._role_config, self._binding, self._budget, measure=self._seal))
+            except Exception as error:
+                cleanup = getattr(error, 'cleanup', None)
+                roles = cleanup if type(cleanup) is _CONFINEMENT.OriginalRoleSet else None
+                raise
+            finally:
+                if type(roles) is _CONFINEMENT.OriginalRoleSet:
+                    record['waiting'] = roles.observe_waiting_inventory()
+            key = secrets.token_bytes(_MEASUREMENT_KEY_BYTES)
+            authority = self._acquire(record, 'proxy', lambda: _start_proxy_child(
+                roles, self._binding, self._budget, self._proxy_policy(key), key, self._proxy_entry, self._clock))
+            began = self._monotonic()
+            try:
+                authority._ready()
+            except Exception as error:
+                record['proxy'].update(readyMs=self._since(began), readyKind=_CONFINEMENT.failure_kind(error))
+                record['ended'] = record['proxy']['readyKind']
+                return record
+            record['proxy'].update(ready=True, readyMs=self._since(began))
+            self._acquire(record, 'runtime', lambda: _bind_role_runtime_owners(roles, authority))
+        except Exception:
+            pass
+        finally:
+            record['stop'] = self._stop(roles, authority, record['proxy'])
+            record['spawns'] = [dict(row) for _, measure in measures for row in measure.spawns]
+        return record
+
+    def _stop(self, roles, authority, proxy):
+        """The stop (a terminal event: the one shared cleanup end starts): the PROXY child authority's authenticated
+        stop, timed to its TERMINAL (M18), then the roles. Returns the roles' stop status, or None without roles."""
+        try:
+            self._budget.clamp(_MEASUREMENT_STOP_MS)
+        except Exception:
+            pass
+        if authority is not None:
+            began = self._monotonic()
+            try:
+                proxy['stop'] = authority.stop_owned(self._budget.remaining())['status']
+            except Exception as error:
+                proxy['stop'] = _CONFINEMENT.failure_kind(error)
+            proxy['terminalMs'] = self._since(began)
+        if roles is None:
+            return None
+        try:
+            return roles.stop_owned(self._budget.remaining())['status']
+        except Exception as error:
+            return _CONFINEMENT.failure_kind(error)
 
 
 @dataclass(frozen=True)

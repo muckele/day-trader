@@ -157,6 +157,11 @@ final class ScriptedSerialGuest: SerialIO, @unchecked Sendable {
     // items arrive, each UNAVAILABLE with a null value, as a guest with nothing to measure sends them.
     var measurements:[SerialJSON] = MeasurementItem.ids.map { guestMeasurement($0) }
     var measurementDelays:[Int:Int] = [:]
+    // Stage 2 Task 16b-1 (S2-R67 R8): with MEASUREEPOCH set, a MEASURE-mode guest sends its first MEASUREEPOCHAFTER
+    // records, then MEASUREEPOCH receiver requests in catalogue order (each after the previous reply, the positive
+    // window's payload delivered as in the gate), then the remaining records and TERMINAL.
+    var measureEpoch:Int?, measureEpochAfter = 5
+    private var measuring = false
     // Task 16a fix round 1 (S2-R63 m2): host monotonic ms the INIT write takes, so INIT is written after READY was read.
     var initWriteMs = 0
     var measureTerminal:SerialJSON? = .record(["cleanupStatus":.string("UNCERTAIN"),"code":.string("MEASURED"),
@@ -210,6 +215,9 @@ final class ScriptedSerialGuest: SerialIO, @unchecked Sendable {
         sendBody(.handoff,body,afterMs:latencyMs + (handoffDelays[sentHandoffs] ?? 0))
         afterHandoff?(sentHandoffs)
     }
+    private func sendMeasurements(_ range:Range<Int>) {
+        for index in range { send(.measurement,measurements[index],afterMs:latencyMs + (measurementDelays[index + 1] ?? 0)) }
+    }
     private func respond(_ kind:SerialRecordKind,_ value:SerialJSON) throws {
         switch kind {
         case .hostInit:
@@ -217,10 +225,14 @@ final class ScriptedSerialGuest: SerialIO, @unchecked Sendable {
             binding = value["binding"] ?? .null
             onInit?()
             if value["mode"]?.stringValue == "MEASURE" {
-                for (index,record) in measurements.enumerated() {
-                    send(.measurement,record,afterMs:latencyMs + (measurementDelays[index + 1] ?? 0))
+                measuring = true
+                if let epoch = measureEpoch, epoch > 0 {
+                    sendMeasurements(0..<min(measureEpochAfter,measurements.count))
+                    send(.receiverRequest,request(1),afterMs:latencyMs)
+                } else {
+                    sendMeasurements(0..<measurements.count)
+                    if let measureTerminal { send(.terminal,measureTerminal,afterMs:latencyMs) }
                 }
-                if let measureTerminal { send(.terminal,measureTerminal,afterMs:latencyMs) }
             }
         case .challenge:
             challenges.append(value["challenge"]?.stringValue ?? "")
@@ -232,7 +244,13 @@ final class ScriptedSerialGuest: SerialIO, @unchecked Sendable {
                 let nonce = Self.nonce(index)
                 for payload in positivePayloads?(nonce) ?? [receiverPayload(nonce)] { receiver.handle(stream:PayloadStream(payload)) }
             }
-            if number < 2 * rows.count {
+            if measuring {
+                if number < (measureEpoch ?? 0) { send(.receiverRequest,request(number + 1),afterMs:latencyMs) }
+                else {
+                    sendMeasurements(min(measureEpochAfter,measurements.count)..<measurements.count)
+                    if let measureTerminal { send(.terminal,measureTerminal,afterMs:latencyMs) }
+                }
+            } else if number < 2 * rows.count {
                 send(.receiverRequest,request(number + 1),afterMs:latencyMs + (requestDelays[number + 1] ?? 0))
             } else {
                 try sendHandoff()

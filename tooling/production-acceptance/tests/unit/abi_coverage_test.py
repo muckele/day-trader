@@ -1395,7 +1395,9 @@ TOPOLOGY_PORT_TEXT_LITERALS = {
 # Every open(...) call in topology.py, in source order per enclosing qualname: (path, flags) unparsed. Ruling S2-R24
 # adds the device source's one read beyond NATIVE_OBSERVATION_PATHS, the virtio_blk disk's 'ro', with the same flags.
 TOPOLOGY_PORT_OPEN_CALLS = {'NativeTopologyObservationPort._read_fixed': [('path', '_OBSERVATION_FLAGS')],
-                            'NativeGuestDeviceSource._read_only': [('path', '_OBSERVATION_FLAGS')]}
+                            'NativeGuestDeviceSource._read_only': [('path', '_OBSERVATION_FLAGS')],
+                            # Task 16b-1 (M20): the measurement accessor reads the same 'ro' with the same flags.
+                            'NativeGuestDeviceSource._ro_value': [('path', '_OBSERVATION_FLAGS')]}
 # The port's classes and module functions; with no Linux value spelled in them, their bodies hold only these ints.
 TOPOLOGY_PORT_CLASSES = ('_ObservedBytes', 'NativeTopologyObservationPort', 'NativeGuestDeviceSource')
 TOPOLOGY_PORT_FUNCTIONS = ('select_native_topology_port',)
@@ -1403,6 +1405,9 @@ TOPOLOGY_PORT_BODY_INTS = {
     '_ObservedBytes.__init__': [0],                    # reading starts at offset 0
     '_ObservedBytes.read': [0],                        # a read size is a non-negative int
     'NativeGuestDeviceSource._read_only': [1],         # S2-R24: exactly one disk in the virtio_blk device
+    # Task 16b-1 (M20): one virtio_blk device, exactly one disk, its name; the integer group of its 'ro' text.
+    'NativeGuestDeviceSource.measure': [1, 0, 1, 0, 0, 0, 0],
+    'NativeGuestDeviceSource._ro_value': [1],
     'NativeTopologyObservationPort._bounded': [0, 1],  # 0 bytes read so far; one byte past the limit is an overrun
 }
 
@@ -1641,7 +1646,9 @@ BOOTSTRAP_BODY_INTS = {
     'Bootstrap._gate': [1],                     # one more answered current check
     'Bootstrap._session': [0],                  # the sample's wall half (M01)
     'Bootstrap._final_code': [1],               # STOPPED only at generation 1
-    'Bootstrap._compose': [1],                  # Task 12b (R-12b-4): ARGV['PROXY'][1], the proxy program's pin path
+    # Task 12b (R-12b-4): ARGV['PROXY'][1], the proxy program's pin path; Task 16b-1 moved it into the policy builder
+    # GATE and MEASURE share.
+    'Bootstrap._proxy_policy': [1],
     'main': [1],                                # PID 1
     'LinuxBootstrapCalls.syscall': [0],         # libc syscall(2) returns -1 with errno set on failure
     'LinuxBootstrapCalls.read_file': [1],       # one byte past the limit proves it exceeded
@@ -1733,9 +1740,13 @@ MEASURE_STRUCTURAL = {
     '_CAPABILITY_HEX': "re.compile('[0-9a-f]{16,}')",
     '_DEVICE': "re.compile('(0|[1-9][0-9]{0,9}):(0|[1-9][0-9]{0,9})')",
     '_FIELD_NAME': "re.compile('([a-z_]+):')",
-    '_SEAL_TOKEN': 'object()',
+    '_CODE': "re.compile('(?=[A-Z0-9_]*[G-Z_])[A-Z][A-Z0-9_]{0,63}')",
+    # Task 16b-1: the record the measurement composition runs before (S2-R67 R8), M20, and the composition's items.
+    '_COMPOSED_FROM': "'M06'",
     '_ITEMS': ("{'M01': _m01, 'M02': _m02, 'M03': _m03, 'M04': _m04, 'M05': _m05, 'M16': _m16, 'M17': _m17, "
-               "'M19': _m19, 'M23': _m23, 'M26': _m26}"),
+               "'M19': _m19, 'M20': _m20, 'M23': _m23, 'M26': _m26}"),
+    '_COMPOSED_ITEMS': ("{'M12': _m12, 'M13': _m13, 'M14': _m14, 'M15': _m15, 'M18': _m18, 'M21': _m21, "
+                        "'M22': _m22}"),
 }
 MEASURE_IMPORTS = ('dataclass', 'hashlib', 're')
 MEASURE_FUNCTION_IMPORTS = {'LinuxMeasureCalls.__init__': ('os', 'select'), '_m26': ('zlib',)}
@@ -1774,6 +1785,14 @@ MEASURE_BODY_INTS = {
     '_m16': [1, 0],                             # fdinfo_facts' (flags, targets) second half; the first tfd: line
     '_m17': [1, 1],                             # the directory and the reserved number are each listed once
     '_m23': [16, 16],                           # seq_put_hex_ll(.., 16) capability sets are hex (fs/proc/array.c:307)
+    # Task 16b-1: positions in the composition's own rows ([name, status, ms, kind] acquisitions; [fd, class, flags]
+    # waiting rows), the last PROXY spawn ([-1]) and "another thread was alive" (> 1).
+    '_compose': [0, 1],                         # a failure's one argument, its code
+    '_composed': [0],
+    '_m12': [0, 1, 2],
+    '_m15': [0, 1, 2, 3],
+    '_m18': [1],
+    '_m21': [1],
     'main': [0],                                # returns 0 once all 28 records are sent
 }
 # The measurement forks, execs and spawns nothing, makes no syscall or ioctl, derives no key and never composes or

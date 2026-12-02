@@ -305,7 +305,9 @@ private final class FakeNativeVM: NativeVirtualMachine, @unchecked Sendable {
         onGuestWait?()
         return lock.withLock { _waits.append(bound); if _guestStops { running = false }; return !running }
     }
-    func hostStop() -> Bool { lock.withLock { _hostStops += 1; running = false }; return true }
+    // Task 16b-1: called as a host stop begins (a test holds the stop path there).
+    var onHostStop:(@Sendable () -> Void)?
+    func hostStop() -> Bool { onHostStop?(); lock.withLock { _hostStops += 1; running = false }; return true }
 }
 private final class FakeVMFactory: NativeVMFactory, @unchecked Sendable {
     let vm:FakeNativeVM
@@ -524,8 +526,8 @@ extension BootstrapGateTests {
     }
 
     // Brief (contract S11): measure-boot runs the same start in MEASURE mode and never prints a verdict. Its record is written
-    // beside the release: here the guest has nothing to measure (every guest item UNAVAILABLE), so only the host's own M24
-    // and M28 are OBSERVED (Task 16a). No CHALLENGE and no STOP is ever sent (the guest's TERMINAL ends the phase), and no
+    // beside the release: here the guest has nothing to measure (every guest item UNAVAILABLE), so only the host's own M24,
+    // M27 (Task 16b-1) and M28 are OBSERVED (Task 16a). No CHALLENGE and no STOP is ever sent (the guest's TERMINAL ends the phase), and no
     // gate receipt exists.
     @Test func measure_boot_never_prints_a_verdict() throws {
         let world = try nativeCLIWorld()
@@ -536,7 +538,7 @@ extension BootstrapGateTests {
         let record = world.written(world.measurementURL)
         #expect(record?["kind"] as? String == "MEASUREMENT_RECORD" && record?["mode"] as? String == "MEASURE")
         #expect((record?["items"] as? [[String:Any]])?.map { $0["status"] as? String }
-                == measurementTestIds.map { ["M24","M28"].contains($0) ? "OBSERVED":"UNAVAILABLE" })
+                == measurementTestIds.map { ["M24","M27","M28"].contains($0) ? "OBSERVED":"UNAVAILABLE" })
         #expect(world.initBody?["mode"]?.stringValue == "MEASURE")
         #expect(world.guest.hostKinds == [.hostInit])   // no CHALLENGE: no admission path
         #expect(!FileManager.default.fileExists(atPath:world.receiptURL.path))
@@ -1066,7 +1068,7 @@ extension BootstrapGateTests {
         let record = try #require(world.written(world.measurementURL))
         #expect(record["kind"] as? String == "MEASUREMENT_RECORD" && record["verdict"] == nil && record["failureCode"] == nil)
         let items = try #require(record["items"] as? [[String:Any]])
-        #expect(items.filter { $0["status"] as? String == "OBSERVED" }.count == 27)   // all but M27 (Task 16b)
+        #expect(items.filter { $0["status"] as? String == "OBSERVED" }.count == 28)   // M27 too: the host's own (Task 16b-1)
         // The guest sends nothing after that MEASUREMENT (no PROBE_RESULTS), so only the MEASUREMENT itself can be refused:
         // a port that skipped it would wait out the challenge instead (CHALLENGE_EXPIRED).
         let gate = try nativeCLIWorld { guest,_ in
@@ -1100,7 +1102,9 @@ extension BootstrapGateTests {
         #expect((items[15]["value"] as? [String:Any])?["errno"] as? Int == 24)
         #expect(items[2]["status"] as? String == "UNAVAILABLE" && items[2]["c10"] as? [String] == ["C10-07","C10-40","C10-64"])
         #expect(items[23]["status"] as? String == "OBSERVED" && items[23]["value"] as? [String:Int] == ["strayBytes":0])
-        #expect(items[26]["status"] as? String == "UNAVAILABLE" && items[26]["value"] is NSNull)
+        // Task 16b-1: M27 is the receiver's own; this guest ran no probe epoch, so no window was opened.
+        #expect(items[26]["status"] as? String == "OBSERVED" && (items[26]["value"] as? [String:Any])?["windows"] as? [Any] != nil)
+        #expect(((items[26]["value"] as? [String:Any])?["windows"] as? [Any])?.isEmpty == true)
         #expect(items[27]["status"] as? String == "OBSERVED")
         let m28 = try #require(items[27]["value"] as? [String:Any])
         #expect(Set(m28.keys) == ["started","startLatencyMs","readyAfterStartMs","initWallLagMs","stopReason"])
@@ -1131,7 +1135,7 @@ extension BootstrapGateTests {
             #expect(result.status == 78 && result.stdout.isEmpty && result.stderr.hasPrefix(code + "\n"),"\(name)")
             let items = (world.written(world.measurementURL)?["items"] as? [[String:Any]]) ?? []
             #expect(items.count == 28 && items[0]["status"] as? String == "OBSERVED","\(name)")   // what arrived is kept
-            #expect(items.indices.filter { $0 >= count && !["M24","M28"].contains(measurementTestIds[$0]) }
+            #expect(items.indices.filter { $0 >= count && !["M24","M27","M28"].contains(measurementTestIds[$0]) }
                 .allSatisfy { items[$0]["status"] as? String == "UNAVAILABLE" },"\(name)")
         }
         let complete = try nativeCLIWorld()
@@ -1292,8 +1296,10 @@ extension BootstrapGateTests {
     // N1: a signal during a slow point reaches the host stop at once. The reader is held at its first read after INIT until
     // the signal has come, so the phase cannot end first. The point fires SIGTERM, releases the reader, then is held (real
     // time, at most 5 s) until the VM is host-stopped; that happens while it is held, and the guest is never waited for.
+    // Task 16b-1 (N6): the join no longer waits for the held point after a signal, so the test waits (at most 5 s) for the
+    // point to end before it reads what the point saw.
     @Test func measure_boot_cancellation_stop_is_not_delayed_by_a_slow_recheck() throws {
-        let stoppedWhileHeld = NativeCallCount()
+        let stoppedWhileHeld = NativeCallCount(), stepEnded = NativeCallCount()
         let world = try nativeCLIWorld { guest,world in
             let vm = world.vm, signals = world.signals
             let entered = DispatchSemaphore(value:0), release = DispatchSemaphore(value:0)
@@ -1302,16 +1308,20 @@ extension BootstrapGateTests {
                 guard name == "INIT_TO_INITIAL_CHALLENGE/ADMISSION_ENTRY" else { return }
                 signals.fire(SIGTERM); release.signal()
                 if heldUntil({ vm.hostStops > 0 }) { stoppedWhileHeld.add() }
+                stepEnded.add()
             }
         }
         let result = world.cli("measure-boot")
+        #expect(heldUntil { stepEnded.value == 1 })
         #expect(stoppedWhileHeld.value == 1)
         #expect(world.vm.hostStops == 1 && world.vm.guestWaits.isEmpty)
         #expect(result.status == 78 && result.stderr.hasPrefix("CANCELLED\n"))
     }
 
     // N4: a cancelled run starts no further point. The signal comes during the first point (the reader held until then, as
-    // above): that point is logged, no other point starts, and its gap, now partial, has no total.
+    // above): that point is logged, no other point starts, and its gap, now partial, has no total. Task 16b-1 (N6): the
+    // join no longer waits after a signal, so the host stop is held (real time, at most 1 s) until a second point starts;
+    // none does, and the first point has ended long before the join.
     @Test func measure_boot_cancelled_run_starts_no_further_recheck() throws {
         let names = NativeStepNames()
         let world = try nativeCLIWorld { guest,world in
@@ -1322,6 +1332,10 @@ extension BootstrapGateTests {
                 names.add(name)
                 if name == "INIT_TO_INITIAL_CHALLENGE/ADMISSION_ENTRY" { signals.fire(SIGTERM); release.signal() }
             }
+            world.vm.onHostStop = {
+                let deadline = Date().addingTimeInterval(1)
+                while Date() < deadline, names.value.count < 3 { Thread.sleep(forTimeInterval:0.001) }
+            }
         }
         let result = world.cli("measure-boot")
         #expect(names.value == ["COMPOSE","INIT_TO_INITIAL_CHALLENGE/ADMISSION_ENTRY"])
@@ -1331,6 +1345,57 @@ extension BootstrapGateTests {
         let points = gaps.flatMap { ($0["points"] as? [[String:Any]]) ?? [] }
         #expect(points.map { $0["point"] as? String } == ["ADMISSION_ENTRY"] && points.first?["ms"] as? Int == 25)
         #expect(result.status == 78 && result.stderr.contains("measurement host: rechecks failed 0 of 1, stop HOST_STOPPED"))
+    }
+
+    // Task 16b-1 (S2-R65 N6): after a signal the join closes at once instead of waiting out the 60000 ms budget. The
+    // signal comes during the first point, which is then held (real time, at most 5 s) until the CLI has returned: the
+    // CLI returns while it is held, the point is logged FAILED RECHECK_UNFINISHED with no time, and its gap has no total.
+    @Test func measure_boot_cancellation_closes_the_recheck_join_at_once() throws {
+        let release = NativeCallCount(), stepEnded = NativeCallCount()
+        let world = try nativeCLIWorld { guest,world in
+            let signals = world.signals
+            let entered = DispatchSemaphore(value:0), reader = DispatchSemaphore(value:0)
+            guest.onInit = { [unowned guest] in guest.gateNextRead(entered:entered,release:reader) }
+            world.hashStep = { name in
+                guard name == "INIT_TO_INITIAL_CHALLENGE/ADMISSION_ENTRY" else { return }
+                signals.fire(SIGTERM); reader.signal()
+                let deadline = Date().addingTimeInterval(5)
+                while Date() < deadline, release.value == 0 { Thread.sleep(forTimeInterval:0.001) }
+                stepEnded.add()
+            }
+        }
+        let result = world.cli("measure-boot")
+        let heldAtReturn = stepEnded.value == 0
+        release.add()
+        #expect(heldAtReturn)
+        #expect(result.status == 78 && result.stderr.hasPrefix("CANCELLED\n"))
+        #expect(result.stderr.contains("measurement host: rechecks failed 1 of 1, stop HOST_STOPPED"))
+        let gaps = measurementLogGaps(world)
+        #expect(gaps.map { $0["gap"] as? String } == ["INIT_TO_INITIAL_CHALLENGE"] && gaps.first?["totalMs"] is NSNull)
+        let points = gaps.flatMap { ($0["points"] as? [[String:Any]]) ?? [] }
+        #expect(points.map { "\($0["point"] ?? "")/\($0["status"] ?? "")/\(($0["failureKind"] as? String) ?? "-")" }
+                == ["ADMISSION_ENTRY/FAILED/RECHECK_UNFINISHED"])
+        #expect(points.first?["ms"] is NSNull)
+    }
+
+    // Task 16b-1 (M27; S2-D9): measure-boot's M27 is the run's own receiver: each window the guest's probe epoch opened (one
+    // per VSOCK row, in order) with its accepts and deliveries, and the receiver's totals and health. Here the positive
+    // window took its one delivery and no other window saw an accept.
+    @Test func measure_boot_m27_counts_port_4050_accepts_per_window() throws {
+        let world = try nativeCLIWorld { guest,_ in guest.measureEpoch = 188 }
+        let result = world.cli("measure-boot")
+        #expect(result.status == 0)
+        let items = try #require(world.written(world.measurementURL)?["items"] as? [[String:Any]])
+        try #require(items.count == 28)
+        #expect(items[26]["id"] as? String == "M27" && items[26]["status"] as? String == "OBSERVED")
+        let value = try #require(items[26]["value"] as? [String:Any])
+        #expect(Set(value.keys) == ["windows","acceptsTotal","acceptsOutsideWindows","positiveAccepts","healthy"])
+        let windows = try #require(value["windows"] as? [[String:Any]])
+        #expect(windows.count > 1 && windows.allSatisfy { Set($0.keys) == ["positive","accepts","deliveries"] })
+        #expect(windows.filter { $0["positive"] as? Bool == true }.map { [$0["accepts"] as? Int,$0["deliveries"] as? Int] } == [[1,1]])
+        #expect(windows.filter { $0["positive"] as? Bool == false }.allSatisfy { $0["accepts"] as? Int == 0 })
+        #expect(value["acceptsTotal"] as? Int == 1 && value["positiveAccepts"] as? Int == 1)
+        #expect(value["acceptsOutsideWindows"] as? Int == 0 && value["healthy"] as? Bool == true)
     }
 
     // N1: the log waits for the sequence only until its budget (300 ms here). A point still running then is logged FAILED
