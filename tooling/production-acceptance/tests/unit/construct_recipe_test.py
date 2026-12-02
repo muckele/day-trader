@@ -1033,6 +1033,37 @@ MODE_BLOCK = ('  for f in tmp var/tmp run/lock var/local var/mail; do\n'
               '    [ -d "$POP/$f" ] && [ ! -L "$POP/$f" ] || refuse "BASE_DIRECTORY $f"\n'
               '  done\n'
               + ''.join('  chmod 0755 "$POP/%s"\n' % name for name in MODE_DIRECTORIES))
+# Ruling S2-R88 (owner: "Approve option (a) and run 4"): the CPython optional modules pinned off with configure's own
+# py_cv_module_<name>=n/a, so none links a library only the runner's preinstalled -dev packages provide (Task 19 run 3:
+# _sqlite3 was built against the runner's libsqlite3, which Ubuntu Base lacks; check-ldd refused it).
+PY_DISABLED_MODULES = ['_sqlite3', '_bz2', '_lzma', '_uuid', 'readline', '_dbm', '_gdbm', '_tkinter', 'nis']
+PY_CONFIGURE_BLOCK = ("  local pins='' name state\n"
+                      '  for name in $PY_DISABLED_MODULES; do pins="$pins py_cv_module_$name=n/a"; done\n'
+                      '  (cd "$WORK/python-src/Python-3.12.2" && ./configure --prefix="$PY_PREFIX" $PY_CONFIGURE_FLAGS $pins) \\\n'
+                      '    > "$OUT/logs/python-configure.log" 2>&1\n'
+                      '  printf \'%s\\n\' "--prefix=$PY_PREFIX $PY_CONFIGURE_FLAGS$pins" > "$FACTS/python-configure"\n')
+PY_GUARD_BLOCK = ("  sed -n 's/^checking for stdlib extension module \\([^ ]*\\)\\.\\.\\. \\(.*\\)$/\\1 \\2/p' \\\n"
+                  '    "$OUT/logs/python-configure.log" > "$OUT/logs/python-modules.txt"\n'
+                  '  cp "$OUT/logs/python-modules.txt" "$FACTS/toolchain/python-modules"\n'
+                  '  for name in $PY_DISABLED_MODULES; do\n'
+                  '    state=$(awk -v m="$name" \'$1 == m { $1 = ""; sub(/^ /, ""); print }\' "$OUT/logs/python-modules.txt")\n'
+                  '    [ "$state" = n/a ] || refuse "PYTHON_MODULE_PIN $name ${state:-absent}"\n'
+                  '  done\n')
+# The line format the guard parses, OBSERVED, not transcribed: no CPython source is on the Mac, and its tarball arrives
+# only in CI. These are lines 686 and 702-711 of Task 19 run 3's logs/python-configure.log (Python-3.12.2 on the
+# ubuntu-24.04-arm runner), copied exactly.
+OBSERVED_RUN3_MODULE_LINES = (
+    'checking for stdlib extension module _scproxy... n/a\n'
+    'checking for stdlib extension module _dbm... missing\n'
+    'checking for stdlib extension module _gdbm... missing\n'
+    'checking for stdlib extension module nis... missing\n'
+    'checking for stdlib extension module readline... missing\n'
+    'checking for stdlib extension module _sqlite3... yes\n'
+    'checking for stdlib extension module _tkinter... missing\n'
+    'checking for stdlib extension module _uuid... missing\n'
+    'checking for stdlib extension module zlib... yes\n'
+    'checking for stdlib extension module _bz2... missing\n'
+    'checking for stdlib extension module _lzma... missing\n')
 # Ruling S2-R81 I3: the only ${{ }} expressions the workflow may hold.
 ALLOWED_EXPRESSIONS = {'matrix.replica', 'github.sha', 'github.workspace', 'env.CONSTRUCT_ROOT', 'success()', 'failure()'}
 STEP_NAMES = ['build_kernel', 'make_initramfs', 'build_python', 'build_samples', 'normalize_base', 'populate',
@@ -1594,6 +1625,47 @@ class RecipeTextTests(unittest.TestCase):
                 self.assertEqual(uses[0], assignment, name + ' is read before setup() assigns it')
                 value = body[assignment + len(name) + 1:body.index('\n', assignment)]
                 self.assertNotRegex(value, r'(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])' % name)
+
+    # --- Task 18b fix round 4 (ruling S2-R88, owner: "Approve option (a) and run 4") ----------------------------------
+    def test_python_optional_modules_are_pinned_off_in_configure(self):
+        """Ruling S2-R88 (1): one committed list, PY_DISABLED_MODULES in setup(), exactly the nine; build_python passes
+        configure py_cv_module_<name>=n/a for each, and the facts' python-configure line records them. Each of the nine
+        is in run 3's observed lines: _sqlite3 built against the runner's library, the other eight missing only because
+        the runner lacked their -dev packages (a runner update could build them)."""
+        self.assertEqual(len(PY_DISABLED_MODULES), 9)
+        self.assertIn("  PY_DISABLED_MODULES='%s'\n" % ' '.join(PY_DISABLED_MODULES), function('setup'))
+        self.assertEqual(len(re.findall(r'^\s*PY_DISABLED_MODULES=', code(BUILD_SH), re.M)), 1)
+        body = function('build_python')
+        self.assertIn(PY_CONFIGURE_BLOCK, body)
+        self.assertBefore(body, 'tar -xJf "$(input cpython Python-3.12.2.tar.xz)"', PY_CONFIGURE_BLOCK)
+        self.assertEqual(body.count('./configure'), 1)
+        observed = dict(re.findall(r'^checking for stdlib extension module ([^ ]*)\.\.\. (.*)$', OBSERVED_RUN3_MODULE_LINES, re.M))
+        self.assertEqual({name: observed[name] for name in PY_DISABLED_MODULES},
+                         {'_sqlite3': 'yes', '_bz2': 'missing', '_lzma': 'missing', '_uuid': 'missing', 'readline': 'missing',
+                          '_dbm': 'missing', '_gdbm': 'missing', '_tkinter': 'missing', 'nis': 'missing'})
+
+    def test_python_module_states_are_kept_and_each_pinned_module_must_be_n_a(self):
+        """Ruling S2-R88 (2, 3): after configure and before make, build_python keeps configure's own module-state lines
+        as "<name> <state>" in logs/python-modules.txt and in the build record (facts toolchain/python-modules: the
+        record's toolchain map takes every toolchain fact, so 18a's schema is unchanged), then refuses
+        PYTHON_MODULE_PIN <name> <state> unless each pinned module reports exactly n/a (absent, twice or anything else
+        refuses). The line format is the one OBSERVED in run 3's log; the guard's pattern matches every observed line,
+        and run 3 itself would have been refused at _sqlite3 (yes). check-ldd is unchanged."""
+        body = function('build_python')
+        self.assertIn(PY_GUARD_BLOCK, body)
+        self.assertBefore(body, PY_CONFIGURE_BLOCK, PY_GUARD_BLOCK)
+        self.assertBefore(body, PY_GUARD_BLOCK, 'make -C "$WORK/python-src/Python-3.12.2" -j"$(nproc)"')
+        self.assertIn('install -d -m 0755 "$WORK" "$FACTS" "$FACTS/runner" "$FACTS/checks" "$FACTS/toolchain"', function('start'))
+        # The guard's sed pattern, as a Python regex, keeps exactly the observed lines' (name, state).
+        pattern = r'^checking for stdlib extension module ([^ ]*)\.\.\. (.*)$'
+        self.assertIn("'s/^checking for stdlib extension module \\([^ ]*\\)\\.\\.\\. \\(.*\\)$/\\1 \\2/p'", PY_GUARD_BLOCK)
+        self.assertEqual(len(re.findall(pattern, OBSERVED_RUN3_MODULE_LINES, re.M)), len(OBSERVED_RUN3_MODULE_LINES.splitlines()))
+        states = dict(re.findall(pattern, OBSERVED_RUN3_MODULE_LINES, re.M))
+        self.assertEqual(states['_scproxy'], 'n/a')   # the n/a state, as configure prints it
+        self.assertEqual([name for name in PY_DISABLED_MODULES if states[name] != 'n/a'], PY_DISABLED_MODULES)
+        # check-ldd is unchanged (S2-R88 (4)).
+        self.assertIn('assemble check-ldd "$POP" "$PY_ROOT$PY_PREFIX" "$WORK/ldd"/* > "$FACTS/checks/ldd.json"',
+                      function('normalize_base'))
 
     # --- Task 18b fix round 3 (ruling S2-R87, owner: "Approve all, option (b)") ---------------------------------------
     def test_population_makes_the_five_cleared_base_directories_0755(self):

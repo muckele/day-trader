@@ -53,6 +53,10 @@ setup() {
   PY_ROOT=$WORK/python-root
   E2FSPROGS_VERSION=1.47.0
   PY_CONFIGURE_FLAGS='--without-ensurepip --disable-test-modules'
+  # S2-R88: CPython's optional modules pinned off (configure's py_cv_module_<name>=n/a), the one committed list. Each
+  # would otherwise be built from whatever -dev package the runner has preinstalled and link a library Ubuntu Base may
+  # lack (Task 19 run 3: _sqlite3 and libsqlite3). build_python refuses unless configure reports each n/a.
+  PY_DISABLED_MODULES='_sqlite3 _bz2 _lzma _uuid readline _dbm _gdbm _tkinter nis'
   SAMPLE_CFLAGS='-static -nostdlib -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables -fno-ident -s -Os'
   # S2-R81 m5: the free space start requires on each file system holding OUT or WORK: 16 GiB. INFERENCE: the run holds
   # about 10-11 GB at once (sources, build trees, the population and its two check-pass tars, the 1 GiB base, the
@@ -201,9 +205,23 @@ check_pyc_flags() {
 build_python() {
   install -d -m 0755 "$WORK/python-src" "$WORK/ldd"
   tar -xJf "$(input cpython Python-3.12.2.tar.xz)" -C "$WORK/python-src"
-  (cd "$WORK/python-src/Python-3.12.2" && ./configure --prefix="$PY_PREFIX" $PY_CONFIGURE_FLAGS) \
+  local pins='' name state
+  for name in $PY_DISABLED_MODULES; do pins="$pins py_cv_module_$name=n/a"; done
+  (cd "$WORK/python-src/Python-3.12.2" && ./configure --prefix="$PY_PREFIX" $PY_CONFIGURE_FLAGS $pins) \
     > "$OUT/logs/python-configure.log" 2>&1
-  printf '%s\n' "--prefix=$PY_PREFIX $PY_CONFIGURE_FLAGS" > "$FACTS/python-configure"
+  printf '%s\n' "--prefix=$PY_PREFIX $PY_CONFIGURE_FLAGS$pins" > "$FACTS/python-configure"
+  # S2-R88's guard. Every module state configure printed, as "<name> <state>", is kept in logs/ and in the build record
+  # (facts toolchain/python-modules); then each pinned module must report exactly n/a, else PYTHON_MODULE_PIN. The line
+  # format, "checking for stdlib extension module <name>... <state>", is as OBSERVED in Task 19 run 3's
+  # logs/python-configure.log (for example "... _scproxy... n/a", "... _sqlite3... yes"), not transcribed from CPython's
+  # source; a line in any other form leaves its module absent, which refuses.
+  sed -n 's/^checking for stdlib extension module \([^ ]*\)\.\.\. \(.*\)$/\1 \2/p' \
+    "$OUT/logs/python-configure.log" > "$OUT/logs/python-modules.txt"
+  cp "$OUT/logs/python-modules.txt" "$FACTS/toolchain/python-modules"
+  for name in $PY_DISABLED_MODULES; do
+    state=$(awk -v m="$name" '$1 == m { $1 = ""; sub(/^ /, ""); print }' "$OUT/logs/python-modules.txt")
+    [ "$state" = n/a ] || refuse "PYTHON_MODULE_PIN $name ${state:-absent}"
+  done
   make -C "$WORK/python-src/Python-3.12.2" -j"$(nproc)" > "$OUT/logs/python-build.log" 2>&1
   SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH make -C "$WORK/python-src/Python-3.12.2" install DESTDIR="$PY_ROOT" \
     > "$OUT/logs/python-install.log" 2>&1
