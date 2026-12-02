@@ -130,7 +130,9 @@ def bootstrap_vectors(case):
 
     - init: bootstrap_entry_test's INIT (test values only), whose exact canonical bytes the guest's own INIT reader
       accepts here, with the inputs the host builds it from: the catalogue rows in order with each row's helper sample
-      (or None) and each sample's digest (the NO_SAMPLE_DIGEST rule is the host builder's to apply);
+      (or None) and each sample's digest (the NO_SAMPLE_DIGEST rule is the host builder's to apply); and measureBody,
+      the same INIT in MEASURE mode, which carries no capabilityHex, as the guest's reader accepts it with no capability
+      (Task 17 checkpoint review m5, S2-R60 Q2, S2-R74);
     - receiverExchanges: requests the guest's ReceiverAuthority built for four rows (the first VSOCK row, the positive
       control, the first IPV4 and the first IPV6 row), each with the reply it accepted;
     - probeBases: the bases a PROBE_RESULTS row may carry; hostRecordWaitMs: the guest's wait for each host record."""
@@ -146,6 +148,16 @@ def bootstrap_vectors(case):
     case.assertEqual((accepted.mode, accepted.host_wall_ms, dict(accepted.pins)),
                      ('GATE', init['hostWallMs'], init['programPins']))
     case.assertEqual(decode(encode_record(0x01, body)), (0x01, body))
+    measure_body = canonical(be.measure_init())
+    measuring = e.Bootstrap(be.Calls(be.Host(be.measure_init(), first=[])))
+    measuring._serial()
+    measuring._send(e.frames.READY, {'version': 1})
+    try:
+        read = measuring._read_init()
+        measured = (read.mode, read.capability, read.host_wall_ms)
+    except e.BootstrapError as error:
+        measured = error.code
+    case.assertEqual(measured, ('MEASURE', None, init['hostWallMs']))
     rows = init['receiverInventory']['rows']
     case.assertEqual([(row['probeId'], row['operationId']) for row in rows],
                      [(name, operation) for name, probe in p.PROBES.items() for operation in probe.operations])
@@ -190,7 +202,8 @@ def bootstrap_vectors(case):
         attested = inventory[index].family != 'VSOCK'
         case.assertEqual(counts, (None, None) if attested else (0, int(operations[index] == POSITIVE_OPERATION)))
     case.assertEqual(len(exchanges), 8)
-    return {'init': {'inputs': inputs, 'body': body.decode('ascii')}, 'receiverExchanges': exchanges,
+    return {'init': {'inputs': inputs, 'body': body.decode('ascii'), 'measureBody': measure_body.decode('ascii')},
+            'receiverExchanges': exchanges,
             'probeBases': sorted(p.BASES), 'positiveOperation': POSITIVE_OPERATION,
             'hostRecordWaitMs': e._HOST_RECORD_WAIT_MS, 'stopCleanupMs': e._STOP_CLEANUP_MS}
 

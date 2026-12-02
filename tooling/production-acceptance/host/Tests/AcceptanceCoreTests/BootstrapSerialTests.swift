@@ -81,7 +81,8 @@ func serialVectorInventory() throws -> ReceiverInventory {
     return try ReceiverInventory.build(catalogue:catalogue,
                                        sampleDigests:try #require(inputs["sampleDigests"] as? [String:String]))
 }
-// The host INIT built from the shared vector's inputs (test values only), with optional overrides.
+// The host INIT built from the shared vector's inputs (test values only), with optional overrides. By default a GATE
+// INIT carries the vector's capability and a MEASURE INIT none (S2-R60 Q2; Task 17 checkpoint review m5, S2-R74).
 func serialVectorInit(proxy:BootstrapInit.ProxyPolicy? = nil, pins:[String:String]? = nil, hostWallMs:Int? = nil,
                       capability:Data? = nil, mode:BootstrapInit.Mode = .gate) throws -> BootstrapInit {
     let inputs = try serialInitInputs()
@@ -91,7 +92,7 @@ func serialVectorInit(proxy:BootstrapInit.ProxyPolicy? = nil, pins:[String:Strin
     let origins = try #require(policy["origins"] as? [String:String])
     func number(_ value:Any?) throws -> Int { try #require((value as? NSNumber)?.intValue) }
     return try BootstrapInit.build(mode:mode,
-        capability:capability ?? serialBytes(try #require(inputs["capabilityHex"] as? String)),
+        capability:try capability ?? (mode == .measure ? Data() : serialBytes(try #require(inputs["capabilityHex"] as? String))),
         binding:.init(runID:binding["runId"] as! String,manifestDigest:binding["manifestDigest"] as! String,
                       configIdentity:binding["configIdentity"] as! String,
                       rolePolicyDigest:binding["rolePolicyDigest"] as! String,
@@ -451,6 +452,25 @@ final class SerialCountingNonces: BootstrapNonceSource, @unchecked Sendable {
                                (Array(catalogue.dropLast()),digests)] {
             #expect(throws:VMFailure.admissionUnavailable) { _ = try ReceiverInventory.build(catalogue:rows,sampleDigests:samples) }
         }
+    }
+
+    // Task 17 checkpoint review m5 (S2-R60 Q2; ruling S2-R74; contract S7): a MEASURE INIT carries no capability. Built
+    // without one, it is exactly the vector's measureBody, which the guest's own INIT reader accepts with no capability;
+    // a capability is refused in MEASURE mode before anything is sent, and a GATE INIT still needs its 32 bytes. The GATE
+    // INIT is unchanged byte for byte (init_vector_matches_python_and_carries_the_five_key_proxy_policy).
+    @Test func measure_init_vector_matches_python_and_carries_no_capability() throws {
+        let initial = try #require(try serialHostVector()["init"] as? [String:Any])
+        let python = Data(try #require(initial["measureBody"] as? String).utf8)
+        let built = try? serialVectorInit(mode:.measure)
+        #expect(built?.serialBody == python)
+        #expect(built?.mode == .measure)
+        let value = built.flatMap { try? SerialJSON.parseCanonical($0.serialBody) }
+        #expect(value?.keys == ["version","mode","profile","binding","bootstrapComposition","runtimeIdentity","proxyPolicy",
+                                "receiverInventory","programPins","hostWallMs"])
+        for capability in [Data(repeating:7,count:32),Data(repeating:7,count:31),Data([7])] {
+            #expect(throws:VMFailure.admissionUnavailable,"\(capability.count)") { _ = try serialVectorInit(capability:capability,mode:.measure) }
+        }
+        #expect(throws:VMFailure.admissionUnavailable) { _ = try serialVectorInit(capability:Data(),mode:.gate) }
     }
 
     // MARK: READY, noise and the initial deadline

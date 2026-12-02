@@ -80,8 +80,10 @@ struct ReceiverInventory: Equatable, Sendable {
 // MARK: - INIT (contract S7; Task 9, 12 and 12b carries)
 
 // The INIT record the host sends once, right after READY. Built here; Task 14's bootstrap-check builds it from the
-// verified run (build(run:...)) and hands it to SerialBootstrapPort.open(initial:) before the initial challenge. The
-// body holds the run capability: it is written to the serial pipe and nowhere else, and this value never prints it.
+// verified run (build(run:...)) and hands it to SerialBootstrapPort.open(initial:) before the initial challenge. A GATE
+// body holds the run capability: it is written to the serial pipe and nowhere else, and this value never prints it. A
+// MEASURE body holds none: no capabilityHex key, and the host refuses to build one from a capability (S2-R60 Q2; Task 17
+// checkpoint review m5, ruling S2-R74).
 struct BootstrapInit: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     enum Mode: String, Sendable { case gate = "GATE", measure = "MEASURE" }
     // The CompositionBinding record {version:1, runId, manifestDigest, configIdentity, rolePolicyDigest, epoch,
@@ -103,11 +105,13 @@ struct BootstrapInit: Sendable, CustomStringConvertible, CustomDebugStringConver
     static let programPaths = BootstrapExecutableAuthority.requiredPaths
 
     let mode:Mode, binding:Binding, inventory:ReceiverInventory
-    // The canonical INIT body. It holds the capability: only the serial port writes it.
+    // The canonical INIT body. A GATE body holds the capability: only the serial port writes it.
     let serialBody:Data
     var description:String { "BootstrapInit(mode: \(mode.rawValue), body redacted)" }
     var debugDescription:String { description }
 
+    // CAPABILITY is the run's 32 bytes in GATE mode and empty in MEASURE mode (measure-boot mints none); anything else is
+    // refused before anything is sent.
     static func build(mode:Mode, capability:Data, binding:Binding, bootstrapComposition:SerialJSON,
                       runtimeIdentity:RuntimeIdentity, proxyPolicy:ProxyPolicy, inventory:ReceiverInventory,
                       programPins:[String:String], hostWallMs:Int, buildEpochMs:Int) throws -> BootstrapInit {
@@ -122,7 +126,8 @@ struct BootstrapInit: Sendable, CustomStringConvertible, CustomDebugStringConver
             return host
         }
         let safe = SerialJSON.safeInteger
-        guard capability.count == 32, hex(binding.runID,32), hex(binding.manifestDigest,64), hex(binding.configIdentity,64),
+        guard mode == .gate ? capability.count == 32 : capability.isEmpty,
+              hex(binding.runID,32), hex(binding.manifestDigest,64), hex(binding.configIdentity,64),
               hex(binding.rolePolicyDigest,64), within(binding.epoch,1,safe), within(binding.expiresAtMs,1,safe),
               case .object = bootstrapComposition,
               runtimeIdentity.libcPath.hasPrefix("/"), runtimeIdentity.libcPath.utf8.count <= 4096,
@@ -133,9 +138,8 @@ struct BootstrapInit: Sendable, CustomStringConvertible, CustomDebugStringConver
               within(proxyPolicy.idleTimeoutMs,1,120000), within(proxyPolicy.runTimeoutMs,1,1200000),
               Set(programPins.keys) == Set(programPaths), programPins.values.allSatisfy({ hex($0,64) }),
               within(buildEpochMs,1,safe), within(hostWallMs,buildEpochMs,safe) else { throw VMFailure.admissionUnavailable }
-        let body = SerialJSON.record([
+        var members:[String:SerialJSON] = [
             "version":.integer(1),"mode":.string(mode.rawValue),"profile":.string(ReceiverInventory.profile),
-            "capabilityHex":.string(capability.map { String(format:"%02x",$0) }.joined()),
             "binding":binding.record,"bootstrapComposition":bootstrapComposition,
             "runtimeIdentity":.record(["libcPath":.string(runtimeIdentity.libcPath),"libcSHA256":.string(runtimeIdentity.libcSHA256),
                                        "imageSHA256":.string(runtimeIdentity.imageSHA256)]),
@@ -144,7 +148,10 @@ struct BootstrapInit: Sendable, CustomStringConvertible, CustomDebugStringConver
                                    "idleTimeoutMs":.integer(proxyPolicy.idleTimeoutMs),"runTimeoutMs":.integer(proxyPolicy.runTimeoutMs)]),
             "receiverInventory":inventory.record,
             "programPins":.record(programPins.mapValues { .string($0) }),
-            "hostWallMs":.integer(hostWallMs)])
+            "hostWallMs":.integer(hostWallMs)]
+        // Only a GATE INIT carries the capability; the canonical encoding sorts the keys, so its bytes are as before.
+        if mode == .gate { members["capabilityHex"] = .string(capability.map { String(format:"%02x",$0) }.joined()) }
+        let body = SerialJSON.record(members)
         let bytes:Data
         do { bytes = try body.canonical() } catch { throw VMFailure.admissionUnavailable }
         guard bytes.count <= SerialRecordCodec.recordLimit else { throw VMFailure.admissionUnavailable }

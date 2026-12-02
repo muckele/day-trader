@@ -106,6 +106,14 @@ def init_with(**changes):
     return value
 
 
+def measure_init(**changes):
+    """A MEASURE INIT: INIT's keys without capabilityHex (S2-R60 Q2; Task 17 checkpoint review m5, S2-R74), with
+    CHANGES."""
+    value = {key: item for key, item in init_with(mode='MEASURE').items() if key != 'capabilityHex'}
+    value.update(changes)
+    return value
+
+
 class Clock:
     def __init__(self):
         self.wall, self.mono = 0, 5000
@@ -783,7 +791,7 @@ class BootstrapEntryTests(unittest.TestCase):
                 measure_run.append(name)
                 raise AssertionError(name)
             return call
-        host = Host(init_with(mode='MEASURE'))
+        host = Host(measure_init())
         calls = Calls(host)
         with native_kernel(), mock.patch.object(t, 'compose_bootstrap_v1', record('compose_bootstrap_v1')), \
                 mock.patch.object(t, 'qualify_topology_authority', record('qualify_topology_authority')), \
@@ -814,8 +822,47 @@ class BootstrapEntryTests(unittest.TestCase):
         self.assertNotIn('_acceptance_bootstrap_measure', loaded)
         loaded.clear()
         with native_kernel(), mock.patch.object(e, '_load', load):
-            e.Bootstrap(Calls(Host(init_with(mode='MEASURE')))).run()
+            e.Bootstrap(Calls(Host(measure_init()))).run()
         self.assertEqual(loaded.count('_acceptance_bootstrap_measure'), 1)
+
+    def test_a_measure_init_carrying_a_capability_is_refused(self):
+        """Task 17 checkpoint review m5 (S2-R60 Q2, S2-R74): a MEASURE INIT carries no capability. One that carries
+        capabilityHex, whatever its value, is INIT_DENIED before the clock is set: no MEASUREMENT record, measure.py never
+        loaded, no key derived. A MEASURE INIT otherwise malformed is refused the same way; one without a capability
+        runs (MEASURED)."""
+        loaded, original = [], e._load
+        def load(name, target):
+            loaded.append(name)
+            return original(name, target)
+        derived = []
+        def derive(*args, **kwargs):
+            derived.append(args[1:])
+            raise AssertionError('derive_channel_key')
+        cases = [('capability', measure_init(capabilityHex=CAPABILITY_HEX)),
+                 ('null capability', measure_init(capabilityHex=None)),
+                 ('empty capability', measure_init(capabilityHex='')),
+                 ('other capability', measure_init(capabilityHex='ab' * 32)),
+                 ('upper capability', measure_init(capabilityHex='AB' * 32))]
+        cases += [('missing ' + key, {k: v for k, v in measure_init().items() if k != key}) for key in measure_init()]
+        cases += [('extra key', measure_init(extra=1)), ('mode lower', measure_init(mode='measure'))]
+        for name, init in cases:
+            with self.subTest(case=name), native_kernel(), mock.patch.object(e, '_load', load), \
+                    mock.patch.object(c, 'derive_channel_key', derive):
+                loaded.clear()
+                host = Host(init, first=[])
+                calls = Calls(host)
+                self.assertEqual(e.Bootstrap(calls).run(), 'INIT_DENIED')
+                self.assertEqual(host.terminal()['code'], 'INIT_DENIED')
+                self.assertNotIn('clock_settime', calls.names())
+                self.assertNotIn(frames.MEASUREMENT, host.kinds())
+                self.assertNotIn('_acceptance_bootstrap_measure', loaded)
+                self.assertNotIn(CAPABILITY_HEX.encode('ascii'), bytes(calls.written))
+        self.assertEqual(derived, [])
+        # The control: the same MEASURE INIT without the capability runs.
+        with native_kernel():
+            host = Host(measure_init(), first=[])
+            self.assertEqual(e.Bootstrap(Calls(host)).run(), 'MEASURED')
+        self.assertEqual(host.kinds().count(frames.MEASUREMENT), 28)
 
     # --- 10. the composition record (scan X38; Task 3 carry m1) -------------------------------------------------------
     def test_v2_record_carrying_the_v1_digest_refused_before_selection(self):

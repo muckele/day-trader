@@ -11,7 +11,8 @@ import Security
 //  1. the host is Darwin arm64; the entitlement probe (S9; scan X21, X32);
 //  2. the inputs (S2-R51 Q2): the manifest, byte-canonical (S2-R49), and beside it base, kernel, initramfs and the three
 //     sidecars; release.json; the read-back directory with build.json; the receipt's host block; the verified release;
-//     the capability, minted in memory; then the run's identity. A failure here writes no receipt: no receipt can name it;
+//     the capability, minted in memory (a gate run only: measure-boot mints none, S2-R74); then the run's identity. A
+//     failure here writes no receipt: no receipt can name it;
 //  3. from here every path writes the receipt (S12): the signal handlers (SIGINT, SIGTERM); the inert broker channels
 //     (S8); the run configuration and its device attestation (zero network devices); the channel set; the native
 //     population; the VM from the factory (not started); the port over its serial IO; the native composition, before INIT
@@ -196,7 +197,7 @@ extension VMHost {
     // written.
     // From the run's start until its receipt is written, SIGINT, SIGTERM and SIGHUP cancel the run instead of ending the process.
     static func bootstrapCheck(invocation:BootstrapInvocation, effects:NativeHostEffects) throws -> NativeGateResult {
-        let start = try NativeGateRun.prepare(invocation,effects:effects,record:NativeGateRun.receiptName)
+        let start = try NativeGateRun.prepare(invocation,effects:effects,record:NativeGateRun.receiptName,mode:.gate)
         let cancellation = NativeRunCancellation()
         let signals = effects.signals.install { cancellation.cancel(signal:$0) }
         defer { signals.remove() }
@@ -210,7 +211,7 @@ extension VMHost {
     // and M28; the host log (measurement-host-log.json) lies beside it. A measurement record is never gate evidence.
     static func measureBoot(invocation:BootstrapInvocation, effects:NativeHostEffects) throws -> NativeMeasureResult {
         let start = try NativeGateRun.prepare(invocation,effects:effects,record:NativeGateRun.measurementName,
-                                              beside:[MeasurementHostLog.fileName])
+                                              beside:[MeasurementHostLog.fileName],mode:.measure)
         let cancellation = NativeRunCancellation()
         let signals = effects.signals.install { cancellation.cancel(signal:$0) }
         defer { signals.remove() }
@@ -430,20 +431,21 @@ enum NativeGateRun {
     // The supervision schedule (S13); its window is also the receipt's windowMs where supervise never ran.
     static let schedule = SupervisionSchedule.standard
 
+    // CAPABILITY is the gate run's 32 bytes, and empty for a measurement run, which mints none (S2-R60 Q2; S2-R74).
     struct Start: Sendable {
         let inputs:NativeRunInputs, bootstrap:BootstrapConfiguration, capability:Data, identity:GateReceiptIdentity, url:URL
     }
     // Steps 1 and 2. Nothing here makes a VZ object. BESIDE names the files written next to the record (Task 16a: the
-    // measurement host log); each must be free too.
+    // measurement host log); each must be free too. MODE says whether a capability is minted: GATE only.
     static func prepare(_ invocation:BootstrapInvocation, effects:NativeHostEffects, record name:String,
-                        beside:[String] = []) throws -> Start {
+                        beside:[String] = [], mode:BootstrapInit.Mode) throws -> Start {
         let platform = effects.platform()
         guard platform.sysname == "Darwin", platform.machine == "arm64" else { throw VMFailure.unavailable }
         try effects.entitlement()
         let inputs = try NativeRunInputs.read(invocation)
         let host = try effects.host()
         let sample = try effects.clock.sample()
-        let (bootstrap,capability) = try configuration(inputs,at:sample)
+        let (bootstrap,capability) = try configuration(inputs,at:sample,mode:mode)
         let identity = try GateReceiptIdentity(build:inputs.build,host:host,appliance:inputs.digests,runId:bootstrap.binding.runID,
                                                hostStartedAtMs:sample.wall)
         // Somewhere durable to write the record (contract S12), and one record per release, both before any VM.
@@ -456,9 +458,11 @@ enum NativeGateRun {
         return Start(inputs:inputs,bootstrap:bootstrap,capability:capability,identity:identity,url:url)
     }
     // The run's BootstrapConfiguration from the verified release (S2-R51 Q4): runId, configIdentity and origins from the
-    // candidate release, verified at the start sample; the capability minted here, in memory only; the limits, the duration
+    // candidate release, verified at the start sample; a GATE run's capability minted here, in memory only, and none for a
+    // MEASURE run (its binding holds zero bytes; S2-R60 Q2, Task 17 checkpoint review m5, S2-R74); the limits, the duration
     // (runTimeoutMs) and so the expiry (start + duration) from the manifest's resources; the first tunnel sequence 1.
-    static func configuration(_ inputs:NativeRunInputs, at sample:ClockSample) throws -> (BootstrapConfiguration,Data) {
+    static func configuration(_ inputs:NativeRunInputs, at sample:ClockSample,
+                              mode:BootstrapInit.Mode) throws -> (BootstrapConfiguration,Data) {
         let release = inputs.release, resources = inputs.appliance.manifest.resources
         let payload:[String:Any]
         do {
@@ -473,9 +477,12 @@ enum NativeGateRun {
               let origins = payload["origins"] as? [String:String], let frontend = origins["FRONTEND"], let backend = origins["BACKEND"],
               let bytes = resources["aggregateTunnelBytes"], let idle = resources["idleTimeoutMs"], let duration = resources["runTimeoutMs"],
               sample.wall <= SerialJSON.safeInteger - duration else { throw VMFailure.binding }
-        var capability = Data(count:32)
-        guard capability.withUnsafeMutableBytes({ SecRandomCopyBytes(kSecRandomDefault,32,$0.baseAddress!) }) == errSecSuccess
-              else { throw VMFailure.binding }
+        var capability = Data()
+        if mode == .gate {
+            capability = Data(count:32)
+            guard capability.withUnsafeMutableBytes({ SecRandomCopyBytes(kSecRandomDefault,32,$0.baseAddress!) }) == errSecSuccess
+                  else { throw VMFailure.binding }
+        }
         let limits = BrokerLimits(bytes:bytes,idleMs:idle)
         let binding = RunBinding(runID:runID,capability:capability,expiresAt:sample.wall + duration,firstSequence:1,
             manifest:BrokerManifest(identity:inputs.appliance.manifest.digest,limits:limits,durationMs:duration),

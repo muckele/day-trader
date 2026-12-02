@@ -1639,6 +1639,8 @@ BOOTSTRAP_STRUCTURAL = {
     '_PROFILE': "'NETWORKLESS_V1'",
     '_INIT_KEYS': ("frozenset(('version', 'mode', 'profile', 'capabilityHex', 'binding', 'bootstrapComposition', "
                    "'runtimeIdentity', 'proxyPolicy', 'receiverInventory', 'programPins', 'hostWallMs'))"),
+    # Task 17 checkpoint review m5 (S2-R60 Q2, S2-R74): a MEASURE INIT's keys, the GATE keys without the capability.
+    '_MEASURE_INIT_KEYS': "_INIT_KEYS - {'capabilityHex'}",
     '_RUNTIME_KEYS': "frozenset(('libcPath', 'libcSHA256', 'imageSHA256'))",
     # Task 12b (R-12b-5): exactly five keys; the runtime identity is the proxy program pin.
     '_PROXY_KEYS': "frozenset(('origins', 'firstSequence', 'aggregateBytes', 'idleTimeoutMs', 'runTimeoutMs'))",
@@ -1652,7 +1654,7 @@ BOOTSTRAP_STRUCTURAL = {
     'frames': "_load('_acceptance_bootstrap_serial_frames', _HERE.with_name('serial_frames.py'))",
 }
 # Module imports (an ImportFrom lists its names); the production port imports its stdlib modules when it is built.
-BOOTSTRAP_IMPORTS = ('dataclass', 'field', 'replace', 'importlib.util', 'json', 'pathlib', 're', 'struct', 'sys')
+BOOTSTRAP_IMPORTS = ('dataclass', 'field', 'importlib.util', 'json', 'pathlib', 're', 'struct', 'sys')
 BOOTSTRAP_FUNCTION_IMPORTS = {'_park_without_port': ('select',), 'main': ('os',),
                               'LinuxBootstrapCalls.__init__': ('ctypes', 'fcntl', 'os', 'select', 'stat', 'termios',
                                                                'time')}

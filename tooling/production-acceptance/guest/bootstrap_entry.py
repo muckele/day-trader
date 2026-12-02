@@ -39,9 +39,10 @@ FD3 is drained (tcdrain, review m7) and reboot(LINUX_REBOOT_CMD_POWER_OFF) runs 
 INIT's proxyPolicy is exactly {origins, firstSequence, aggregateBytes, idleTimeoutMs, runTimeoutMs}, each value under
 the proxy module's own bounds (Task 12b, R-12b-5); the proxy runtime identity is the proxy program's pin (R-12b-4).
 
-The capability is never written into any record. No process is forked here.
+Only a GATE INIT carries capabilityHex; a MEASURE INIT that carries one is INIT_DENIED (S2-R60 Q2; S2-R74). The
+capability is never written into any record. No process is forked here.
 """
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 import importlib.util
 import json
 import pathlib
@@ -97,6 +98,7 @@ _MODES = ('GATE', 'MEASURE')
 _PROFILE = 'NETWORKLESS_V1'
 _INIT_KEYS = frozenset(('version', 'mode', 'profile', 'capabilityHex', 'binding', 'bootstrapComposition',
                         'runtimeIdentity', 'proxyPolicy', 'receiverInventory', 'programPins', 'hostWallMs'))
+_MEASURE_INIT_KEYS = _INIT_KEYS - {'capabilityHex'}   # a MEASURE INIT carries no capability (S2-R60 Q2; S2-R74)
 _RUNTIME_KEYS = frozenset(('libcPath', 'libcSHA256', 'imageSHA256'))
 _PROXY_KEYS = frozenset(('origins', 'firstSequence', 'aggregateBytes', 'idleTimeoutMs', 'runTimeoutMs'))
 _ORIGIN_NAMES = ('FRONTEND', 'BACKEND')
@@ -310,12 +312,17 @@ class Bootstrap:
         value = frames.body_value(body)
         c = self.confinement_module
         try:
-            _require(set(value) == _INIT_KEYS and type(value['version']) is int
+            # A GATE INIT has exactly _INIT_KEYS, as before; a MEASURE INIT the same keys without capabilityHex, so one
+            # that carries a capability, of any value, is INIT_DENIED (S2-R60 Q2; Task 17 checkpoint review m5, S2-R74).
+            _require(set(value) == (_INIT_KEYS if value.get('mode') == 'GATE' else _MEASURE_INIT_KEYS)
+                     and type(value['version']) is int
                      and value['version'] == _PROTOCOL_VERSION and value['mode'] in _MODES
                      and value['profile'] == _PROFILE, 'INIT_DENIED')
-            capability = value.pop('capabilityHex')
-            _require(type(capability) is str and _HEX64.fullmatch(capability) is not None, 'INIT_DENIED')
-            capability = bytes.fromhex(capability)
+            capability = None
+            if value['mode'] == 'GATE':
+                capability = value.pop('capabilityHex')
+                _require(type(capability) is str and _HEX64.fullmatch(capability) is not None, 'INIT_DENIED')
+                capability = bytes.fromhex(capability)
             binding = c.CompositionBinding.from_record(value['binding'])
             runtime, proxy, pins = value['runtimeIdentity'], value['proxyPolicy'], value['programPins']
             _require(type(runtime) is dict and set(runtime) == _RUNTIME_KEYS
@@ -544,8 +551,9 @@ class Bootstrap:
     def _measure(self, init, ports):
         """MEASURE (contract S11; rulings S2-R59, S2-R60, S2-R63 m5): the fixed items over this bootstrap's serial records
         module, its port, the measurement port and topology's own module instance, with the wall clock read before it
-        was set (M01). measure.py is loaded here only, so a GATE run never imports it. Nothing here holds the capability
-        (INIT's was dropped) or builds the gate composition, so no HANDOFF can be sent; TERMINAL follows with MEASURED.
+        was set (M01). measure.py is loaded here only, so a GATE run never imports it. Nothing here holds a capability
+        (a MEASURE INIT carries none) or builds the gate composition, so no HANDOFF can be sent; TERMINAL follows with
+        MEASURED.
 
         Task 16b-1 (S2-R60 Q1, Q2; S2-R67): COMPOSE builds topology's sealed measurement composition, under the seal
         measure.main mints, over this bootstrap's own native ports (the role config, the probe fixtures and their
@@ -566,9 +574,8 @@ class Bootstrap:
     def _session(self):
         init = self._read_init()
         if init.mode == 'MEASURE':
-            # The mode holds no admission key: the capability is dropped at once. M01 (scan X16): the wall clock
-            # before it is set, for the measurement dispatch.
-            init = replace(init, capability=None)
+            # The mode holds no capability and no admission key: a MEASURE INIT carries none, and _read_init refused one
+            # that did (S2-R60 Q2; S2-R74). M01 (scan X16): the wall clock before it is set, for the measurement dispatch.
             self.preset_wall_ms = self.clock.sample()[0]
         self._set_clock(init)
         self.kernel = self._native_kernel(init)

@@ -322,7 +322,8 @@ class MeasureTests(unittest.TestCase):
     def bootstrap_measure(self):
         """A whole bootstrap run in MEASURE mode (READY, INIT, the clock, the native ports, the items, TERMINAL), with
         every key derivation recorded: (entry, host, the labels derived)."""
-        host = bt.Host(bt.init_with(mode='MEASURE'), first=[])   # a MEASURE host sends no CHALLENGE
+        # A MEASURE host sends no CHALLENGE, and its INIT no capability (S2-R74).
+        host = bt.Host(bt.measure_init(), first=[])
         calls = MeasureCalls(host)
         calls.files = proc_files()
         labels, original = [], c.derive_channel_key
@@ -358,7 +359,8 @@ class MeasureTests(unittest.TestCase):
                          + [frames.MEASUREMENT] * 23 + [frames.TERMINAL])
         self.assertEqual(host.terminal()['code'], 'MEASURED')
         self.assertIsNone(entry.composition)
-        # The capability never leaves INIT: not in any record the guest wrote.
+        # A MEASURE INIT carries no capability (S2-R74), and none is in any record the guest wrote.
+        self.assertNotIn('capabilityHex', host.init)
         self.assertNotIn(bt.CAPABILITY_HEX.encode('ascii'), bytes(entry.calls.written))
 
     def test_failed_independent_item_recorded_and_next_runs(self):   # M16 made to fail
@@ -491,7 +493,7 @@ class MeasureTests(unittest.TestCase):
         """S2-R3: the seal holds nothing and only measure mints it (Task 16b-1: confinement's MeasureSeal, which every
         owner module checks; topology.measure_seal is measure.py's one way to one). The ports' guard is a type check: it
         refuses a bytes-like port and a clock value that is not a plain integer (S2-R63 m7); the no-key guarantee is the
-        capability drop and the forbidden-call table, which other tests bind."""
+        capability-free MEASURE INIT (S2-R74) and the forbidden-call table, which other tests bind."""
         self.assertEqual(c.MeasureSeal.__slots__, ())
         self.assertFalse(hasattr(m, 'MeasureSeal'))
         for token in (None, object()):

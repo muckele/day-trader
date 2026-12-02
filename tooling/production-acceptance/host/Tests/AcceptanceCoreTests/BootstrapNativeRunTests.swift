@@ -545,6 +545,49 @@ extension BootstrapGateTests {
         #expect(world.vm.starts == 1 && world.vm.guestWaits == [PostTerminalStop.boundMs])
     }
 
+    // Task 17 checkpoint review m5 (ruling S2-R74; S2-R60 Q2; contract S11, S12): measure-boot sends its guest no
+    // capability: its INIT has no capabilityHex. The capability scan the gate run gets (cli_success_prints_…) covers
+    // measure-boot's outputs too. The guest here echoes any capability its INIT carries into M02's value, a guest defect
+    // the record's sanitizer lets through, and no capability the run sent is in stdout, stderr, the record, the host log or
+    // any other file of the run (raw or as hex).
+    @Test func measure_boot_sends_no_capability_and_its_outputs_carry_none() throws {
+        let world = try nativeCLIWorld { guest,_ in
+            guest.onInit = { [unowned guest] in
+                let body = guest.hostRecords.first { $0.kind == .hostInit }.flatMap { try? SerialJSON.parseCanonical($0.body) }
+                if let echoed = body?["capabilityHex"] {
+                    guest.measurements[1] = guestMeasurement("M02",status:"OBSERVED",value:.record(["echo":echoed]))
+                }
+            }
+        }
+        let result = world.cli("measure-boot")
+        #expect(result.status == 0 && world.initBody?["mode"]?.stringValue == "MEASURE")
+        #expect(world.initBody?.keys == ["version","mode","profile","binding","bootstrapComposition","runtimeIdentity",
+                                         "proxyPolicy","receiverInventory","programPins","hostWallMs"])
+        // Every capability the run sent its guest, in any host record: none.
+        let sent = world.guest.hostRecords.compactMap { try? SerialJSON.parseCanonical($0.body) }
+            .compactMap { $0["capabilityHex"]?.stringValue }
+        #expect(sent.isEmpty)
+        // The scan covers the record, the host log beside it and every other file of the run and of the read-back copy.
+        let log = world.directory.appendingPathComponent(MeasurementHostLog.fileName)
+        #expect(FileManager.default.fileExists(atPath:world.measurementURL.path) && FileManager.default.fileExists(atPath:log.path))
+        for capability in sent {
+            #expect(!result.stdout.contains(capability) && !result.stderr.contains(capability))
+            #expect(!directoryContains(world.directory,bytes:serialBytes(capability)))
+            #expect(!directoryContains(world.readBack,bytes:serialBytes(capability)))
+        }
+    }
+
+    // Task 17 checkpoint review m5 (ruling S2-R74): measure-boot mints no capability. Its run's binding holds zero bytes,
+    // while a gate run's start mints 32, which its binding holds.
+    @Test func measure_boot_mints_no_capability() throws {
+        let world = try nativeCLIWorld()
+        let measure = try NativeGateRun.prepare(world.invocation,effects:world.effects,record:NativeGateRun.measurementName,
+                                                beside:[MeasurementHostLog.fileName],mode:.measure)
+        #expect(measure.capability.isEmpty && measure.bootstrap.binding.capability.isEmpty)
+        let gate = try NativeGateRun.prepare(world.invocation,effects:world.effects,record:NativeGateRun.receiptName,mode:.gate)
+        #expect(gate.capability.count == 32 && gate.bootstrap.binding.capability == gate.capability)
+    }
+
     // Brief: a synthetic release carries synthetic origins only, verifies, and its private key is never on disk.
     @Test func synthetic_release_has_synthetic_origins_and_no_private_key_on_disk() throws {
         let key = Curve25519.Signing.PrivateKey(), privateKeyRaw = key.rawRepresentation
@@ -1376,6 +1419,9 @@ extension BootstrapGateTests {
         #expect(points.map { "\($0["point"] ?? "")/\($0["status"] ?? "")/\(($0["failureKind"] as? String) ?? "-")" }
                 == ["ADMISSION_ENTRY/FAILED/RECHECK_UNFINISHED"])
         #expect(points.first?["ms"] is NSNull)
+        // Task 17 checkpoint review F3 (ruling S2-R74): the join comes after the stop path, so the unfinished point is logged
+        // with the VM already host-stopped. A join before the stop (recipe r02) logs it with vmRunning true.
+        #expect(points.first?["vmRunning"] as? Bool == false)
     }
 
     // Task 16b-1 fix round 1 (review m3, S2-R69): the phase ends normally (28 records and a MEASURED TERMINAL) while the
