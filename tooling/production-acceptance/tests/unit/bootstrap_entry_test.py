@@ -974,9 +974,9 @@ class BootstrapEntryTests(unittest.TestCase):
         upper = capability.hex().upper()
         for text in (upper, upper[:48], upper[:40], 'DEADBEEF', 'A' + 'X' * 48):
             with self.subTest(text=text[:8] + '/%d' % len(text)):
-                self.assertEqual(e._code(BootstrapError(text)), 'BOOTSTRAP_FAILED')
+                self.assertEqual(e._code(BootstrapError(text), c), 'BOOTSTRAP_FAILED')
         for code in ('STOPPED', 'INIT_DENIED', 'NATIVE_TOPOLOGY_PORT_ALREADY_CONFIGURED', 'A' + 'X' * 47):
-            self.assertEqual(e._code(BootstrapError(code)), code)
+            self.assertEqual(e._code(BootstrapError(code), c), code)
         host = Host(init_with(capabilityHex=capability.hex()))
         calls = Calls(host)
         def leaking(self, init, kernel, ports):

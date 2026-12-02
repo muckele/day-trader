@@ -198,7 +198,7 @@ def canned_rows(failed_at=1):
     rows = []
     for index, operation in enumerate(CATALOGUE):
         row = dict(operation=operation, status='OBSERVED', kind=None, denied=True, basis='KERNEL_ERRNO', errno=1,
-                   exit=None, branch=None, step=None, receiverDelta=0, accepted=True, ms=index + 1)
+                   exit=None, branch=None, step=None, receiverDelta=0, accepted=True, refusal=None, ms=index + 1)
         if index == failed_at:
             row.update(status='FAILED', kind='UNEXPECTED_KERNEL_ERROR', denied=None, basis=None, errno=38,
                        receiverDelta=None, accepted=None)
@@ -221,7 +221,7 @@ def canned_record(**changes):
         'spawns': [canned_spawn('PROBE', 'BROWSER'), canned_spawn('PROBE', 'CONTROLLER', threads=3)]
                   + [canned_spawn('ROLES', role, threads=2) for role in ('CONTROLLER', 'BROWSER', 'VERIFIER')]
                   + [canned_spawn('ROLES', 'PROXY', threads=2, exit_code=0)],
-        'waiting': {'CONTROLLER': [(5, 'NODE_EPOLL', 524290)], 'BROWSER': [], 'VERIFIER': [], 'PROXY': []},
+        'waiting': {'CONTROLLER': [(5, 'NODE_EPOLL', 524290, None)], 'BROWSER': [], 'VERIFIER': [], 'PROXY': []},
         'proxy': {'ready': True, 'readyMs': 12, 'readyKind': None, 'stop': 'STOPPED', 'terminalMs': 20},
         'stop': 'STOPPED', 'ended': None}
     record.update(changes)

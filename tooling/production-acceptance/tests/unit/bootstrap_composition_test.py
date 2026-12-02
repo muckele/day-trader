@@ -1362,6 +1362,12 @@ class BootstrapOwnedCompositionTests(unittest.TestCase):
             self.clock.wall,self.clock.mono=100,10
             self.binding=c.CompositionBinding(
                 1,'1'*32,'b'*64,'a'*64,'c'*64,7,expires_at)
+            # Task 16b-1 fix round 1 (review m12, S2-R69): the fixture globals this harness points at its own module
+            # and run are restored when the test ends, so no later test depends on a harness having been built.
+            saved=(confinement_fixture.c,confinement_fixture.RUN)
+            def restore():
+                confinement_fixture.c,confinement_fixture.RUN=saved
+            test.addCleanup(restore)
             confinement_fixture.c=c;confinement_fixture.RUN=self.binding.runId
             self.role_finite=confinement_fixture.Kernel()
             # E4: the actual (offline) kernel port observes each original child through a

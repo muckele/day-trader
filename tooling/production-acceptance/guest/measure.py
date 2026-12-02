@@ -65,15 +65,14 @@ _FORBIDDEN_KEYS = frozenset(('pid', 'ppid', 'tid'))
 _LITERAL = re.compile('[A-Za-z0-9_.:/+-]*')
 _PROC_PID = re.compile('/proc/[0-9]')
 _KEY = re.compile('[A-Za-z][A-Za-z0-9_]{0,63}')
-_KIND = re.compile('[A-Za-z_][A-Za-z0-9_]{0,63}')
+# A FAILED item's kind: a measurement code or the exception's class name (confinement.FAILURE_NAME's rule; fix round 1,
+# review m9 gave the two rules distinct names).
+_FAILURE_NAME = re.compile('[A-Za-z_][A-Za-z0-9_]{0,63}')
 _TOKEN = re.compile('[A-Za-z0-9_.:+-]{1,256}')
 _DECIMAL = re.compile('0|[1-9][0-9]{0,19}')
 _CAPABILITY_HEX = re.compile('[0-9a-f]{16,}')
 _DEVICE = re.compile('(0|[1-9][0-9]{0,9}):(0|[1-9][0-9]{0,9})')
 _FIELD_NAME = re.compile('([a-z_]+):')
-# A failure's own code (topology's, confinement's or the probe module's): upper case, with a character outside [A-F0-9],
-# so no hex value can pass as one (bootstrap_entry's _CODE rule).
-_CODE = re.compile('(?=[A-Z0-9_]*[G-Z_])[A-Z][A-Z0-9_]{0,63}')
 _COMPOSED_FROM = 'M06'
 
 
@@ -261,7 +260,7 @@ def _mount_value(row, stacked):
 def _failure(error):
     """A FAILED item's value: its fixed kind (a measurement code or the exception class), and errno for an OSError."""
     kind = error.code if type(error) is MeasureError else type(error).__name__
-    value = {'kind': kind if type(kind) is str and _KIND.fullmatch(kind) is not None else 'Exception'}
+    value = {'kind': kind if type(kind) is str and _FAILURE_NAME.fullmatch(kind) is not None else 'Exception'}
     if isinstance(error, OSError) and type(error.errno) is int and 0 <= error.errno <= _SAFE_INTEGER:
         value['errno'] = error.errno
     return value
@@ -398,14 +397,17 @@ def _m20(ports, seal):
 # --- the composition's items (Task 16b-1; S2-R67 R3, R7, R8) ------------------------------------------------------
 def _compose(ports, seal):
     """The sealed measurement composition, built through the bootstrap's port and run once: (its record, None), or
-    (None, the failure's kind) when it could not be built or run. Never raises."""
+    (None, the failure's kind, confinement.failure_kind through topology's confinement: the one code rule, fix round 1,
+    review m9) when it could not be built or run. Never raises."""
     if ports.composition is None:
         return None, 'COMPOSITION_UNAVAILABLE'
     try:
         return ports.composition(seal).run(), None
     except Exception as error:
-        code = error.args[0] if len(error.args) == 1 else None
-        return None, code if type(code) is str and _CODE.fullmatch(code) is not None else _failure(error)['kind']
+        try:
+            return None, ports.topology._CONFINEMENT.failure_kind(error)
+        except Exception:
+            return None, 'COMPOSITION_UNAVAILABLE'
 
 
 def _composed(composed, step):
@@ -425,9 +427,11 @@ def _optional_token(text):
 
 def _m12(composed):
     """M12 (C10-03; S2-D11): each role's descriptors above FD4 at WAITING, as the role hook recorded them without
-    enforcing the Node profile: [fd, link class, flags] rows, compared across boots."""
+    enforcing the Node profile: [fd, link class, flags, errno] rows (errno: readlink's, for an UNREADABLE link; else
+    null), compared across boots."""
     waiting = _composed(composed, 'roles')['waiting'] or {}
-    return {'roles': {role: [[row[0], _token(row[1]), row[2]] for row in rows] for role, rows in waiting.items()}}
+    return {'roles': {role: [[row[0], _token(row[1]), row[2], row[3]] for row in rows]
+                      for role, rows in waiting.items()}}
 
 
 def _m13(composed):

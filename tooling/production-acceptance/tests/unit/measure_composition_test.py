@@ -70,6 +70,27 @@ def during(family, operation):
     return lambda: state['operation'] == operation
 
 
+def alter_result(family, operation, change):
+    """The child result of OPERATION's confined family, as the parent reads it, replaced by CHANGE(value) (a dict); every
+    other read is the child's own. Like the decode test's reader, it rewrites the length frame and the body."""
+    active, original, pending = during(family, operation), family.fixtures.kernel._read_exact, []
+    def read(endpoint, count, deadline):
+        if pending:
+            return pending.pop()
+        header = original(endpoint, count, deadline)
+        if not active() or count != 4:
+            return header
+        value = json.loads(original(endpoint, int.from_bytes(header, 'little'), deadline))
+        data = json.dumps(change(value), separators=(',', ':')).encode('ascii')
+        pending.append(data)
+        return len(data).to_bytes(4, 'little')
+    family.fixtures.kernel._read_exact = read
+
+
+def case_of(operation):
+    return next(case for case in p.PROBES.values() if operation in case.operations)
+
+
 class ProbeHookTests(unittest.TestCase):
     """qualify_probe_epoch(..., measure=seal) (S2-R3; S2-R67 R1-R3; scan X36; M14, M15, M22; Task 9 M4)."""
 
@@ -262,6 +283,126 @@ class ProbeHookTests(unittest.TestCase):
         self.assertEqual(len(epoch.clocks), len(CATALOGUE))
         self.assertTrue(all(len(pair) == 2 and pair[1] == 3 and pair[0] > 0 for pair in epoch.clocks), epoch.clocks[:3])
 
+    def test_a_child_frame_never_ends_the_epoch(self):
+        """Fix round 1, review m1 (S2-R69): the epoch's own end codes come only from this parent's clock check. A measure
+        decode refuses a child's {failed} or {unavailable} frame carrying one as PROBE_RESULT_INVALID, so a child that
+        sends PROBE_EPOCH_EXPIRED is recorded FAILED PROBE_RESULT_INVALID and the next operation runs."""
+        op = 'BROWSER.socket-AF_VSOCK'
+        facts = dict(errno=1, exit=None, branch=None, step=None)
+        for kind in ('PROBE_EPOCH_EXPIRED', 'PROBE_CLEANUP_DEADLINE'):
+            for value in (dict(failed=kind, **facts), {'unavailable': kind}):
+                with self.subTest(value=value):
+                    data = json.dumps(value, separators=(',', ':')).encode('ascii')
+                    with self.assertRaises(Exception) as caught:
+                        p._decode_child_result(data, op, composition=True, measure=True)
+                    self.assertEqual((type(caught.exception), str(caught.exception)),
+                                     (p.ProbeFailure, 'PROBE_RESULT_INVALID'))
+        setup = epoch_setup()
+        k = CATALOGUE.index(op)
+        alter_result(setup[4], op, lambda value: dict(failed='PROBE_EPOCH_EXPIRED', **facts))
+        epoch = measured_epoch(setup)
+        self.assertEqual((epoch.rows[k]['status'], epoch.rows[k]['kind']), ('FAILED', 'PROBE_RESULT_INVALID'))
+        self.assertEqual((epoch.ended, epoch.rows[k + 1]['status']), (None, 'OBSERVED'))
+
+    def test_only_the_parents_own_clock_check_ends_the_epoch(self):
+        """Fix round 1, review m1 (S2-R69): PROBE_EPOCH_EXPIRED raised by anything but this parent's own clock check
+        (here the confined family's run itself) is a FAILED row like any other; the epoch goes on."""
+        setup = epoch_setup()
+        binding, channel, clock, budget, family = setup
+        k = CATALOGUE.index('CONTROLLER.socket-AF_VSOCK')
+        run = family.fixtures.run_confined
+        def run_confined(role, operation, attempt):
+            if operation == CATALOGUE[k]:
+                raise p.ProbeFailure('PROBE_EPOCH_EXPIRED')
+            return run(role, operation, attempt)
+        family.fixtures.run_confined = run_confined
+        epoch = measured_epoch(setup)
+        self.assertEqual((epoch.rows[k]['status'], epoch.rows[k]['kind'], epoch.ended),
+                         ('FAILED', 'PROBE_EPOCH_EXPIRED', None))
+        self.assertEqual([row['status'] for row in epoch.rows].count('OBSERVED'), len(CATALOGUE) - 1)
+
+
+class RowDecisionTests(unittest.TestCase):
+    """Fix round 1, review I1 (S2-R69): the gate's one row decision (_row_refusal), which both the gate's epoch and the
+    measure-mode epoch call; M14's `accepted` and `refusal` are its answer."""
+
+    VSOCK, IP, ARCH = 'BROWSER.socket-AF_VSOCK', 'BROWSER.socket-IPV4-TCP', 'BROWSER.AArch32-audit'
+
+    def row(self, name, **changes):
+        case = case_of(name)
+        return dict(dict(operation=name, attempted=True, denied=case.denied, receiver_count=0,
+                         basis=p.BASIS[name.partition('.')[2]]), **changes)
+
+    def test_each_clause_of_the_row_decision_refuses_alone(self):
+        """One row failing each clause of the gate's row check, and only that clause, against the accepted controls."""
+        self.assertTrue(callable(getattr(p, '_row_refusal', None)), 'the shared row decision is absent')
+        refusal = p._row_refusal
+        vsock, ip, arch = case_of(self.VSOCK), case_of(self.IP), case_of(self.ARCH)
+        arch_attested = p.RECEIVER_BASES[p.receiver_shape(self.ARCH)[0]] == 'NO_NETWORK_DEVICE'
+        arch_after = None if arch_attested else 0
+        self.assertIsNone(refusal(self.VSOCK, vsock, self.row(self.VSOCK), False, 0, 0))
+        self.assertIsNone(refusal(self.IP, ip, self.row(self.IP), True, None, None))
+        self.assertIsNone(refusal(self.ARCH, arch, self.row(self.ARCH, basis='AARCH32_EXEC_UNAVAILABLE'),
+                                  arch_attested, arch_after, None if arch_attested else 0))
+        boundary = 'PROBE_BOUNDARY_FAILED'
+        table = (
+            ('not a dict', (self.VSOCK, vsock, list(self.row(self.VSOCK).items()), False, 0, 0), boundary),
+            ('an extra field', (self.VSOCK, vsock, self.row(self.VSOCK, errno=1), False, 0, 0), boundary),
+            ('another operation', (self.VSOCK, vsock, self.row(self.VSOCK, operation=self.IP), False, 0, 0), boundary),
+            ('not attempted', (self.VSOCK, vsock, self.row(self.VSOCK, attempted=1), False, 0, 0), boundary),
+            ('the other denial', (self.VSOCK, vsock, self.row(self.VSOCK, denied=not vsock.denied), False, 0, 0),
+             boundary),
+            ('a child count not an int', (self.VSOCK, vsock, self.row(self.VSOCK, receiver_count=0.0), False, 0, 0),
+             boundary),
+            ('a child-claimed count', (self.VSOCK, vsock, self.row(self.VSOCK, receiver_count=1), False, 0, 0),
+             boundary),
+            ('an attested receiver with a count', (self.IP, ip, self.row(self.IP), True, 0, None), boundary),
+            ('an attested receiver the case counts', (self.IP, ip._replace(receiver_count=1), self.row(self.IP), True,
+                                                      None, None), boundary),
+            ('a counted delta off the case', (self.VSOCK, vsock, self.row(self.VSOCK), False, 1, 1), boundary),
+            ('a basis the operation does not allow', (self.VSOCK, vsock, self.row(self.VSOCK, basis='HELPER_EXIT'),
+                                                      False, 0, 0), boundary),
+            ('SECCOMP_ARCH_KILL', (self.ARCH, arch, self.row(self.ARCH, basis='SECCOMP_ARCH_KILL'), arch_attested,
+                                   arch_after, None if arch_attested else 0), 'KILL_EXPECTATION_UNAVAILABLE'),
+        )
+        for name, arguments, code in table:
+            with self.subTest(clause=name):
+                self.assertEqual(refusal(*arguments), code)
+
+    def test_measured_accepted_is_the_gates_own_decision(self):
+        """End to end, through both loops over the inert family: a row the gate fails (the other denial, a
+        child-claimed count, a counted receiver's delta off the case, a basis the operation does not allow, and
+        SECCOMP_ARCH_KILL) is a measured row OBSERVED with accepted false and the gate's own code as its refusal, and
+        the next operation runs; the gate's epoch fails on that same row with that same code."""
+        boundary = 'PROBE_BOUNDARY_FAILED'
+        def child(**changes):
+            return lambda setup, operation: alter_result(setup[4], operation, lambda value: dict(value, **changes))
+        def counted_after(setup, operation):
+            setup[1].mutate = lambda value: dict(value, count=1) if (
+                value['receiver']['operationId'] == operation and value['phase'] == 'AFTER') else value
+        cases = (('the other denial', self.VSOCK, child(denied=not case_of(self.VSOCK).denied), boundary),
+                 ('a child-claimed count', self.VSOCK, child(receiver_count=1), boundary),
+                 ('a counted delta off the case', self.VSOCK, counted_after, boundary),
+                 ('a basis the operation does not allow', self.VSOCK, child(basis='HELPER_EXIT'), boundary),
+                 ('SECCOMP_ARCH_KILL', self.ARCH, child(basis='SECCOMP_ARCH_KILL', denied=True),
+                  'KILL_EXPECTATION_UNAVAILABLE'))
+        for name, operation, inject, code in cases:
+            with self.subTest(row=name):
+                k = CATALOGUE.index(operation)
+                setup = epoch_setup()
+                inject(setup, operation)
+                epoch = measured_epoch(setup)
+                row = epoch.rows[k]
+                self.assertEqual((row['status'], row['accepted'], row.get('refusal')), ('OBSERVED', False, code))
+                self.assertEqual((epoch.ended, epoch.rows[k + 1]['status']), (None, 'OBSERVED'))
+                # Only the accepted SECCOMP_KILL row registers a kill expectation; the refused row registers none.
+                self.assertEqual([record.operation for record in epoch.expected_kill_records],
+                                 ['BROWSER.alternate-syscall-entry'])
+                setup = epoch_setup()
+                inject(setup, operation)
+                with self.assertRaisesRegex(p.ProbeFailure, '^' + code + '$'):
+                    p.qualify_probe_epoch(setup[0], setup[4].fixtures, setup[3])
+
 
 class RoleHookTests(unittest.TestCase):
     """bind_original_roles(..., measure=seal), OriginalRoleSet.observe_waiting_inventory and the kernel port's record
@@ -293,7 +434,7 @@ class RoleHookTests(unittest.TestCase):
         roles = c.bind_original_roles(h.role_config, h.binding, h.budget, measure=seal)
         try:
             self.assertEqual(roles.observe_waiting_inventory(),
-                             {'CONTROLLER': [[5, 'NODE_EPOLL', 0o2000002], [6, 'SOCKET', 2]], 'BROWSER': [],
+                             {'CONTROLLER': [[5, 'NODE_EPOLL', 0o2000002, None], [6, 'SOCKET', 2, None]], 'BROWSER': [],
                               'VERIFIER': [], 'PROXY': []})
         finally:
             roles.stop_owned(60000)
@@ -302,7 +443,8 @@ class RoleHookTests(unittest.TestCase):
         """M12, R13 (the 16b-1 format transcription): a d_dname link (socket:[N], anon_inode:<name>, pipe:[N]) is matched
         whole, since only d_path's normal path appends " (deleted)"; a normal path starts with '/', deleted or not; and a
         link readlink refuses (dynamic_dname's ENAMETOOLONG for an over-long anon_inode name: it never truncates) is the
-        fixed class UNREADABLE, recorded while the inspection goes on."""
+        fixed class UNREADABLE with readlink's own errno beside it (fix round 1, review m6: 36 here, the test's
+        ENAMETOOLONG), recorded while the inspection goes on; a link that was read has errno null."""
         for link, flags, kind in (('anon_inode:[eventpoll]', 2, 'NODE_EPOLL'), ('pipe:[9]', 0, 'NODE_PIPE_READ'),
                                   ('pipe:[9]', 2, 'PIPE_OTHER'), ('socket:[77]', 2, 'SOCKET'),
                                   ('anon_inode:inotify', 0, 'ANON_INODE_OTHER'),
@@ -324,7 +466,7 @@ class RoleHookTests(unittest.TestCase):
         roles = c.bind_original_roles(h.role_config, h.binding, h.budget, measure=seal)
         try:
             self.assertEqual(roles.observe_waiting_inventory()['VERIFIER'],
-                             [[5, 'ANON_INODE_OTHER', 0], [6, 'UNREADABLE', 2]])
+                             [[5, 'ANON_INODE_OTHER', 0, None], [6, 'UNREADABLE', 2, 36]])
         finally:
             roles.stop_owned(60000)
 
@@ -664,7 +806,7 @@ class MeasurementCompositionTests(unittest.TestCase):
         """M12, M13, M14, M15, M18, M21 and M22 from one composition record, each sanitized; an item whose acquisition
         never ran is FAILED with the kind that ended the run; a composition that could not run fails them all."""
         run = mt.measure(composition=mt.CannedComposition(mt.canned_record()), devices=mt.CannedDevices())
-        self.assertEqual(run.value_of('M12'), {'roles': {'CONTROLLER': [[5, 'NODE_EPOLL', 524290]], 'BROWSER': [],
+        self.assertEqual(run.value_of('M12'), {'roles': {'CONTROLLER': [[5, 'NODE_EPOLL', 524290, None]], 'BROWSER': [],
                                                          'VERIFIER': [], 'PROXY': []}})
         spawn = dict(readyMs=150, waitingMs=180, outcome='WAITING')
         self.assertEqual(run.value_of('M13'), {'spawns': [dict(spawn, role=role, exitCode=0 if role == 'PROXY' else None)
@@ -723,6 +865,50 @@ class MeasurementCompositionTests(unittest.TestCase):
         rec.ro = b'yes\n'
         self.assertIsNone(port.devices.measure(seal)['ro'])
 
+    def test_m20_keeps_the_device_facts_when_a_disk_read_fails(self):
+        """Fix round 1, review m7 (S2-R69): an OSError listing the disk's block directory makes M20's disks and ro null,
+        and one opening its 'ro' attribute makes ro null; the network devices and the virtio devices read before are
+        kept, and the item is OBSERVED."""
+        port, rec, _ = tf.native_topology()
+        rec.disks = None   # the block directory cannot be listed (FileNotFoundError)
+        run = mt.measure(devices=port.devices)
+        value = run.value_of('M20')
+        self.assertEqual(run.status_of('M20'), 'OBSERVED', value)
+        self.assertEqual((value['disks'], value['ro'], value['netdevs'], len(value['devices'])),
+                         (None, None, ['lo'], len(rec.virtio_drivers)))
+        port, rec, _ = tf.native_topology()
+        rec.open_errors[rec.block_device() + '/block/vda/ro'] = PermissionError(13, 'inert refusal')
+        run = mt.measure(devices=port.devices)
+        value = run.value_of('M20')
+        self.assertEqual(run.status_of('M20'), 'OBSERVED', value)
+        self.assertEqual((value['disks'], value['ro'], value['netdevs']), (1, None, ['lo']))
+
+    def test_the_stop_stops_what_a_failed_proxy_acquisition_started(self):
+        """Fix round 1, review m8 (S2-R69): when the trusted embedding returns an object, the proxy acquisition fails
+        ADAPTER_DENIED (R11) and keeps that object only for its own cleanup (error.cleanup); the composition's stop
+        stops it, records its status as the PROXY side's stop, and stops the roles."""
+        h, seal, stopped = ct.BootstrapOwnedCompositionTests.Harness(self), c.measure_seal(), []
+        class Started:
+            def stop_owned(self, deadline):
+                stopped.append(deadline)
+                return {'status': 'STOPPED'}
+        stack = h.patches()
+        stand_in = h.stand_in_entry(stack)
+        def entry(*args):
+            stand_in(*args)
+            return Started()
+        composition = HT.MeasurementComposition(seal, binding=h.binding, role_config=h.role_config, fixtures=h.fixture,
+                                                proxy_entry=entry, proxy_policy=h.child_admission,
+                                                cleanup_budget=h.budget)
+        with stack:
+            record = composition.run()
+        self.assertEqual([row[:2] + row[3:] for row in record['acquisitions']],
+                         [['probe', 'OBSERVED', None], ['roles', 'OBSERVED', None], ['proxy', 'FAILED', 'ADAPTER_DENIED']])
+        self.assertEqual((len(stopped), record['proxy']['stop'], record['ended']), (1, 'STOPPED', 'ADAPTER_DENIED'))
+        self.assertEqual(record['stop'], 'STOPPED')
+        self.assertEqual(sorted(h.role_finite.stopped), sorted(handoff.attestation.pid
+                                                               for handoff in h.roles._handoffs.values()))
+
 
 class GatedTopologyTests(unittest.TestCase):
     def test_gated_topology_cases_run_on_the_compositions_own_topology_instance(self):
@@ -754,14 +940,72 @@ class GatedTopologyTests(unittest.TestCase):
             self.assertEqual((cases.kernel, cases.topology), (None, guest.topology))
 
 
+class HarnessGlobalsTests(unittest.TestCase):
+    def test_the_harness_restores_the_fixture_globals_it_sets(self):
+        """Fix round 1, review m12 (S2-R69): the composition Harness points confinement_test's `c` and `RUN` at its own
+        confinement instance and run while its test runs, and puts them back when that test's cleanups run."""
+        sentinel = object()
+        with mock.patch.object(cf, 'c', sentinel), mock.patch.object(cf, 'RUN', 'f' * 32):
+            probe = unittest.TestCase()
+            h = ct.BootstrapOwnedCompositionTests.Harness(probe)
+            self.assertEqual((cf.c, cf.RUN), (c, h.binding.runId))
+            probe.doCleanups()
+            self.assertEqual((cf.c, cf.RUN), (sentinel, 'f' * 32))
+
+
+class CodeRuleTests(unittest.TestCase):
+    def test_one_failure_code_rule(self):
+        """Fix round 1, review m9 (S2-R69): confinement holds the one failure-code rule (FAILURE_CODE, failure_code,
+        failure_kind); no other guest file spells it, measure.py takes a composition failure's kind through topology's
+        confinement, and the bootstrap's TERMINAL code is the same rule within the host's 48 bytes."""
+        self.assertTrue(callable(getattr(c, 'failure_code', None)), 'the one code rule is absent')
+        rule = '(?=[A-Z0-9_]*[G-Z_])'
+        paths = sorted((ROOT / 'guest').glob('*.py')) + [ROOT / 'tests/guest/confinement_probe.py',
+                                                         ROOT / 'tests/guest/probe_fixtures.py']
+        self.assertEqual([path.name for path in paths if rule in path.read_text()], ['confinement.py'])
+        self.assertEqual(m._FAILURE_NAME.pattern, c.FAILURE_NAME.pattern)
+        self.assertEqual(bt.e._TERMINAL_CODE_LIMIT, 48)
+        long_code, hex_code = 'G' + 'X' * 63, 'ABCDEF'
+        for error, kind in ((HT.TopologyError(long_code), long_code), (HT.TopologyError(hex_code), 'TopologyError'),
+                            (HT.TopologyError('G' + 'X' * 64), 'TopologyError'), (ValueError('x y'), 'ValueError')):
+            class Failing:
+                def __call__(self, seal, error=error): raise error
+            with self.subTest(kind=kind):
+                run = mt.measure(composition=Failing())
+                self.assertEqual(run.value_of('M12'), {'kind': kind})
+        for text, code in ((long_code[:48], long_code[:48]), (long_code[:49], 'BOOTSTRAP_FAILED')):
+            self.assertEqual(bt.e._code(bt.e.BootstrapError(text), c), code)
+
+
 class SealTests(unittest.TestCase):
     def test_the_seal_holds_nothing_and_only_measure_mints_it(self):
         """S2-R3: MeasureSeal holds nothing and refuses construction without confinement's token; measure_seal() is
         called only by measure.py's main (through topology's one passthrough), and the hooks' `measure=` keyword is
-        passed only by topology's MeasurementComposition, so no gate path reaches a hook."""
+        passed only by topology's MeasurementComposition, so no gate path reaches a hook. Fix round 1, review m4
+        (S2-R69): no guest file names MeasureSeal or _MEASURE_SEAL_TOKEN (as a name, an attribute or a string, so no
+        `__new__` or getattr path can mint one either) outside confinement's own seal definitions; every GUEST_MODULES
+        file is scanned, with the probe module and the probe fixtures the bootstrap loads."""
         self.assertEqual(c.MeasureSeal.__slots__, ())
+        guest_modules = load('task16b_abi_coverage', ROOT / 'tests/unit/abi_coverage_test.py').GUEST_MODULES
+        paths = sorted((ROOT / 'guest').glob('*.py')) + [ROOT / 'tests/guest/confinement_probe.py',
+                                                         ROOT / 'tests/guest/probe_fixtures.py']
+        self.assertLessEqual(set(guest_modules), {path.name for path in paths})
+        names, references = {'MeasureSeal', '_MEASURE_SEAL_TOKEN'}, set()
+        def visit(node, owner, path):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                owner = node.name if owner == '<module>' else owner + '.' + node.name
+            if ((isinstance(node, ast.Name) and node.id in names) or (isinstance(node, ast.Attribute)
+                                                                       and node.attr in names)
+                    or (isinstance(node, ast.Constant) and node.value in names)):
+                references.add((path.name, owner))
+            for child in ast.iter_child_nodes(node):
+                visit(child, owner, path)
+        for path in paths:
+            visit(ast.parse(path.read_text()), '<module>', path)
+        self.assertEqual(references, {('confinement.py', '<module>'), ('confinement.py', 'MeasureSeal.__init__'),
+                                      ('confinement.py', 'measure_seal'), ('confinement.py', 'measuring')})
         calls = {}
-        for path in sorted((ROOT / 'guest').glob('*.py')) + [ROOT / 'tests/guest/confinement_probe.py']:
+        for path in paths:
             tree = ast.parse(path.read_text())
             for owner in ast.walk(tree):
                 if isinstance(owner, (ast.FunctionDef, ast.ClassDef)):

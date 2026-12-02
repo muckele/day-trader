@@ -1573,6 +1573,8 @@ BOOTSTRAP_POLICY_LITERALS = {
     '_SCHEMA_LIMIT': (1048576, 'read bound of the shipped appliance/manifest.schema.json (scan X38), well above its '
                                'size; the document is parsed strictly'),
     '_PROTOCOL_VERSION': (1, 'contract S7: every bootstrap record body and INIT carry version 1'),
+    '_TERMINAL_CODE_LIMIT': (48, 'Task 12 review m6 (S2-R38), Task 16b-1 fix round 1 (m9): a TERMINAL code is '
+                                 'confinement.failure_code within the host\'s 48 bytes (BootstrapSerial.swift)'),
     '_EXIT_STOPPED': (0, 'main returns only when the port\'s park returns (offline tests): 0 after a clean STOPPED run'),
     '_EXIT_UNAVAILABLE': (78, 'the bootstrap CLI\'s unavailable exit, kept from confinement.py\'s former __main__: off '
                               'the guest or with another argv it exits 78 with no effect'),
@@ -1606,8 +1608,6 @@ BOOTSTRAP_STRUCTURAL = {
     '_HEX64': "re.compile('[0-9a-f]{64}')",
     '_HEX32': "re.compile('[0-9a-f]{32}')",
     '_DECIMAL': "re.compile('[1-9][0-9]{0,9}')",
-    # Task 12 review m6 (S2-R38): at most 48 characters, at least one outside [A-F0-9], so no hex value is echoed.
-    '_CODE': "re.compile('(?=[A-Z0-9_]*[G-Z_])[A-Z][A-Z0-9_]{0,47}')",
     'frames': "_load('_acceptance_bootstrap_serial_frames', _HERE.with_name('serial_frames.py'))",
 }
 # Module imports (an ImportFrom lists its names); the production port imports its stdlib modules when it is built.
@@ -1734,13 +1734,12 @@ MEASURE_STRUCTURAL = {
     '_LITERAL': "re.compile('[A-Za-z0-9_.:/+-]*')",
     '_PROC_PID': "re.compile('/proc/[0-9]')",
     '_KEY': "re.compile('[A-Za-z][A-Za-z0-9_]{0,63}')",
-    '_KIND': "re.compile('[A-Za-z_][A-Za-z0-9_]{0,63}')",
+    '_FAILURE_NAME': "re.compile('[A-Za-z_][A-Za-z0-9_]{0,63}')",
     '_TOKEN': "re.compile('[A-Za-z0-9_.:+-]{1,256}')",
     '_DECIMAL': "re.compile('0|[1-9][0-9]{0,19}')",
     '_CAPABILITY_HEX': "re.compile('[0-9a-f]{16,}')",
     '_DEVICE': "re.compile('(0|[1-9][0-9]{0,9}):(0|[1-9][0-9]{0,9})')",
     '_FIELD_NAME': "re.compile('([a-z_]+):')",
-    '_CODE': "re.compile('(?=[A-Z0-9_]*[G-Z_])[A-Z][A-Z0-9_]{0,63}')",
     # Task 16b-1: the record the measurement composition runs before (S2-R67 R8), M20, and the composition's items.
     '_COMPOSED_FROM': "'M06'",
     '_ITEMS': ("{'M01': _m01, 'M02': _m02, 'M03': _m03, 'M04': _m04, 'M05': _m05, 'M16': _m16, 'M17': _m17, "
@@ -1787,9 +1786,8 @@ MEASURE_BODY_INTS = {
     '_m23': [16, 16],                           # seq_put_hex_ll(.., 16) capability sets are hex (fs/proc/array.c:307)
     # Task 16b-1: positions in the composition's own rows ([name, status, ms, kind] acquisitions; [fd, class, flags]
     # waiting rows), the last PROXY spawn ([-1]) and "another thread was alive" (> 1).
-    '_compose': [0, 1],                         # a failure's one argument, its code
     '_composed': [0],
-    '_m12': [0, 1, 2],
+    '_m12': [0, 1, 2, 3],
     '_m15': [0, 1, 2, 3],
     '_m18': [1],
     '_m21': [1],

@@ -189,6 +189,30 @@ let measurementTestIds = (1...28).map { String(format:"M%02d",$0) }
         #expect(guest.hostKinds == [.hostInit] && port.receiverLog.isEmpty)
     }
 
+    // Task 16b-1 fix round 1 (review m5, S2-R69): a RECEIVER_REQUEST that comes after M06's record, while the host waits
+    // for M07, is RECORD_DENIED and never answered: the phase answers requests only while it waits for M06.
+    @Test func measurement_phase_refuses_a_receiver_request_after_m06() throws {
+        let (port,guest) = try measurePort { $0.measureEpoch = 2; $0.measureEpochAfter = 6 }
+        let read = readAll(port,until:guest.clock.now + 60000)
+        #expect(read.items.map(\.id) == Array(measurementTestIds.prefix(6)) && !read.terminal && port.failure == .recordDenied)
+        #expect(guest.hostKinds == [.hostInit] && port.receiverLog.isEmpty)
+    }
+
+    // Task 16b-1 fix round 1 (review m5, S2-R69): port 4050's epoch is sealed when M06 arrives, not later. Between M06 and
+    // TERMINAL no window opens (as a late composition request would open one), and an accept then is outside every
+    // window: forbidden, and the phase fails RECEIVER_FORBIDDEN.
+    @Test func measurement_phase_seals_port_4050_when_m06_arrives() throws {
+        let (port,guest) = try measurePort { $0.measureEpoch = 188 }
+        let end = guest.clock.now + 60000
+        for id in measurementTestIds.prefix(6) { _ = try port.readMeasurement(id,until:end) }
+        let receiver = try #require(guest.receiver)
+        #expect(receiver.healthy && receiver.acceptsOutsideWindows == 0)
+        #expect(throws:VMFailure.terminal) { try receiver.open(window:try ReceiverWindow(nonce:Data(repeating:7,count:16),positive:true)) }
+        _ = receiver.accept(stream:PayloadStream(Data()))
+        #expect(receiver.acceptsOutsideWindows == 1 && !receiver.healthy && port.failure == .receiverForbidden)
+        #expect(port.terminal == nil)
+    }
+
     // S2-R63 m1, S2-R64 (N4): the host log is never written as empty bytes. A value canonical JSON refuses (here an integer
     // above 2^53-1) throws GateReceiptFailure.measurement when encoded; measure-boot encodes the log before it writes
     // anything (contract S7, write order). A log the run builds encodes to bytes.

@@ -19,6 +19,13 @@ private func fionread(_ fd:Int32) -> Int32 {
     return count
 }
 private func open(_ fd:Int32) -> Bool { fcntl(fd,F_GETFD) >= 0 }
+// The file a descriptor refers to (its device and inode), or nil when the number is not open.
+private struct FileIdentity: Equatable { let device:Int64, inode:UInt64 }
+private func identity(_ fd:Int32) -> FileIdentity? {
+    var s = stat()
+    guard fstat(fd,&s) == 0 else { return nil }
+    return FileIdentity(device:Int64(s.st_dev),inode:UInt64(s.st_ino))
+}
 // The two real VZ serial pipe ends the console channels name (here local pipes moved above fd 35).
 private func serialConsole(uid:UInt32) throws -> (input:OwnedVMChannel,output:OwnedVMChannel,close:() -> Void) {
     var a:[Int32] = [0,0], b:[Int32] = [0,0]
@@ -205,9 +212,14 @@ private func serialConsole(uid:UInt32) throws -> (input:OwnedVMChannel,output:Ow
         #expect(try inert.pendingBytes() == 0)
         let held = inert.pipeDescriptors
         #expect(held.count == 34 && held.allSatisfy { open($0.read) && open($0.write) && fionread($0.read) == 0 })
+        let before = held.map { [identity($0.read),identity($0.write)] }
+        #expect(before.allSatisfy { $0.allSatisfy { $0 != nil } })
         set.close()
         #expect(inert.unreadAtClose == 0 && inert.retiredPipes == 34)
-        #expect(held.allSatisfy { !open($0.read) && !open($0.write) })
+        // Task 16b-1 fix round 1 (review m11, S2-R69): each held end no longer refers to its pipe. It is closed, or its
+        // number now names another file: other suites run in parallel in this process and may reuse a number the set
+        // has just closed, so "the number is not open" (fcntl) is not a race-free check, but "not the same file" is.
+        #expect(zip(held,before).allSatisfy { fds,was in identity(fds.read) != was[0] && identity(fds.write) != was[1] })
         // Control: a byte written into one inert pipe is observed at stop.
         let written = try InertBrokerChannels.make(uid:uid)
         let target = written.pipeDescriptors[5]

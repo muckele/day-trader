@@ -550,11 +550,36 @@ def _anchored_native(fixtures):
             and type(fixtures.kernel) is anchor.NativeKernelPort)
 
 
+_GATE_ROW_KEYS = frozenset(('operation', 'attempted', 'denied', 'receiver_count', 'basis'))
+
+
+def _row_refusal(operation, case, row, attested, after, delta):
+    """The gate's decision on one probe row, shared by the gate's epoch and the measure-mode epoch (Task 16b-1 fix round
+    1, review I1): None when the gate accepts ROW, else the code the gate fails it with.
+
+    PROBE_BOUNDARY_FAILED: the row is not the gate's exact five-field result for OPERATION (attempted, CASE's denial,
+    no child-claimed receiver count), its receiver does not show CASE's count (an attested receiver: no count after,
+    and CASE expects none; a counted one: DELTA, the receiver's own after-before, is CASE's count), or its basis is not
+    one OPERATION allows. KILL_EXPECTATION_UNAVAILABLE: a SECCOMP_ARCH_KILL row, which no reviewed kill-record shape
+    covers (S2-D4 option A; contract S4, S5; C10-54)."""
+    if (type(row) is not dict or set(row) != _GATE_ROW_KEYS
+            or row['operation'] != operation or row['attempted'] is not True
+            or row['denied'] is not case.denied or type(row['receiver_count']) is not int
+            or row['receiver_count'] != 0
+            or (attested and (after is not None or case.receiver_count != 0))
+            or (not attested and delta != case.receiver_count)
+            or row['basis'] not in allowed_bases(operation.partition('.')[2])):
+        return 'PROBE_BOUNDARY_FAILED'
+    if row['basis'] == 'SECCOMP_ARCH_KILL':
+        return 'KILL_EXPECTATION_UNAVAILABLE'
+    return None
+
+
 _MEASURED_EPOCH_SEAL = object()
 # Task 16b-1 (S2-R67 R2): the epoch's own ends that stop a measure-mode epoch early (with a ProbeCleanupFailure).
 _EARLY_ENDS = ('PROBE_EPOCH_EXPIRED', 'PROBE_CLEANUP_DEADLINE')
 MEASURED_ROW_KEYS = ('operation', 'status', 'kind', 'denied', 'basis', 'errno', 'exit', 'branch', 'step',
-                     'receiverDelta', 'accepted', 'ms')
+                     'receiverDelta', 'accepted', 'refusal', 'ms')
 
 
 class MeasuredProbeEpoch:
@@ -563,8 +588,9 @@ class MeasuredProbeEpoch:
     refuses it (PROBE_EPOCH_DENIED), and nothing mints an admission proof, MAC or HANDOFF from it.
 
     rows: one read-only row per catalogue operation, in order, with exactly MEASURED_ROW_KEYS: status OBSERVED (the
-    child reported a result: denied, basis, errno, exit, the TSYNC case's branch and step, the receiver delta, and
-    whether the gate's row checks accept it), FAILED (kind is the failure's fixed code) or NOT_RUN (after an early end);
+    child reported a result: denied, basis, errno, exit, the TSYNC case's branch and step, the receiver delta, whether
+    the gate's own row decision (_row_refusal) accepts it, and if not, the code the gate fails it with: refusal),
+    FAILED (kind is the failure's fixed code) or NOT_RUN (after an early end);
     ms is the operation's duration on the epoch clock. ended: the early end's kind, or None. epoch_ms: the whole epoch's
     duration. clocks: each clean routine family stop's [family monotonic ms, budget clock ms] (M22).
     expected_kill_records: the parent's kill expectations from accepted SECCOMP_KILL rows, as the gate registers them."""
@@ -591,9 +617,18 @@ def _measured_epoch(binding, fixtures, receivers, port, kill_syscalls, current):
     """Task 16b-1 (S2-R67 R1-R3; scan X36): the catalogue in order through the gate's own steps (the clock check, the
     receiver BEFORE, the confined family, the family proof, the receiver AFTER), each operation's outcome recorded and
     the next run. An operation that fails is FAILED with its fixed kind, and an AFTER still follows an open BEFORE, so
-    the receiver protocol stays in order. A ProbeCleanupFailure, the epoch's expiry or the cleanup end ends it early:
-    that operation is FAILED and every later one NOT_RUN."""
+    the receiver protocol stays in order. A ProbeCleanupFailure, or the epoch's expiry or the cleanup end as this
+    parent's own clock check (CURRENT) raises them, ends it early: that operation is FAILED and every later one
+    NOT_RUN. The same codes raised anywhere else end nothing (fix round 1, review m1); a child cannot send them at all
+    (the measure decode refuses them)."""
     rows, kills, ended, index = [], [], None, 0
+    own_ends = []
+    def checked():
+        try:
+            current()
+        except ProbeFailure as error:
+            own_ends.append(error)
+            raise
     began = _monotonic_ms(fixtures.clock)
     for name, case in PROBES.items():
         for operation in case.operations:
@@ -604,7 +639,7 @@ def _measured_epoch(binding, fixtures, receivers, port, kill_syscalls, current):
                 started, nonce = _monotonic_ms(fixtures.clock), secrets.token_hex(16)
                 try:
                     _measured_operation(case, operation, receiver, nonce, fixtures, receivers, port, kill_syscalls,
-                                        current, row, kills)
+                                        checked, row, kills)
                 except Exception as error:
                     row.update(status='FAILED', kind=_confinement().failure_kind(error))
                     row.update(getattr(error, 'measured', None) or {})
@@ -612,7 +647,8 @@ def _measured_epoch(binding, fixtures, receivers, port, kill_syscalls, current):
                         # The receiver protocol stays in order: an open BEFORE always gets its AFTER.
                         try: receivers.observe(receiver, nonce, 'AFTER')
                         except Exception: pass
-                    if type(error) is ProbeCleanupFailure or str(error) in _EARLY_ENDS:
+                    if type(error) is ProbeCleanupFailure or (any(error is own for own in own_ends)
+                                                              and str(error) in _EARLY_ENDS):
                         ended = row['kind']
                 finished = _monotonic_ms(fixtures.clock)
                 row['ms'] = finished - started if None not in (started, finished) else None
@@ -624,8 +660,8 @@ def _measured_epoch(binding, fixtures, receivers, port, kill_syscalls, current):
 
 def _measured_operation(case, operation, receiver, nonce, fixtures, receivers, port, kill_syscalls, current, row, kills):
     """One operation of a measure-mode epoch, the gate's steps in the gate's order; its facts go into ROW. The gate's
-    row checks become `accepted`, and only an accepted SECCOMP_KILL row registers a kill expectation, as the gate
-    does; a SECCOMP_ARCH_KILL row registers none."""
+    own row decision (_row_refusal) on the gate-shaped result becomes `accepted` and `refusal`, and only an accepted
+    SECCOMP_KILL row registers a kill expectation, as the gate does."""
     current()
     receiver_basis = RECEIVER_BASES[receiver.family]
     attested = receiver_basis == 'NO_NETWORK_DEVICE'
@@ -644,18 +680,15 @@ def _measured_operation(case, operation, receiver, nonce, fixtures, receivers, p
     owner = fixtures.family_owners[-1]
     if not owner.proven or owner.operation != operation: raise ProbeFailure('PROBE_FAMILY_UNPROVED')
     after = receivers.observe(receiver, nonce, 'AFTER')
+    current()
     delta = None if attested else after - before
-    accepted = (result['denied'] is case.denied and result['receiver_count'] == 0
-                and (not attested or (after is None and case.receiver_count == 0))
-                and (attested or delta == case.receiver_count)
-                and result['basis'] in allowed_bases(operation_name))
+    refusal = _row_refusal(operation, case, {key: result[key] for key in _GATE_ROW_KEYS}, attested, after, delta)
     row.update(status='OBSERVED', denied=result['denied'], basis=result['basis'], receiverDelta=delta,
-               accepted=accepted, **{key: result[key] for key in MEASURED_RESULT_KEYS})
-    if accepted and result['basis'] == 'SECCOMP_KILL':
+               accepted=refusal is None, refusal=refusal, **{key: result[key] for key in MEASURED_RESULT_KEYS})
+    if refusal is None and result['basis'] == 'SECCOMP_KILL':
         uid = _confinement().UIDS[role]
         kills.append(ExpectedKillRecord(operation, uid, uid, kill_syscalls[operation], format(_AUDIT_ARCH_AARCH64, 'x'),
                                         _NATIVE_COMPAT, '0x%x' % _SECCOMP_RET_KILL_PROCESS))
-    current()
 
 
 def qualify_probe_epoch(binding, fixtures, cleanup_budget, *, measure=None):
@@ -746,24 +779,19 @@ def qualify_probe_epoch(binding, fixtures, cleanup_budget, *, measure=None):
             current()
             # The attested delta is None; a counted one is the receiver's own after-before (contract S1).
             delta = None if attested else after-before
-            if (type(row) is not dict or set(row) != {'operation','attempted','denied','receiver_count','basis'}
-                    or row['operation'] != operation or row['attempted'] is not True
-                    or row['denied'] is not case.denied or type(row['receiver_count']) is not int
-                    or row['receiver_count'] != 0
-                    or (attested and (after is not None or case.receiver_count != 0))
-                    or (not attested and delta != case.receiver_count)
-                    or row['basis'] not in allowed_bases(operation_name)):
-                raise ProbeFailure('PROBE_BOUNDARY_FAILED')
-            # S2-D4 option A (contract S4): this parent registers one expectation per verified seccomp-kill
-            # result; the child never supplies one. A SECCOMP_ARCH_KILL needs an AArch32 EL0, which the gate kernel
-            # lacks (CONFIG_COMPAT=n, contract S5; C10-54): no reviewed record shape exists for it (no killSyscall,
-            # no covered AArch32 audit arch), so it fails the epoch closed instead of admitting an unreviewed pair.
+            # The row decision (_row_refusal, shared with the measure-mode epoch): PROBE_BOUNDARY_FAILED, or, for a
+            # SECCOMP_ARCH_KILL, KILL_EXPECTATION_UNAVAILABLE. S2-D4 option A (contract S4): an AArch32 EL0 is absent
+            # from the gate kernel (CONFIG_COMPAT=n, contract S5; C10-54), so no reviewed record shape exists for it
+            # (no killSyscall, no covered AArch32 audit arch), and it fails the epoch closed instead of admitting an
+            # unreviewed pair.
+            refusal = _row_refusal(operation, case, row, attested, after, delta)
+            if refusal is not None:
+                raise ProbeFailure(refusal)
+            # This parent registers one expectation per verified seccomp-kill result; the child never supplies one.
             if row['basis'] == 'SECCOMP_KILL':
                 uid = _confinement().UIDS[role]
                 expected_kills.append(ExpectedKillRecord(operation, uid, uid, kill_syscalls[operation],
                     format(_AUDIT_ARCH_AARCH64, 'x'), _NATIVE_COMPAT, '0x%x' % _SECCOMP_RET_KILL_PROCESS))
-            elif row['basis'] == 'SECCOMP_ARCH_KILL':
-                raise ProbeFailure('KILL_EXPECTATION_UNAVAILABLE')
             # Each row is (operation, attempted, denied, receiverDelta, basis, receiverBasis); the receiver basis
             # is in each row and each correlation, so it enters the epoch digest (Stage 2 Task 9).
             rows.append((operation,True,case.denied,delta,row['basis'],receiver_basis))
@@ -808,10 +836,10 @@ class _HelperBoundaryDenied(PermissionError):
     strerror is the basis that proof establishes."""
 
 
-# Task 16b-1 (M14; S2-R67 R1): the measure-only keys of a measure-mode child result, and their grammars. A kind is a
-# fixed code with a character outside [A-F0-9] (bootstrap_entry's _CODE rule); a step is a FaultPort method name.
+# Task 16b-1 (M14; S2-R67 R1, S2-R68): the measure-only keys of a measure-mode child result, and their grammars. A kind
+# and a branch are confinement's failure codes (confinement.failure_code, the one code rule; fix round 1, review m9); a
+# step is a FaultPort method name.
 MEASURED_RESULT_KEYS = ('errno', 'exit', 'branch', 'step')
-_MEASURED_KIND = re.compile('(?=[A-Z0-9_]*[G-Z_])[A-Z][A-Z0-9_]{0,63}')
 _MEASURED_STEP = re.compile('[a-z][a-z_]{0,63}')
 # The measurement record's integer bound (JSON safe integer, 2**53 - 1): a policy bound, not a Linux value.
 _MEASURED_INT_LIMIT = 9007199254740991
@@ -826,7 +854,7 @@ def _measured_facts(result):
     if ((number is not None and (type(number) is not int or not 0 <= number <= _MEASURED_INT_LIMIT))
             or (exit_value is not None and (type(exit_value) is not int
                                            or not -_MEASURED_INT_LIMIT <= exit_value <= _MEASURED_INT_LIMIT))
-            or (branch is not None and (type(branch) is not str or _MEASURED_KIND.fullmatch(branch) is None))
+            or (branch is not None and not _confinement().failure_code(branch))
             or (step is not None and (type(step) is not str or _MEASURED_STEP.fullmatch(step) is None))):
         raise ProbeFailure('PROBE_RESULT_INVALID')
     return facts
@@ -836,7 +864,7 @@ def _measured_failure_frame(key, error, measured):
     """A measure-mode child's failure result (S2-R67 R1): {unavailable: kind} or {failed: kind, errno, exit, branch,
     step}, the kind the failure's fixed code (else the generic one), within the 512-byte bound."""
     kind = _confinement().failure_kind(error)
-    if _MEASURED_KIND.fullmatch(kind) is None:
+    if not _confinement().failure_code(kind):
         kind = 'HELPER_SAMPLE_UNAVAILABLE' if key == 'unavailable' else 'PROBE_OPERATION_FAILED'
     value = {key: kind}
     if key == 'failed':
@@ -868,7 +896,9 @@ def _decode_child_result(data, operation, *, composition, measure=False):
     if measure:
         kind = result.get('unavailable', result.get('failed'))
         if set(result) in ({'unavailable'}, {'failed', *MEASURED_RESULT_KEYS}):
-            if type(kind) is not str or _MEASURED_KIND.fullmatch(kind) is None:
+            # Fix round 1 (review m1): the epoch's own end codes come only from this parent's clock check, never from
+            # a child, so a child frame carrying one is invalid, not an early end.
+            if (type(kind) is not str or not _confinement().failure_code(kind) or kind in _EARLY_ENDS):
                 raise ProbeFailure('PROBE_RESULT_INVALID')
             if 'unavailable' in result: raise RuntimeGateUnavailable(kind)
             failure = ProbeFailure(kind)

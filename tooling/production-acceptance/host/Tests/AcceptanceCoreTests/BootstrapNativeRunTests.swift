@@ -1378,6 +1378,37 @@ extension BootstrapGateTests {
         #expect(points.first?["ms"] is NSNull)
     }
 
+    // Task 16b-1 fix round 1 (review m3, S2-R69): the phase ends normally (28 records and a MEASURED TERMINAL) while the
+    // first point is held (real time, at most 5 s); a signal fired 250 ms after the post-TERMINAL guest wait, which comes
+    // just before the join, arrives while the join waits. The join closes at once: the CLI returns while the point is
+    // still held, and the point is logged FAILED RECHECK_UNFINISHED with no time.
+    @Test func measure_boot_signal_during_the_join_closes_it_at_once() throws {
+        let release = NativeCallCount(), stepEnded = NativeCallCount()
+        let world = try nativeCLIWorld { _,world in
+            let signals = world.signals
+            world.hashStep = { name in
+                guard name == "INIT_TO_INITIAL_CHALLENGE/ADMISSION_ENTRY" else { return }
+                let deadline = Date().addingTimeInterval(5)
+                while Date() < deadline, release.value == 0 { Thread.sleep(forTimeInterval:0.001) }
+                stepEnded.add()
+            }
+            world.vm.onGuestWait = {
+                DispatchQueue.global().asyncAfter(deadline:.now() + .milliseconds(250)) { signals.fire(SIGTERM) }
+            }
+        }
+        let result = world.cli("measure-boot")
+        let heldAtReturn = stepEnded.value == 0
+        release.add()
+        #expect(heldAtReturn)
+        let items = try #require(world.written(world.measurementURL)?["items"] as? [[String:Any]])
+        #expect(items.count == 28)
+        #expect(result.stderr.contains("measurement host: rechecks failed 1 of 1"))
+        let points = measurementLogGaps(world).flatMap { ($0["points"] as? [[String:Any]]) ?? [] }
+        #expect(points.map { "\($0["point"] ?? "")/\($0["status"] ?? "")/\(($0["failureKind"] as? String) ?? "-")" }
+                == ["ADMISSION_ENTRY/FAILED/RECHECK_UNFINISHED"])
+        #expect(points.first?["ms"] is NSNull)
+    }
+
     // Task 16b-1 (M27; S2-D9): measure-boot's M27 is the run's own receiver: each window the guest's probe epoch opened (one
     // per VSOCK row, in order) with its accepts and deliveries, and the receiver's totals and health. Here the positive
     // window took its one delivery and no other window saw an accept.

@@ -3654,7 +3654,9 @@ class NativeGuestDeviceSource:
         and its transport's, each null when not that shape or absent; disks: the virtio_blk device's disk count (null
         unless exactly one virtio_blk device); ro: that one vd<letters> disk's 'ro' value, the "%d\\n" of block/
         genhd.c:944 read as its integer (null otherwise); labels: the HOST_DEVICES labels observe's own check gives,
-        null when the set is not the pinned one}. Names are the kernel's text; the measurement narrows them."""
+        null when the set is not the pinned one}. Names are the kernel's text; the measurement narrows them. An OSError
+        listing the disk's block directory makes disks and ro null, and one reading 'ro' makes ro null; the other facts
+        are kept (fix round 1, review m7)."""
         if not _measure_sealed(seal):
             _fail('MEASURE_DENIED')
         os_api = self._kernel.b.os
@@ -3666,10 +3668,16 @@ class NativeGuestDeviceSource:
         block = [row['device'] for row in devices if row['driver'] == _BLOCK_DRIVER]
         disks = ro = None
         if len(block) == 1:
-            names = tuple(os_api.listdir(_SYS_VIRTIO + '/' + block[0] + '/block'))
-            disks = len(names)
+            try:
+                names = tuple(os_api.listdir(_SYS_VIRTIO + '/' + block[0] + '/block'))
+            except OSError:
+                names = None
+            disks = None if names is None else len(names)
             if disks == 1 and type(names[0]) is str and _VIRTIO_DISK.fullmatch(names[0]) is not None:
-                ro = self._ro_value(os_api, _SYS_VIRTIO + '/' + block[0] + '/block/' + names[0] + '/ro')
+                try:
+                    ro = self._ro_value(os_api, _SYS_VIRTIO + '/' + block[0] + '/block/' + names[0] + '/ro')
+                except OSError:
+                    ro = None
         try:
             labels = self._labels()
         except Exception:
@@ -4742,7 +4750,9 @@ class MeasurementComposition:
       bootstrap's policy builder for that key. READY is timed (M18).
     - runtime: the shared runtime binding and the first bracketed PROXY observation. Then it stops (R8): the event
       owner is never installed, and current-source and capture never run.
-    - The stop starts the shared cleanup end, stops the PROXY child authority (its TERMINAL, timed: M18) and the roles.
+    - The stop starts the shared cleanup end, stops the PROXY child authority (its TERMINAL, timed: M18), or, when the
+      proxy acquisition failed after the trusted embedding returned an object, that object (error.cleanup, kept only
+      for its own cleanup, as the gate keeps it: fix round 1, review m8), and then the roles.
     Both kernel ports record every spawn (M13, M15's re-hash, M21). The composition holds no TopologyAuthority,
     capability or admission key, derives no key, and has no path to a capture, AdmissionProof, MAC or HANDOFF.
     A measurement is never gate evidence."""
@@ -4804,7 +4814,7 @@ class MeasurementComposition:
         for kernel in (self._fixtures.kernel, self._role_config.kernel):
             if not any(kernel is seen for seen, _ in measures):
                 measures.append((kernel, kernel.observe_measurement(self._seal)))
-        roles = authority = None
+        roles = authority = started = None
         try:
             for _, measure in measures: measure.phase = 'PROBE'
             epoch = self._acquire(record, 'probe', lambda: _PROBES.qualify_probe_epoch(
@@ -4828,8 +4838,12 @@ class MeasurementComposition:
                 if type(roles) is _CONFINEMENT.OriginalRoleSet:
                     record['waiting'] = roles.observe_waiting_inventory()
             key = secrets.token_bytes(_MEASUREMENT_KEY_BYTES)
-            authority = self._acquire(record, 'proxy', lambda: _start_proxy_child(
-                roles, self._binding, self._budget, self._proxy_policy(key), key, self._proxy_entry, self._clock))
+            try:
+                authority = self._acquire(record, 'proxy', lambda: _start_proxy_child(
+                    roles, self._binding, self._budget, self._proxy_policy(key), key, self._proxy_entry, self._clock))
+            except Exception as error:
+                started = getattr(error, 'cleanup', None)
+                raise
             began = self._monotonic()
             try:
                 authority._ready()
@@ -4842,21 +4856,23 @@ class MeasurementComposition:
         except Exception:
             pass
         finally:
-            record['stop'] = self._stop(roles, authority, record['proxy'])
+            record['stop'] = self._stop(roles, authority, record['proxy'], started)
             record['spawns'] = [dict(row) for _, measure in measures for row in measure.spawns]
         return record
 
-    def _stop(self, roles, authority, proxy):
+    def _stop(self, roles, authority, proxy, started=None):
         """The stop (a terminal event: the one shared cleanup end starts): the PROXY child authority's authenticated
-        stop, timed to its TERMINAL (M18), then the roles. Returns the roles' stop status, or None without roles."""
+        stop, timed to its TERMINAL (M18), or else STARTED's own stop (what a failed proxy acquisition's embedding
+        returned), recorded the same way; then the roles. Returns the roles' stop status, or None without roles."""
         try:
             self._budget.clamp(_MEASUREMENT_STOP_MS)
         except Exception:
             pass
-        if authority is not None:
+        owner = authority if authority is not None else started
+        if owner is not None and callable(getattr(owner, 'stop_owned', None)):
             began = self._monotonic()
             try:
-                proxy['stop'] = authority.stop_owned(self._budget.remaining())['status']
+                proxy['stop'] = owner.stop_owned(self._budget.remaining())['status']
             except Exception as error:
                 proxy['stop'] = _CONFINEMENT.failure_kind(error)
             proxy['terminalMs'] = self._since(began)

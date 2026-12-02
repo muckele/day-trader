@@ -304,10 +304,15 @@ final class NativeMeasureRechecks: @unchecked Sendable {
     }
     // The points for the log (S2-R64): once the sequence has ended or its budget has passed, whichever is first. The join
     // then closes, so a point still running is logged FAILED RECHECK_UNFINISHED (no time; vmRunning as of now) and no
-    // further point starts or is kept. Task 16b-1 (S2-R65 N6): after a cancellation the join closes at once, without
-    // waiting out the budget; a point still running is then logged RECHECK_UNFINISHED the same way.
-    func join(cancelled:Bool = false) -> [MeasurementHostLog.Result] {
-        _ = done.wait(timeout:cancelled ? .now() : deadline)
+    // further point starts or is kept. Task 16b-1 (S2-R65 N6), completed by fix round 1 (review m3, S2-R69): a
+    // cancellation closes the join at once, whether it came before the join or arrives while the join waits: the wait
+    // looks at CANCELLATION every NativeRunCancellation.sliceMs (10 ms), so it never waits out the budget after a
+    // signal. A point still running is then logged RECHECK_UNFINISHED the same way.
+    func join(cancellation:NativeRunCancellation? = nil) -> [MeasurementHostLog.Result] {
+        while cancellation?.cancelled != true {
+            let slice = DispatchTime.now() + .milliseconds(NativeRunCancellation.sliceMs)
+            if done.wait(timeout:min(slice,deadline)) == .success || DispatchTime.now() >= deadline { break }
+        }
         return lock.withLock {
             closed = true
             guard let running else { return results }
@@ -360,7 +365,7 @@ extension NativeGateRun {
         } catch let failure { error = failure; errorBeforeCancel = !cancellation.cancelled }
         let guestStop = unsupervised(parts,error:error).guestStop
         let inertUnread = parts.finish()
-        let results = rechecks?.join(cancelled:cancellation.cancelled) ?? []
+        let results = rechecks?.join(cancellation:cancellation) ?? []
         let port = parts.port, terminal = port?.terminal
         // S2-R56 m3, tightened by Task 16a (adopted by S2-R61): a code unless the measurement completed (all 28 records, then
         // a MEASURED TERMINAL, with no failure): the run's own code first; else a guest TERMINAL's other code; else

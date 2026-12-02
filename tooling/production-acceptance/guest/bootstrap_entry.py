@@ -107,7 +107,9 @@ _ORIGIN_SCHEME = 'https://'
 _HEX64 = re.compile('[0-9a-f]{64}')
 _HEX32 = re.compile('[0-9a-f]{32}')
 _DECIMAL = re.compile('[1-9][0-9]{0,9}')
-_CODE = re.compile('(?=[A-Z0-9_]*[G-Z_])[A-Z][A-Z0-9_]{0,47}')
+# The TERMINAL code's bound: confinement's one failure-code rule (confinement.failure_code; Task 16b-1 fix round 1,
+# review m9) within the host's 48 bytes (BootstrapSerial.swift, the guest's code rule).
+_TERMINAL_CODE_LIMIT = 48
 
 
 def _load(name, target):
@@ -139,15 +141,15 @@ class BootstrapError(Exception):
         self.code = code
 
 
-def _code(error):
-    """ERROR's finite code, or BOOTSTRAP_FAILED for anything that is not one. A code is at most 48 characters with at
-    least one outside [A-F0-9] (Task 12 review m6, S2-R38), so no hex value (an upper-cased key or capability, or a
-    prefix of one) is ever echoed into a record."""
+def _code(error, confinement):
+    """ERROR's finite code, or BOOTSTRAP_FAILED for anything that is not one. A code is CONFINEMENT's failure code
+    (failure_code) of at most 48 characters, at least one outside [A-F0-9] (Task 12 review m6, S2-R38), so no hex value
+    (an upper-cased key or capability, or a prefix of one) is ever echoed into a record."""
     text = getattr(error, 'code', None)
     if type(text) is not str:
         args = getattr(error, 'args', ())
         text = args[0] if len(args) == 1 and type(args[0]) is str else None
-    return text if text is not None and _CODE.fullmatch(text) else 'BOOTSTRAP_FAILED'
+    return text if confinement.failure_code(text, _TERMINAL_CODE_LIMIT) else 'BOOTSTRAP_FAILED'
 
 
 def _require(condition, code):
@@ -577,7 +579,8 @@ class Bootstrap:
         """Task 4 carry M3: the latched code first; STOPPED only for a clean stop at generation 1."""
         latched = _latched(self.composition)
         if latched is not None and latched != 'STOPPED':
-            return latched if _CODE.fullmatch(latched) else 'BOOTSTRAP_FAILED'
+            valid = self.confinement_module.failure_code(latched, _TERMINAL_CODE_LIMIT)
+            return latched if valid else 'BOOTSTRAP_FAILED'
         if outcome == 'STOPPED':
             state = self._event_state()
             return ('STOPPED' if latched == 'STOPPED' and state is not None and state['generation'] == 1
@@ -614,7 +617,7 @@ class Bootstrap:
         try:
             outcome = self._session()
         except BaseException as error:
-            outcome = _code(error)
+            outcome = _code(error, self.confinement_module)
         terminal = self._finish(outcome)
         try:
             self._send(frames.TERMINAL, terminal)

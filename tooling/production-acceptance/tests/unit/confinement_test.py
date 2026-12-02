@@ -702,7 +702,7 @@ class InertBindings:
     def advance(self,seconds): self.clock+=seconds
 
 
-def helper_branch(launch,fault,cleanup='reaped',install=None):
+def helper_branch(launch,fault,cleanup='reaped',install=None,measuring=False):
     """Run real helper control flow over finite inert process/pipe effects.
 
     Fixed original child701, foreign999. No real fork, signal, FD or wait.
@@ -711,9 +711,12 @@ def helper_branch(launch,fault,cleanup='reaped',install=None):
     the stop pipe yields a non-STOP frame; cleanup 'foreign': the post-signal
     wait sees foreign999. install(b,events), if given, adds recorders to the
     bindings before the run and may return the bindings object the port uses.
+    MEASURING (Task 16b-1 fix round 1, review m10): the port records under a
+    MeasureSeal, so the helper also holds the fifth, measurement-only pipe
+    (28, 29); its writes are recorded as ('write', fd, bytes).
     """
     b=InertBindings(); events=[]; failed=False; signalled=False
-    pairs=iter(((20,21),(22,23),(24,25),(26,27))); forks=iter((0,701))
+    pairs=iter(((20,21),(22,23),(24,25),(26,27),(28,29))); forks=iter((0,701))
     def fail_once(stage):
         nonlocal failed
         if fault==stage and not failed:
@@ -759,8 +762,11 @@ def helper_branch(launch,fault,cleanup='reaped',install=None):
     b.os.pipe2=lambda flags:next(pairs); b.os.fork=fork; b.os.close=close
     b.os.set_blocking=setup; b.os.read=read; b.os.kill=kill; b.os.waitpid=wait; b.os._exit=leave
     b.syscall=syscall; b.select=select
+    if measuring: b.os.write=lambda fd,data: events.append(('write',fd,bytes(data))) or len(data)
     port=install(b,events) if install is not None else None
-    try: c.OfflineKernelPort(b if port is None else port).spawn_waiting(launch,lambda port:None)
+    kernel=c.OfflineKernelPort(b if port is None else port)
+    if measuring: kernel.observe_measurement(c.measure_seal())
+    try: kernel.spawn_waiting(launch,lambda port:None)
     except ExecBoundary: pass
     return b,events
 
@@ -1690,7 +1696,15 @@ class ConfinementTests(unittest.TestCase):
         # attribute read or write through its bindings, through the module objects confinement.py imports, and
         # every call of a PATH_BUILTINS name, is recorded and checked here; nothing is left to raise inside the
         # helper, whose except BaseException would swallow it. All helper_branch fault and cleanup modes run.
+        self.check_helper_surface(measuring=False)
+    def test_measuring_outer_helper_adds_only_its_one_exit_frame_write(self):
+        # Task 16b-1 fix round 1 (review m10, S2-R69): K5's check over a helper whose port records under a
+        # MeasureSeal. Its surface is K5's plus exactly b.os.write, used once, for the EXIT frame on the fifth pipe's
+        # write end (29), and only when the inner child ended by itself; every other mode writes nothing.
+        self.check_helper_surface(measuring=True)
+    def check_helper_surface(self,measuring):
         launch=c.prepare_role('BROWSER',c.RoleConfig(self.config(),c.role_fds('BROWSER',RUN)))
+        allowed=OUTER_HELPER_POST_FORK|({'b.os.write'} if measuring else set())
         namespace=vars(c)
         self.assertIs(c._KernelPortCore.spawn_waiting.__globals__,namespace)
         with self.subTest(check='no import statement in spawn_waiting'):
@@ -1734,13 +1748,18 @@ class ConfinementTests(unittest.TestCase):
                         for name in PATH_BUILTINS: namespace[name]=shadow(name,getattr(builtins,name))
                         # An exception raised in the helper's own handlers escapes it; keep it so the
                         # recorded surface is still checked first, then fail on the escape itself.
-                        try: helper_branch(launch,fault,cleanup,install=install)
+                        try: helper_branch(launch,fault,cleanup,install=install,measuring=measuring)
                         except Exception as error: escaped=error
                     finally:
                         for name in modules+list(PATH_BUILTINS):
                             if name in saved: namespace[name]=saved[name]
                             else: namespace.pop(name,None)
-                    self.assertEqual([name for name in log if name not in OUTER_HELPER_POST_FORK],[])
+                    self.assertEqual([name for name in log if name not in allowed],[])
+                    writes=[e for e in seen['events'] if e[0]=='write']
+                    if measuring and fault=='natural-exit':
+                        self.assertEqual(writes,[('write',29,b'EXIT'+(0).to_bytes(4,'big'))])
+                    else:
+                        self.assertEqual((writes,'b.os.write' in log),([],False))
                     self.assertIsNone(escaped)  # the helper always ends in its own _exit, never by raising
                     self.assertEqual(len([e for e in seen['events'] if e[0]=='exit']),1)
                     self.assertFalse(state['armed'])  # the window closed at the helper's own _exit

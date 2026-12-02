@@ -683,9 +683,9 @@ class OriginalRoleSet:
 
     def observe_waiting_inventory(self):
         """Task 16b-1 (M12; S2-R3): each role's descriptor rows above FD4 as its last unbound WAITING inspection saw
-        them, (fd, link class, flags) in fd order, recorded and never enforced against the S10 Node profile; a role
-        never inspected is absent. Only a set bound under a MeasureSeal answers (MEASURE_DENIED otherwise). Read-only:
-        it returns copies, and holds or returns no key, proof or frame."""
+        them, (fd, link class, flags, errno) in fd order, recorded and never enforced against the S10 Node profile; a
+        role never inspected is absent. Only a set bound under a MeasureSeal answers (MEASURE_DENIED otherwise).
+        Read-only: it returns copies, and holds or returns no key, proof or frame."""
         if self._measure is None: _fail('MEASURE_DENIED')
         return {role:[list(row) for row in self._measure.waiting[role]]
                 for role in UIDS if role in self._measure.waiting}
@@ -1490,8 +1490,8 @@ def _native_observe(b,pid,launch,digest,pins,waiting,local=False,current_fds=Non
     profile, empty in Phase 1), never a caller's bool.
 
     INVENTORY (Task 16b-1, measurement M12; S2-R3) is a dict only when the kernel port records under a MeasureSeal:
-    the unbound check then still requires FD0..4 but records every descriptor above FD4 as (fd, link class, flags)
-    under its 'rows' key instead of enforcing the S10 Node profile. Every other check is unchanged.
+    the unbound check then still requires FD0..4 but records every descriptor above FD4 as (fd, link class, flags,
+    errno) under its 'rows' key instead of enforcing the S10 Node profile. Every other check is unchanged.
     """
     base='/proc/'+str(pid)
     fields={}
@@ -1686,15 +1686,18 @@ def _link_class(link,flags):
 
 
 def _waiting_row(b,base,name):
-    """(fd, link class, flags) of descriptor NAME of the process whose /proc directory is BASE (Task 16b-1, M12). A link
-    readlink cannot return is the fixed class UNREADABLE: dynamic_dname refuses a d_dname text longer than 63 bytes
-    with ENAMETOOLONG and never truncates (fs/d_path.c:308-312), so an over-long 'anon_inode:<name>' link is refused
-    there, not cut; the row is still recorded and the inspection goes on."""
+    """(fd, link class, flags, errno) of descriptor NAME of the process whose /proc directory is BASE (Task 16b-1, M12).
+    A link readlink cannot return is the fixed class UNREADABLE, with readlink's errno as the integer it raised (fix
+    round 1, review m6): dynamic_dname refuses a d_dname text longer than 63 bytes with ENAMETOOLONG and never
+    truncates (fs/d_path.c:308-312), so an over-long 'anon_inode:<name>' link is refused there, not cut; an access
+    refusal or a descriptor closed meanwhile shows its own errno. The row is still recorded and the inspection goes on.
+    A link read is errno None."""
     fd=_fd_number(name)
     flags,_=fdinfo_facts(b.read_file(base+'/fdinfo/'+name,4096))
     try: link=b.os.readlink(base+'/fd/'+name)
-    except OSError: return (fd,'UNREADABLE',flags)
-    return (fd,_link_class(link,flags),flags)
+    except OSError as error:
+        return (fd,'UNREADABLE',flags,error.errno if type(error.errno) is int and error.errno>=0 else None)
+    return (fd,_link_class(link,flags),flags,None)
 
 
 def _node_profile(role):
@@ -1983,8 +1986,8 @@ _FAMILY_CLOSED=object()
 class _PortMeasure:
     """A kernel port's measurement record (Task 16b-1): PHASE ('PROBE' or 'ROLES', set by the measurement composition);
     SPAWNS, one dict per spawn_waiting call in order {phase, role, threads, rehashMs, readyMs, waitingMs, outcome,
-    exitCode}; WAITING, role -> the (fd, link class, flags) rows above FD4 its last unbound WAITING inspection saw. It
-    holds integers, fixed literals and role names only, never a pid, path, key or frame."""
+    exitCode}; WAITING, role -> the (fd, link class, flags, errno) rows above FD4 its last unbound WAITING inspection
+    saw. It holds integers, fixed literals and role names only, never a pid, path, key or frame."""
     __slots__=('phase','spawns','waiting')
 
     def __init__(self): self.phase,self.spawns,self.waiting=None,[],{}
@@ -1996,17 +1999,27 @@ _EXIT_FRAME=b'EXIT'
 _EXIT_FRAME_BYTES=8
 
 
-# A code with at least one character outside [A-F0-9], so no hex value is ever echoed (bootstrap_entry's _CODE rule).
-_KIND=re.compile('(?=[A-Z0-9_]*[G-Z_])[A-Z][A-Z0-9_]{0,63}')
+# The one failure-code rule (Task 16b-1 fix round 1, review m9): upper case, with at least one character outside
+# [A-F0-9], so no hex value (an upper-cased key or capability, or a prefix of one) is ever echoed; at most 64
+# characters.
+# The bootstrap's TERMINAL code is this rule within the host's 48-byte bound (bootstrap_entry._TERMINAL_CODE_LIMIT).
+FAILURE_CODE=re.compile('(?=[A-Z0-9_]*[G-Z_])[A-Z][A-Z0-9_]{0,63}')
+# A failure's class name, when it has no code.
+FAILURE_NAME=re.compile('[A-Za-z_][A-Za-z0-9_]{0,63}')
+
+
+def failure_code(text,limit=64):
+    """True when TEXT is a failure code (FAILURE_CODE) of at most LIMIT characters."""
+    return type(text) is str and len(text)<=limit and FAILURE_CODE.fullmatch(text) is not None
 
 
 def failure_kind(error):
     """A failure's fixed kind for a measurement record (Task 16b-1): its code when it carries one (a confinement, probe
     or topology code), else its class name; never any other text."""
     code=error.args[0] if len(getattr(error,'args',()))==1 else None
-    if type(code) is str and _KIND.fullmatch(code): return code
+    if failure_code(code): return code
     name=type(error).__name__
-    return name if re.fullmatch('[A-Za-z_][A-Za-z0-9_]{0,63}',name) else 'Exception'
+    return name if FAILURE_NAME.fullmatch(name) else 'Exception'
 
 
 def _monotonic_seconds(b):
