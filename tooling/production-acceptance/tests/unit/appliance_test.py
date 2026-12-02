@@ -1188,11 +1188,6 @@ class FinalizeTests(unittest.TestCase):
         changed=self.fixture(name='changed'); changed.source['guest/proxy.py']+=b'# changed\n'
         (changed.root/'source.tar').write_bytes(changed.source_tar())
         self.assertEqual(self.run_finalize(changed)[1],'PAYLOAD_MISMATCH')
-        # Fix round 1 m7: a payload file that is neither a read-back program nor a component, so only the payload
-        # correspondence binds it.
-        quiet=self.fixture(name='changed-topology'); quiet.source['guest/topology.py']+=b'# changed\n'
-        (quiet.root/'source.tar').write_bytes(quiet.source_tar())
-        self.assertEqual((self.run_finalize(quiet)[1],self.detail),('PAYLOAD_MISMATCH','/opt/acceptance/guest/topology.py'))
         def unmapped(entries):
             entries.append(entry('/opt/acceptance/guest/extra.py','file',0o644,b'x')); entries.sort(key=lambda e:e['path'])
         extra=self.fixture({'population':unmapped},{'population':unmapped},name='extra')
@@ -1241,6 +1236,13 @@ class FinalizeTests(unittest.TestCase):
                 other=self.fixture(name='c-%s' % comment); other.comment=comment
                 (other.root/'source.tar').write_bytes(other.source_tar())
                 self.assertEqual(self.run_finalize(other)[1],'SOURCE_MISMATCH')
+
+    def test_finalize_refuses_a_changed_payload_file_nothing_else_binds(self):
+        """Fix round 1 m7: a payload file that is neither a read-back program nor a component (guest/topology.py), so
+        only the payload correspondence binds it to the reviewed commit."""
+        quiet=self.fixture(name='changed-topology'); quiet.source['guest/topology.py']+=b'# changed\n'
+        (quiet.root/'source.tar').write_bytes(quiet.source_tar())
+        self.assertEqual((self.run_finalize(quiet)[1],self.detail),('PAYLOAD_MISMATCH','/opt/acceptance/guest/topology.py'))
 
     def test_finalize_manifest_is_canonical_complete_native_v2_and_at_most_64_kib(self):
         """C24: the canonical bytes; a COMPLETE v2 APPLIANCE_MANIFEST, NATIVE_ARM64_LINUX, the v2 composition record;
