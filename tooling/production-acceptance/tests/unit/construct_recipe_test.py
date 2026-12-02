@@ -1006,7 +1006,9 @@ class RecipeTextTests(unittest.TestCase):
         self.assertEqual(main_commands()[3:6], ['setup "$@"', 'start', 'fetch_inputs'])
         # Only step 1 reaches the network: curl appears in fetch() alone, called only by step 1's functions.
         self.assertEqual([line for line in BUILD_SH.splitlines() if 'curl ' in line], [line for line in function('fetch').splitlines() if 'curl ' in line])
-        callers = {name for name in re.findall(r'^([a-z_]+)\(\) \{$', BUILD_SH, re.M) if 'fetch "' in function(name)}
+        # Any call of fetch (a command line starting with it), in any function but fetch itself.
+        callers = {name for name in re.findall(r'^([a-z_]+)\(\) \{$', BUILD_SH, re.M)
+                   if name != 'fetch' and re.search(r'^\s*fetch\s', code(function(name)), re.M)}
         self.assertEqual(callers, {'fetch_inputs', 'verify_signature'})
 
     def test_population_runs_as_root_and_sets_exactly_two_markers(self):
