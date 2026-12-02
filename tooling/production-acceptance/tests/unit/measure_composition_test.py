@@ -267,6 +267,12 @@ class RoleHookTests(unittest.TestCase):
     """bind_original_roles(..., measure=seal), OriginalRoleSet.observe_waiting_inventory and the kernel port's record
     (S2-R3; M12, M13, M15's re-hash, M21; Task 12b C1)."""
 
+    def setUp(self):
+        # confinement_test's fixtures (config(), role_fds) build on its module global `c`. The composition Harness
+        # points it at this file's confinement instance and leaves it so; patching it here for each test makes the
+        # spawn and helper tests run alone too, not only after some Harness was built (found by the 16b-1 mutant runs).
+        self.enterContext(mock.patch.object(cf, 'c', c))
+
     @staticmethod
     def extra_fds(harness):
         """The CONTROLLER child holds two descriptors above FD4 at WAITING: an epoll instance and a socket."""
