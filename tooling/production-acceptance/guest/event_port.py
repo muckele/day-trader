@@ -9,7 +9,8 @@ Rules (contract S2 F2-F4; P88; C10-19, C10-25, C10-36):
   sockaddr_nl{AF_NETLINK, nl_pid 0};
 - every receive is one recvmsg(2) with MSG_DONTWAIT, and it is terminal unless the sender's nl_pid is 0 and
   MSG_TRUNC is clear; every error but EAGAIN, ENOBUFS (an overrun) included, is terminal too. A terminal failure
-  latches the port: nothing is received or sent again (F2: never retried);
+  latches the port: nothing is received or sent again (F2: never retried). The one exception is measure mode's M06
+  exchange (measure_audit_status, which the gate never calls): its failure is returned and latches nothing;
 - the setsockopt(2) calls are exactly SO_RCVBUFFORCE 2097152 on the audit socket, read back once through SO_RCVBUF
   as exactly 4194304 (F3), and the route and uevent group memberships; never NETLINK_NO_ENOBUFS, SO_ATTACH_FILTER or
   SO_ATTACH_BPF (F2, F4);
@@ -475,6 +476,55 @@ class NativeEventPort:
                 return tuple(records)
             if message_sequence not in (_ASYNC_SEQUENCE, sequence):
                 self._fail('EVENT_SOURCE_TERMINAL')
+
+    def measure_audit_status(self, source, sequence):
+        """Measure mode only (contract S11 M06; Task 17 checkpoint review m1, ruling S2-R74): the measuring owner's one
+        AUDIT_GET before its AUDIT_SET. The gate never calls it. It is read as audit_request reads a HEALTH request
+        (one sendto(2) to nl_pid 0, then MSG_DONTWAIT receives until the record at SEQUENCE, within the R4 window),
+        except that it never latches the port: a failure leaves the port live, as it was before the call, and is
+        returned, not raised. Every other record it reads first is held, in arrival order and after the records
+        already held, for the owner's next read, so the gate path reads what it would have read without this
+        exchange. It answers only on a live port whose AUDIT source is open and has made no setup request, so only
+        before AUDIT_SET registers the receiver; anything else is MEASURE_DENIED, raised without latching.
+
+        Returns (RAW, None, None), RAW the record at SEQUENCE (the reply, or an error reply the owner refuses), or
+        (None, KIND, ERRNO): AUDIT_GET_SEND_DENIED when the sendto(2) is refused; AUDIT_GET_NO_REPLY when the window
+        passes; AUDIT_GET_RECEIVE_DENIED for a receive or wait the port refuses (an errno but EAGAIN, ENOBUFS
+        included, a sender other than the kernel, MSG_TRUNC, a short record, or the held-record bound reached).
+        ERRNO is the errno of the OSError that caused the failure (a receive's or the wait's; _send keeps none), else
+        None. A reply that comes after the window is left queued: the gate path's next read refuses it."""
+        if (self._terminal is not None or self._setup_sequence != 0 or source is None
+                or source is not self._sources.get('AUDIT') or type(sequence) is not int
+                or not 0 < sequence <= _U32_MAX):
+            raise self._error('MEASURE_DENIED')
+        fd, read, step = source.fileno(), [], 'AUDIT_GET_SEND_DENIED'
+        try:
+            self._send(fd, _AUDIT_GET, _NLM_F_REQUEST, sequence, b'', step)
+            step = 'AUDIT_GET_RECEIVE_DENIED'
+            deadline = self.current_monotonic_ms() + _REPLY_WAIT_MS
+            while True:
+                raw = self._receive(fd)
+                if raw is None:
+                    step = 'AUDIT_GET_NO_REPLY'
+                    self._wait(fd, deadline)
+                    step = 'AUDIT_GET_RECEIVE_DENIED'
+                    continue
+                _, _, _, message_sequence, _ = self._header(raw)
+                if message_sequence == sequence:
+                    return raw, None, None
+                if len(self._held) + len(read) >= _POLL_RECORDS:
+                    raise self._error(step)
+                read.append(('AUDIT', _KERNEL_PORT_ID, self.current_monotonic_ms(), raw, _NO_FLAGS))
+        except Exception as failure:
+            # The port's own failures latched it (_fail); this exchange is the measurement's, so the latch is undone.
+            self._terminal = None
+            cause = failure if isinstance(failure, OSError) else failure.__context__
+            errno = cause.errno if isinstance(cause, OSError) and isinstance(cause.errno, int) else None
+            # The wait fails with no cause only when its window has passed; a failed select(2) is a receive failure.
+            timed_out = isinstance(failure, self._error) and failure.__context__ is None
+            return None, (step if step != 'AUDIT_GET_NO_REPLY' or timed_out else 'AUDIT_GET_RECEIVE_DENIED'), errno
+        finally:
+            self._held.extend(read)
 
     def _wait(self, fd, deadline):
         remaining = deadline - self.current_monotonic_ms()

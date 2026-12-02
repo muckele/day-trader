@@ -1266,8 +1266,19 @@ EVENT_PORT_BODY_INTS = {
     'NativeEventPort._receive': [0],                    # a datagram is non-empty
     'NativeEventPort._read_inotify': [0],               # the first event's offset
     'NativeEventPort.audit_request': [0],               # the owner's sequence is non-zero
+    # Task 17 m1 (S2-R74): M06's measure-only exchange runs before any setup request, at a non-zero owner sequence.
+    'NativeEventPort.measure_audit_status': [0, 0],
     'NativeEventPort._wait': [0],                       # no time left
     'NativeEventPort.send_audit_marker': [0, 0],        # marker and netlink sequences are non-zero
+}
+
+# Task 17 checkpoint review m2 (ruling S2-R74): topology.py's R13 layout literal for the AUDIT_GET reply (M06's words,
+# and the format the gate's own health check spells inline), checked by
+# test_topology_audit_status_layout_matches_the_reference_record against the reviewed event reference v2's
+# audit_status layout record. Module constant -> (literal, bytes, justification).
+TOPOLOGY_LAYOUT_LITERALS = {
+    '_AUDIT_STATUS_LAYOUT': ('<11I', 44, 'linux-6.8/include/uapi/linux/audit.h:464-481 struct audit_status: eleven '
+                                         '__u32 words with no padding; the version/feature_bitmap union is one word'),
 }
 
 # Stage 2 Task 9 (scan X1, X7; contract S1): tests/guest/probe_fixtures.py. Every module-level name is exactly one
@@ -1811,7 +1822,8 @@ MEASURE_BODY_INTS = {
     # options 5, the optional fields from 6; then the type 0 and the superblock options 2 after ' - ' (:172).
     '_mount_rows': [2, 6, 3, 0, 1, 1, 2, 3, 4, 5, 6, 0, 2],
     '_failure': [0],                            # an errno is >= 0
-    '_m03': [1, 1, 1, 1],                       # the top (last) row at a mount point, at '/', and the root's parent (twice)
+    '_status': [0],                             # Task 17 m1: M06's errno is >= 0
+    '_m03': [1, 1, 1, 1],                      # the top (last) row at a mount point, at '/', and the root's parent (twice)
     '_m16': [1, 0],                             # fdinfo_facts' (flags, targets) second half; the first tfd: line
     '_m17': [1, 1],                             # the directory and the reserved number are each listed once
     '_m23': [16, 16],                           # seq_put_hex_ll(.., 16) capability sets are hex (fs/proc/array.c:307)
@@ -2634,6 +2646,46 @@ class CodeBindingTests(unittest.TestCase):
         self.assertIsNone(hexed.fullmatch('41' * (cap + 1)))
         self.assertIsNotNone(quoted.fullmatch('"' + 'a' * cap + '"'))
         self.assertIsNone(quoted.fullmatch('"' + 'a' * (cap + 1) + '"'))
+
+    def test_topology_audit_status_layout_matches_the_reference_record(self):
+        """Task 17 checkpoint review m2 (ruling S2-R74): topology's _AUDIT_STATUS_LAYOUT is its TOPOLOGY_LAYOUT_LITERALS
+        literal and equals, word for word, the reviewed event reference v2's audit_status layout record: unsigned
+        32-bit words at the record's offsets (the version/feature_bitmap union one word), the record's width its size.
+        _AUDIT_STATUS_WORDS names exactly those words in offset order, each the record's field name in camelCase (the
+        union by its feature_bitmap member), so a reordered, renamed or missing word fails. The gate's own health
+        check unpacks the same literal and compares the same size (its inline spelling, unchanged)."""
+        literal, size, reason = TOPOLOGY_LAYOUT_LITERALS['_AUDIT_STATUS_LAYOUT']
+        module = {}
+        for node in self.nodes('topology.py', '<module>', ast.Assign):
+            if len(node.targets) == 1 and ast.unparse(node.targets[0]) in ('_AUDIT_STATUS_LAYOUT', '_AUDIT_STATUS_WORDS'):
+                self.assertNotIn(ast.unparse(node.targets[0]), module)
+                module[ast.unparse(node.targets[0])] = node.value
+        self.assertEqual(set(module), {'_AUDIT_STATUS_LAYOUT', '_AUDIT_STATUS_WORDS'})
+        self.assertIsInstance(module['_AUDIT_STATUS_LAYOUT'], ast.Constant)
+        self.assertEqual(module['_AUDIT_STATUS_LAYOUT'].value, literal)
+        self.assertEqual(struct.calcsize(literal), size)
+        record = next(r for r in json.loads(EVENT_REFERENCE_V2.read_bytes())['records'] if r['id'] == 'audit_status')
+        self.assertIn('%s:%d-%d struct audit_status' % (record['memberPath'], record['firstLine'], record['lastLine']),
+                      reason)
+        self.assertFalse(record['signed'])
+        self.assertEqual(record['width'], 8 * size)
+        offsets = sorted({field['offset'] for field in record['value']})
+        self.assertEqual(offsets, [4 * index for index in range(len(offsets))])
+        self.assertTrue(all(field['size'] == 4 for field in record['value']))
+        self.assertEqual(literal, '<%dI' % len(offsets))
+        members = {offset: sorted(field['name'] for field in record['value'] if field['offset'] == offset)
+                   for offset in offsets}
+        self.assertEqual([names for names in members.values() if len(names) > 1], [['feature_bitmap', 'version']])
+        names = [re.sub('_([a-z])', lambda match: match.group(1).upper(), field['name'])
+                 for field in sorted(record['value'], key=lambda field: field['offset']) if field['name'] != 'version']
+        self.assertEqual(ast.literal_eval(module['_AUDIT_STATUS_WORDS']), tuple(names))
+        self.assertEqual(len(names), len(offsets))
+        gate = 'BootstrapEventOwner._verify_health_and_rules'
+        unpacks = [call for call in self.nodes('topology.py', gate, ast.Call) if ast.unparse(call.func) == 'struct.unpack']
+        self.assertEqual([ast.literal_eval(call.args[0]) for call in unpacks], [literal])
+        sizes = [_eval_int(node.comparators[0]) for node in self.nodes('topology.py', gate, ast.Compare)
+                 if ast.unparse(node.left) == 'len(payload)']
+        self.assertIn(size, sizes)          # the health reply's size (the other compare is the rule record's)
 
     def test_topology_unix_table_flags_and_types_match_named_symbols(self):
         """/proc/net/unix in _abstract: Flags (column 3) and Type (column 4) are bound; Protocol (2) and St (5) are

@@ -167,8 +167,129 @@ class EventHookTests(unittest.TestCase):
         kernel.on_send = refusing
         owner, kernel = measured_owner(kernel, before=None)
         value = owner.observe_measurement()
-        self.assertEqual((value['statusBefore'], value['latched']), ({'kind': 'AUDIT_GET_DENIED'}, None))
+        # Task 17 checkpoint review m1: a refused exchange records its kind and errno (null: the owner refused it).
+        self.assertEqual((value['statusBefore'], value['latched']),
+                         ({'kind': 'AUDIT_GET_DENIED', 'errno': None}, None))
         self.assertTrue(owner._installed)
+
+    def test_m06_a_failed_early_audit_get_latches_nothing_and_the_install_goes_on_as_the_gates(self):
+        """Task 17 checkpoint review m1 (ruling S2-R74): M06's AUDIT_GET is the measurement's, not the gate's. However
+        it fails at the port (the sendto refused, no reply inside the R4 window, a receive the port refuses: ENOBUFS,
+        a sender other than the kernel), it latches neither the port nor the owner and the install does not fail:
+        M06 records its kind and errno (null without one), and the install, a barrier and the stop then run exactly
+        as a gate owner's do: the same kernel order and, apart from the exchange's own calls, the same port calls."""
+        gate, gate_kernel = tf.native_owner()
+        gate.barrier()
+        self.assertEqual(gate.stop_owned(2000)['status'], 'STOPPED')
+        gate_names = [call.name for call in gate_kernel.calls]
+        first = gate_names.index('sendto')            # the gate's first send is its AUDIT_SET
+        enobufs = ef.cov('ENOBUFS')
+        def refuse(kernel, sent): raise OSError(enobufs, 'injected sendto failure')
+        def drop(kernel, sent): return None
+        def overrun(kernel, sent): kernel.queue(sent.fd, enobufs)
+        def foreign(kernel, sent):
+            kernel.queue(sent.fd, (777, 0, ef.nlmsg(ef.cov('AUDIT_GET'), sent.seq, struct.pack('<11I', *BEFORE))))
+        for name, action, expected in (
+                ('the sendto refused', refuse, {'kind': 'AUDIT_GET_SEND_DENIED', 'errno': None}),
+                ('no reply inside the window', drop, {'kind': 'AUDIT_GET_NO_REPLY', 'errno': None}),
+                ('ENOBUFS on the receive', overrun, {'kind': 'AUDIT_GET_RECEIVE_DENIED', 'errno': enobufs}),
+                ('a sender other than the kernel', foreign, {'kind': 'AUDIT_GET_RECEIVE_DENIED', 'errno': None})):
+            with self.subTest(case=name):
+                kernel = tf.NativeKernel()
+                answer = kernel.on_send
+                def on_send(rec, sent, kernel=kernel, answer=answer, action=action):
+                    if sent.type == ef.cov('AUDIT_GET') and not kernel.sequences:
+                        kernel.sequences.append(('owner', sent.seq))
+                        return action(kernel, sent)
+                    return answer(rec, sent)
+                kernel.on_send = on_send
+                try:
+                    owner, kernel = measured_owner(kernel, before=None)
+                except T.TopologyError as error:
+                    self.fail('the install failed %s: the measure-only AUDIT_GET latched' % error)
+                value = owner.observe_measurement()
+                self.assertEqual((value['statusBefore'], value['latched'], owner.latched_code()), (expected, None, None))
+                self.assertTrue(owner._installed)
+                self.assertIs(type(value['installMs']), int)
+                owner.barrier()
+                self.assertEqual(owner.stop_owned(2000)['status'], 'STOPPED')
+                self.assertEqual(kernel.order, gate_kernel.order)
+                names = [call.name for call in kernel.calls]
+                own = names[first:first + len(names) - len(gate_names)]
+                self.assertEqual(names[:first] + names[first + len(own):], gate_names)
+                self.assertEqual((own[:1], own[1:].count('sendto')), (['sendto'], 0))
+        # The cost left (contract S11): a reply later than the window stays queued, and the gate path's next read (the
+        # AUDIT_SET acknowledgement drain) refuses it as any unexpected record, so the install fails closed.
+        kernel, late = tf.NativeKernel(), []
+        answer = kernel.on_send
+        def on_send(rec, sent):
+            if sent.type == ef.cov('AUDIT_GET') and not kernel.sequences:
+                kernel.sequences.append(('owner', sent.seq))
+                late.append(ef.nlmsg(ef.cov('AUDIT_GET'), sent.seq, struct.pack('<11I', *BEFORE)))
+                return None
+            if late and sent.type == ef.cov('AUDIT_SET'):
+                kernel.queue(sent.fd, late.pop())
+            return answer(rec, sent)
+        kernel.on_send = on_send
+        with self.assertRaisesRegex(T.TopologyError, '^EVENT_SETUP_DENIED$') as caught:
+            measured_owner(kernel, before=None)
+        owner = caught.exception.cleanup
+        self.assertEqual(owner.observe_measurement()['statusBefore'], {'kind': 'AUDIT_GET_NO_REPLY', 'errno': None})
+        owner.stop_owned(2000)
+
+    def test_m06_records_read_before_its_reply_are_held_for_the_gate_path(self):
+        """Task 17 checkpoint review m1: a record the measure-only exchange reads before its reply is not the
+        measurement's. It is held, in arrival order, for the gate path's next read, so the owner handles it as it
+        would without the exchange: the AUDIT_KERNEL record arriving with the AUDIT_GET instead of after AUDIT_SET
+        gives the same held rows as the default run, and the status is still read."""
+        default, _ = measured_owner()
+        kernel = tf.NativeKernel(held=tf.kill_pair(812))
+        answer = kernel.on_send
+        def on_send(rec, sent):
+            if sent.type == ef.cov('AUDIT_GET') and not kernel.sequences:
+                kernel.sequences.append(('owner', sent.seq))
+                kernel.queue(sent.fd, tf.audit_kernel_record(1),
+                             ef.nlmsg(ef.cov('AUDIT_GET'), sent.seq, struct.pack('<11I', *BEFORE)))
+                return
+            return answer(rec, sent)
+        kernel.on_send = on_send
+        owner, kernel = measured_owner(kernel, before=None)
+        value, expected = owner.observe_measurement(), default.observe_measurement()
+        self.assertEqual(value['held'], expected['held'])
+        self.assertEqual((value['statusBefore'], value['latched']), (expected['statusBefore'], None))
+
+    def test_the_ports_measure_exchange_runs_only_before_the_setup_requests(self):
+        """Task 17 checkpoint review m1: NativeEventPort.measure_audit_status answers only on a live port whose AUDIT
+        source is open and that has sent no setup request (so before AUDIT_SET registers the receiver), at a valid
+        sequence. Any other call is MEASURE_DENIED before any syscall and latches nothing; the gate's own requests
+        then run as before."""
+        error = ef.topology.TopologyError
+        port, rec, owners, _ = ef.opened()
+        self.assertTrue(callable(getattr(port, 'measure_audit_status', None)), 'the measure-only exchange is absent')
+        rec.on_send = ef.answering
+        audit = owners['AUDIT']
+        for name, source, sequence in (('another source', owners['ROUTE'], 1), ('no source', None, 1),
+                                       ('sequence 0', audit, 0), ('a sequence past u32', audit, 2 ** 32),
+                                       ('a text sequence', audit, '1')):
+            with self.subTest(refused=name):
+                with self.assertRaisesRegex(error, '^MEASURE_DENIED$'):
+                    port.measure_audit_status(source, sequence)
+                self.assertEqual(rec.calls, [])
+        raw, kind, errno = port.measure_audit_status(audit, 1)
+        self.assertEqual((struct.unpack_from('<IHHII', raw)[1:4:2], kind, errno), ((ef.cov('AUDIT_GET'), 1), None, None))
+        port.install_audit_rule(audit, b'rule')
+        rec.calls.clear()
+        with self.assertRaisesRegex(error, '^MEASURE_DENIED$'):
+            port.measure_audit_status(audit, 2)
+        self.assertEqual(rec.calls, [])
+        self.assertEqual(len(port.audit_request(audit, 'HEALTH', 3)), 1)
+        # A port the gate's own failure latched answers nothing either.
+        port, rec, owners, _ = ef.opened()
+        self.assertRaisesRegex(error, '^EVENT_SOURCE_TERMINAL$', port.audit_request, owners['AUDIT'], 'HEALTH', 1)
+        rec.calls.clear()
+        with self.assertRaisesRegex(error, '^MEASURE_DENIED$'):
+            port.measure_audit_status(owners['AUDIT'], 2)
+        self.assertEqual(rec.calls, [])
 
     def test_m07_held_records_recorded_sanitized_with_pair_pid_equality(self):
         """M07 (X1; S2-R67 R6): the AUDIT_KERNEL record and the kill pair, in arrival order, as sanitized rows: field

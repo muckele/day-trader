@@ -394,6 +394,20 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual([row['kind'] for row in m07['value']['records']], [2000, 1326, 1701])
         self.assertIsNone(re.search(r'audit\(|pid=\d|/proc/\d|812', json.dumps(m07['value'])))
 
+    def test_m06_reports_a_failed_early_audit_get_by_kind_and_errno(self):
+        """Task 17 checkpoint review m1: M06's beforeSet for a failed or refused measure-only AUDIT_GET is its fixed
+        kind and the errno that caused it, null without one; an errno that is not a non-negative integer is null, and
+        a kind outside the token rule is UNREPRESENTABLE. Test values only."""
+        for before, expected in (
+                ({'kind': 'AUDIT_GET_RECEIVE_DENIED', 'errno': 105}, {'kind': 'AUDIT_GET_RECEIVE_DENIED', 'errno': 105}),
+                ({'kind': 'AUDIT_GET_DENIED', 'errno': None}, {'kind': 'AUDIT_GET_DENIED', 'errno': None}),
+                ({'kind': 'AUDIT_GET_NO_REPLY', 'errno': -1}, {'kind': 'AUDIT_GET_NO_REPLY', 'errno': None}),
+                ({'kind': 'AUDIT_GET_NO_REPLY', 'errno': True}, {'kind': 'AUDIT_GET_NO_REPLY', 'errno': None}),
+                ({'kind': 'not a token', 'errno': None}, {'kind': 'UNREPRESENTABLE', 'errno': None})):
+            with self.subTest(before=before):
+                run = measure(composition=CannedComposition(canned_record(events=canned_events(statusBefore=before))))
+                self.assertEqual((run.status_of('M06'), run.value_of('M06')['beforeSet']), ('OBSERVED', expected))
+
     def test_values_sanitized_no_raw_audit_text_pid_or_nonliteral_path(self):
         run = measure()
         sent = run.sent

@@ -501,10 +501,14 @@ def _path(text):
 
 
 def _status(status):
-    """One M06 status: the struct audit_status words by name (the pid word as a boolean), or a refused exchange's
-    kind."""
-    if status is None or 'kind' in status:
-        return None if status is None else {'kind': _token(status['kind'])}
+    """One M06 status: the struct audit_status words by name (the pid word as a boolean), or a failed or refused
+    exchange's {kind, errno}: its fixed kind, and the errno that caused it, else null (Task 17 checkpoint review m1)."""
+    if status is None:
+        return None
+    if 'kind' in status:
+        errno = status.get('errno')
+        return {'kind': _token(status['kind']),
+                'errno': errno if type(errno) is int and 0 <= errno <= _SAFE_INTEGER else None}
     return dict(status)
 
 

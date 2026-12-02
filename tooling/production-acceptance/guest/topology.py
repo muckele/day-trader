@@ -1976,19 +1976,40 @@ class BootstrapEventOwner:
 
     def _measure_status_before(self):
         """M06 (C10-22, C10-23): one AUDIT_GET after the audit socket opens and before the owner's AUDIT_SET registers
-        it, so the status as found: any earlier receiver or configuration shows here. A refused exchange is recorded
-        as its kind and latches nothing. The exchange is timed on its own (statusBeforeMs)."""
+        it, so the status as found: any earlier receiver or configuration shows here. The exchange is the
+        measurement's, not the gate's (Task 17 checkpoint review m1, ruling S2-R74): whatever happens to it latches
+        nothing, in the owner or the port, and the install goes on as it would without it. Over the native port it
+        is NativeEventPort.measure_audit_status, which never latches the port and holds every other record it reads
+        for the gate path; its failure is recorded as its kind and errno (AUDIT_GET_SEND_DENIED, AUDIT_GET_NO_REPLY,
+        AUDIT_GET_RECEIVE_DENIED). A reply this owner refuses (an error reply, another kind or flags, a wrong length
+        or framing) is AUDIT_GET_DENIED, errno null; so is any other failure, by its code. The offline literal-record
+        double answers through _audit_exchange, as before. The exchange is timed on its own (statusBeforeMs)."""
         self._measure.holding = True
         began = self._measure_now()
         try:
-            replies = self._audit_exchange('HEALTH', self._next_audit_sequence(), 'AUDIT_GET_DENIED')
+            sequence = self._next_audit_sequence()
+            if self._native_fence:
+                raw, kind, errno = self._port.measure_audit_status(self._sources['AUDIT'], sequence)
+                if raw is None:
+                    self._measure.status_before = {'kind': kind, 'errno': errno}
+                    return
+                try:
+                    reply_kind, flags, _, payload = _parse_event_nlmsg(raw)
+                except TopologyError:
+                    self._terminate('AUDIT_GET_DENIED')
+                replies = ((reply_kind, flags, None, payload),)
+            else:
+                replies = self._audit_exchange('HEALTH', sequence, 'AUDIT_GET_DENIED')
             if (len(replies) != 1 or replies[0][0] != 1000 or replies[0][1] != 0
                     or len(replies[0][3]) != struct.calcsize(_AUDIT_STATUS_LAYOUT)):
                 self._terminate('AUDIT_GET_DENIED')
             self._measure.status_before = self._measure_status(
                 struct.unpack(_AUDIT_STATUS_LAYOUT, replies[0][3]), before=True)
         except _HeldRecordRefused as refused:
-            self._measure.status_before = {'kind': str(refused)}
+            self._measure.status_before = {'kind': str(refused), 'errno': None}
+        except Exception as failure:
+            self._measure.status_before = {'kind': str(failure) if isinstance(failure, TopologyError)
+                                           else type(failure).__name__, 'errno': None}
         finally:
             self._measure.holding = False
             self._measure.status_before_ms = self._measure_since(began)
