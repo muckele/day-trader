@@ -640,6 +640,29 @@ class BootstrapEntryTests(unittest.TestCase):
         self.assertEqual((silent.terminal['code'], silent.terminal['currentChecks']), ('HOST_TIMEOUT', 2))
         self.assertEqual(self.native_run().terminal['code'], 'RECORD_DENIED')
 
+    def test_a_silent_host_before_init_and_an_unfinished_record_end_read_timeout(self):
+        """Task 17 checkpoint review m5 (contract S7): INIT is read directly, bounded at _HOST_RECORD_WAIT_MS, before any
+        composition exists to watch, so a host silent before INIT ends READ_TIMEOUT once the bound has passed. In a
+        later wait, a record that starts but does not finish ends READ_TIMEOUT too; only a wait in which no byte
+        arrives ends HOST_TIMEOUT (test_stop_record_and_unexpected_host_records)."""
+        silent = Host()
+        answer = silent.on_record
+        silent.on_record = lambda kind, body: [] if kind == frames.READY else answer(kind, body)
+        run = self.native_run(host=silent)
+        self.assertEqual((run.terminal['code'], run.calls.order[-2:]), ('READ_TIMEOUT', ['write:READY', 'write:TERMINAL']))
+        self.assertGreaterEqual(run.calls.clock.mono, Clock().mono + e._HOST_RECORD_WAIT_MS)
+        unfinished = Host(on_handoff=lambda n: 'silent' if n == 3 else None)
+        reply = unfinished.on_record
+        def on_record(kind, body):
+            out = reply(kind, body)
+            if kind == frames.HANDOFF and len(unfinished.handoffs) == 3:
+                record = frames.encode_record(frames.CHALLENGE, canonical({'challenge': '0' * 32, 'version': 1}))
+                unfinished.calls.inbound.extend(record[:5])
+            return out
+        unfinished.on_record = on_record
+        run = self.gate_run(unfinished)
+        self.assertEqual((run.terminal['code'], run.terminal['currentChecks']), ('READ_TIMEOUT', 2))
+
     # --- 7. an autonomous terminal inside the window ---------------------------------------------------------------
     def test_autonomous_terminal_inside_window_sent_immediately(self):
         latched, holder = {}, {}
