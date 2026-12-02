@@ -130,6 +130,28 @@ LDD_PYTHON = (b'\tlinux-vdso.so.1 (0x0000ffff8a9e0000)\n'
               b'\t/lib/ld-linux-aarch64.so.1 (0x0000ffff8a9a0000)\n')
 
 
+HEAPQ = '_heapq.cpython-312-aarch64-linux-gnu.so'
+
+
+def python_prefix(directory):
+    """A CPython install prefix: bin/python3 and one lib-dynload module."""
+    (directory / 'bin').mkdir(parents=True); (directory / 'bin/python3').write_bytes(b'python3')
+    (directory / 'lib/python3.12/lib-dynload').mkdir(parents=True)
+    (directory / 'lib/python3.12/lib-dynload' / HEAPQ).write_bytes(b'module')
+    (directory / 'lib/python3.12/os.py').write_bytes(b'# os\n')
+    return directory
+
+
+def cli_result(argv):
+    """(exit code, stdout words) of construction_cli, or ('RAISED', exception name) if it raised."""
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        code = assemble.construction_cli(argv, out=out, err=err)
+    except Exception as error:
+        return ('RAISED', type(error).__name__), out.getvalue().split()
+    return code, out.getvalue().split()
+
+
 def rootfs(directory):
     """A root filesystem shaped like Ubuntu 24.04's merged /usr: /lib -> usr/lib and the loader behind a link."""
     (directory / 'usr/lib/aarch64-linux-gnu').mkdir(parents=True)
@@ -186,7 +208,7 @@ def no_xattrs(path):
     return {}
 
 
-def make_population(directory, *, resolv=b'', extra=None):
+def make_population(directory, *, resolv=b'', extra=None, epoch=EPOCH):
     """A small population tree with every mtime at EPOCH."""
     (directory / 'etc').mkdir(parents=True)
     (directory / 'etc/resolv.conf').write_bytes(resolv)
@@ -196,7 +218,7 @@ def make_population(directory, *, resolv=b'', extra=None):
     (directory / 'bin').symlink_to('usr/bin')
     if extra: extra(directory)
     for path in [directory, *sorted(directory.rglob('*'))]:
-        os.utime(path, ns=(EPOCH * 10 ** 9, EPOCH * 10 ** 9), follow_symlinks=False)
+        os.utime(path, ns=(epoch * 10 ** 9, epoch * 10 ** 9), follow_symlinks=False)
     return directory
 
 
@@ -217,9 +239,10 @@ class RunFixture:
                  'base': base,
                  'runtime/python.tar': change.get('runtime/python.tar', python_tar()),
                  'logs/build.log': b'log of replica ' + replica.encode()}
+        epoch = change.get('epoch', EPOCH)
         population = make_population(self.root / ('population-' + replica),
-                                     resolv=change.get('population', b''))
-        files['population-manifest.json'] = assemble.population_manifest(population, epoch=EPOCH, xattrs=no_xattrs)
+                                     resolv=change.get('population', b''), epoch=epoch)
+        files['population-manifest.json'] = assemble.population_manifest(population, epoch=epoch, xattrs=no_xattrs)
         for path, data in files.items():
             (run / path).parent.mkdir(parents=True, exist_ok=True); (run / path).write_bytes(data)
         write_samples(run / 'helper-samples', change.get('helper-samples'))
@@ -231,7 +254,7 @@ class RunFixture:
         write_debugfs(run / 'debugfs', change.get('debugfs-cap', b'capability program'))
         samples = {sample['id']: hashlib.sha256((run / 'helper-samples' / sample['id']).read_bytes()).hexdigest()
                    for sample in SAMPLES}
-        fact = {'replica': replica + '\n', 'commit': COMMIT + '\n', 'source-date-epoch': str(EPOCH) + '\n',
+        fact = {'replica': replica + '\n', 'commit': COMMIT + '\n', 'source-date-epoch': str(epoch) + '\n',
                 'runner/image-os': 'ubuntu24\n', 'runner/image-version': '20261201.1.0\n',
                 'runner/os-release': 'PRETTY_NAME="Ubuntu 24.04.3 LTS"\nVERSION_ID="24.04"\n',
                 'runner/gcc-version': 'gcc (Ubuntu 13.3.0-6ubuntu2~24.04) 13.3.0\n',
@@ -253,7 +276,8 @@ class RunFixture:
             'construct.json': {'version': 1, 'base': {'sha256': hashlib.sha256(base).hexdigest(),
                                                       'sizeBytes': len(base)},
                                'populationManifestSHA256': hashlib.sha256(files['population-manifest.json']).hexdigest()},
-            'checks/config.json': {'version': 1}, 'checks/elf-exec.json': {'version': 1},
+            'checks/config.json': {'version': 1, 'configSHA256': hashlib.sha256(files['kernel.config']).hexdigest()},
+            'checks/elf-exec.json': {'version': 1},
             'checks/pyc.json': {'version': 1}, 'checks/ldd.json': {'version': 1}}
         for path, text in fact.items():
             (facts / path).parent.mkdir(parents=True, exist_ok=True); (facts / path).write_text(text)
@@ -307,7 +331,8 @@ class KernelFragmentTests(unittest.TestCase):
         """Carry C10: the generated-config check covers every fragment line."""
         _, y_options, not_set = fragment_sets()
         summary = checks.check_config(generated_config(), FRAGMENT.read_bytes())
-        self.assertEqual(summary, {'version': 1, 'set': sorted(y_options),
+        self.assertEqual(summary, {'version': 1, 'configSHA256': hashlib.sha256(generated_config()).hexdigest(),
+                                   'set': sorted(y_options),
                                    'notSet': {name: 'NOT_SET' for name in sorted(not_set)}})
         for name in sorted(y_options):
             with self.subTest(missing=name):
@@ -375,9 +400,10 @@ class ToolOutputCheckTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix='construct-checks-'); self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
-    def test_check_elf_exec_requires_static_aarch64_exec_for_every_compiled_sample(self):
-        """Carry C19: each compiled helper sample is an AArch64 ET_EXEC (not a static-pie ET_DYN); the AArch32 sample
-        is make_aarch32_sample's exact bytes; the directory holds exactly the 16 samples."""
+    def test_check_elf_exec_requires_aarch64_et_exec_for_every_compiled_sample(self):
+        """Carry C19: each compiled helper sample is an AArch64 ET_EXEC (so not a static-pie, which is ET_DYN; the check
+        reads only the ELF header, so it does not prove the sample static); the AArch32 sample is make_aarch32_sample's
+        exact bytes; the directory holds exactly the 16 samples."""
         write_samples(self.root / 'ok')
         digests = checks.check_elf_exec(self.root / 'ok')
         self.assertEqual(sorted(digests), sorted(sample['id'] for sample in SAMPLES))
@@ -425,11 +451,16 @@ class ToolOutputCheckTests(unittest.TestCase):
         (prefix / 'bad.cpython-312.pyc').unlink()
         empty = self.root / 'empty'; empty.mkdir()
         denied(self, 'PYC_NONE', checks.check_pyc, empty)
+        # Review m4: a directory the walk cannot read fails the check; it is never skipped.
+        locked = self.root / 'python/lib/python3.12/locked'; locked.mkdir(); (locked / 'x.cpython-312.pyc').write_bytes(pyc(0))
+        os.chmod(locked, 0)
+        self.addCleanup(os.chmod, locked, 0o755)
+        denied(self, 'PYC_UNREADABLE', checks.check_pyc, self.root / 'python')
 
     def test_check_ldd_reads_the_transcribed_trace_forms_and_requires_rootfs_files(self):
-        root = rootfs(self.root / 'rootfs')
-        summary = checks.check_ldd(root, {'python3': LDD_PYTHON, '_heapq.so': b'\tstatically linked\n'})
-        self.assertEqual(summary['objects'], {'_heapq.so': [], 'python3': [
+        root = rootfs(self.root / 'rootfs'); prefix = python_prefix(self.root / 'python')
+        summary = checks.check_ldd(root, prefix, {'python3': LDD_PYTHON, HEAPQ: b'\tstatically linked\n'})
+        self.assertEqual(summary['objects'], {HEAPQ: [], 'python3': [
             '/lib/aarch64-linux-gnu/libm.so.6', '/lib/aarch64-linux-gnu/libc.so.6', '/lib/ld-linux-aarch64.so.1']})
         cases = [('not found', LDD_PYTHON + b'\tlibffi.so.8 => not found\n', 'LDD_NOT_FOUND'),
                  ('missing in rootfs', LDD_PYTHON + b'\tlibz.so.1 => /lib/aarch64-linux-gnu/libz.so.1 '
@@ -447,7 +478,7 @@ class ToolOutputCheckTests(unittest.TestCase):
                  ('empty', b'', 'LDD_FORMAT')]
         for label, data, code in cases:
             with self.subTest(case=label):
-                denied(self, code, checks.check_ldd, root, {'python3': data})
+                denied(self, code, checks.check_ldd, root, prefix, {'python3': data, HEAPQ: b'\tstatically linked\n'})
         # Links resolve inside the root only: an absolute target restarts at the root, ".." stops there.
         (root / 'usr/lib/escape').symlink_to('../../../../../usr/lib/aarch64-linux-gnu/libc.so.6')
         (root / 'usr/lib/absolute').symlink_to('/usr/lib/aarch64-linux-gnu/libm.so.6')
@@ -457,6 +488,26 @@ class ToolOutputCheckTests(unittest.TestCase):
         self.assertIsNone(checks.resolve_in(root, '/lib/loop'))
         self.assertIsNone(checks.resolve_in(root, '/lib'))
 
+    def test_check_ldd_requires_one_transcript_per_lib_dynload_module(self):
+        """Review m9 (ruling S2-R80): the transcripts are exactly python3 and one per .so in the prefix's lib-dynload."""
+        root = rootfs(self.root / 'rootfs'); prefix = python_prefix(self.root / 'python')
+        static = b'\tstatically linked\n'
+        for label, transcripts in [('missing module', {'python3': LDD_PYTHON}),
+                                   ('missing python3', {HEAPQ: static}),
+                                   ('extra object', {'python3': LDD_PYTHON, HEAPQ: static, 'other.so': static})]:
+            with self.subTest(case=label):
+                denied(self, 'LDD_INCOMPLETE', checks.check_ldd, root, prefix, transcripts)
+        two = python_prefix(self.root / 'two'); (two / 'lib/python3.13/lib-dynload').mkdir(parents=True)
+        denied(self, 'LDD_INCOMPLETE', checks.check_ldd, root, two, {'python3': LDD_PYTHON, HEAPQ: static})
+        out, err = io.StringIO(), io.StringIO()
+        (self.root / 'ldd').mkdir(); (self.root / 'ldd/python3').write_bytes(LDD_PYTHON)
+        self.assertEqual(assemble.construction_cli(['check-ldd', str(root), str(prefix), str(self.root / 'ldd/python3')],
+                                                   out=out, err=err), 1)
+        self.assertEqual(err.getvalue().split()[:2], ['REFUSED', 'LDD_INCOMPLETE'])
+        (self.root / 'ldd' / HEAPQ).write_bytes(static)
+        self.assertEqual(assemble.construction_cli(['check-ldd', str(root), str(prefix), str(self.root / 'ldd/python3'),
+                                                    str(self.root / 'ldd' / HEAPQ)], out=io.StringIO(), err=io.StringIO()), 0)
+
     def test_debugfs_listing_from_the_raw_outputs(self):
         """INFERENCE formats (contract S5): ls -p lines, ea_list lines and the -f echo; any other line is refused."""
         cap = b'capability program'
@@ -465,7 +516,8 @@ class ToolOutputCheckTests(unittest.TestCase):
                          ['/', '/bin', '/cap', '/etc', '/etc/resolv.conf', '/lost+found'])
         rows = {entry['path']: entry for entry in listing['entries']}
         self.assertEqual(rows['/cap'], {'path': '/cap', 'mode': 0o100755, 'uid': 0, 'gid': 0, 'size': len(cap),
-                                        'xattrs': {'security.capability': CAP.hex()},
+                                        'xattrs': {'security.capability': {'length': 20,
+                                                                           'sha256': hashlib.sha256(CAP).hexdigest()}},
                                         'sha256': hashlib.sha256(cap).hexdigest()})
         self.assertEqual(rows['/bin']['sha256'], hashlib.sha256(b'usr/bin').hexdigest())
         self.assertEqual(rows['/etc/resolv.conf']['sha256'], hashlib.sha256(b'').hexdigest())
@@ -474,7 +526,8 @@ class ToolOutputCheckTests(unittest.TestCase):
                             '  user.note (4) = "a\\001bc"\n')
         quoted_rows = json.loads(checks.debugfs_listing(LS.format(cap=len(cap)).encode(), quoted.encode(),
                                                         _tar(self.root, contents_tar())))['entries']
-        self.assertEqual(next(e for e in quoted_rows if e['path'] == '/cap')['xattrs'], {'user.note': b'a\x01bc'.hex()})
+        self.assertEqual(next(e for e in quoted_rows if e['path'] == '/cap')['xattrs'],
+                         {'user.note': {'length': 4, 'sha256': hashlib.sha256(b'a\x01bc').hexdigest()}})
         ls_ok, ea_ok = LS.format(cap=len(cap)), EA
         bad = [('stray line', ls_ok + 'hello\n', ea_ok, contents_tar(), 'DEBUGFS_FORMAT'),
                ('missing section', ls_ok.replace('debugfs: ls -p "/lost+found"\n/11/040700/0/0/.//\n/2/040755/0/0/..//\n',
@@ -482,6 +535,12 @@ class ToolOutputCheckTests(unittest.TestCase):
                ('missing ea section', ls_ok, ea_ok.replace('debugfs: ea_list "/bin"\n', ''), contents_tar(),
                 'DEBUGFS_FORMAT'),
                ('length mismatch', ls_ok, ea_ok.replace('(20)', '(21)'), contents_tar(), 'DEBUGFS_FORMAT'),
+               # Review m1: an attribute whose value debugfs does not print cannot be fully read, so it is refused.
+               ('value not printed', ls_ok, ea_ok.replace('  security.capability (20) = 01 00 00 02 00 20 00 00 00 00 00 00 '
+                                                          '00 00 00 00 00 00 00 00 \n', '  security.capability (20)\n'),
+                contents_tar(), 'DEBUGFS_XATTR_UNREAD'),
+               ('long value not printed', ls_ok, ea_ok.replace('Extended attributes:\n', 'Extended attributes:\n  user.long (50)\n'),
+                contents_tar(), 'DEBUGFS_XATTR_UNREAD'),
                ('unquoted value', ls_ok, ea_ok.replace('= 01 00', '= zz 00'), contents_tar(), 'DEBUGFS_FORMAT'),
                ('device in image', ls_ok.replace('/13/100644/0/0/resolv.conf/0/', '/13/020666/0/0/resolv.conf/0/'),
                 ea_ok, contents_tar(), 'DEBUGFS_FORMAT'),
@@ -676,7 +735,12 @@ class BuildRecordTests(unittest.TestCase):
                   'FACT_INVALID'),
                  ('replica', lambda facts: (facts / 'replica').write_text('c\n'), 'FACT_INVALID'),
                  ('commit', lambda facts: (facts / 'commit').write_text('C' * 40 + '\n'), 'FACT_INVALID'),
-                 ('missing fact', drop('runner/gcc-version'), 'FACT_INVALID')]
+                 ('missing fact', drop('runner/gcc-version'), 'FACT_INVALID'),
+                 # Review m6: the epoch binds the population manifest, the config check binds the run's .config.
+                 ('epoch other than the population manifest\'s',
+                  lambda facts: (facts / 'source-date-epoch').write_text(str(EPOCH + 1) + '\n'), 'FACT_INVALID'),
+                 ('config check of another config', lambda facts: (facts / 'checks/config.json').write_text(
+                     json.dumps({'version': 1, 'configSHA256': 'a' * 64})), 'FACT_INVALID')]
         for index, (label, change, code) in enumerate(cases):
             with self.subTest(case=label):
                 runs = RunFixture(Path(self.temp.name) / str(index)); runs.root.mkdir()
@@ -684,6 +748,10 @@ class BuildRecordTests(unittest.TestCase):
         runs = RunFixture(Path(self.temp.name) / 'incomplete'); runs.root.mkdir()
         run = runs.make('a'); (run / 'build-record.json').unlink(); (run / 'initramfs').unlink()
         denied(self, 'RUN_INCOMPLETE', assemble.build_record, run, runs.root / 'facts-a')
+
+
+def _fresh(base, name):
+    path = Path(base) / name; path.mkdir(); return path
 
 
 def _edit_inputs(facts, index=1, **changes):
@@ -761,7 +829,7 @@ class CompareBuildsTests(unittest.TestCase):
         self.assertEqual(out.getvalue().split(), ['record-a', 'record-b'])
         code, out, _ = self.compare(b_facts=lambda facts: (facts / 'commit').write_text('d' * 40 + '\n'))
         self.assertEqual((code, out), (1, ['commit']))
-        code, out, _ = self.compare(b_facts=lambda facts: (facts / 'source-date-epoch').write_text('1764633601\n'))
+        code, out, _ = RunFixture(_fresh(self.temp.name, 'epoch')).compare(b_change={'epoch': EPOCH + 1})
         self.assertEqual((code, out), (1, ['commit']))
         (run_a / 'build-record.json').write_bytes(b'{}')
         out = io.StringIO()
@@ -769,6 +837,34 @@ class CompareBuildsTests(unittest.TestCase):
         self.assertEqual(out.getvalue().split(), ['record-a'])
         self.assertEqual(assemble.construction_cli(['compare-builds', str(run_a)], out=io.StringIO(),
                                                    err=io.StringIO()), 78)
+
+    def test_build_record_reader_requires_the_run_names_and_the_dpkg_digest(self):
+        """Review m6: read_build_record refuses a record whose outputs lack a required run name or whose
+        dpkgQuerySHA256 is not its text's digest; compare-builds then prints the record's item, never a KeyError."""
+        root = Path(self.temp.name) / 'reader'; root.mkdir()
+        runs = RunFixture(root); run_a, run_b = runs.make('a'), runs.make('b')
+        good = json.loads((run_b / 'build-record.json').read_bytes())
+        for label, change in [('no base', lambda r: r['outputs'].pop('base')),
+                              ('no read-back record', lambda r: r['outputs'].pop('readback/readback.json')),
+                              ('dpkg digest', lambda r: r['runner'].update(dpkgQuerySHA256='a' * 64))]:
+            with self.subTest(case=label):
+                record = json.loads(json.dumps(good)); change(record)
+                data = assemble._sidecar(record)
+                denied(self, 'BUILD_RECORD_INVALID', assemble.read_build_record, data)
+                (run_b / 'build-record.json').write_bytes(data)
+                self.assertEqual(cli_result(['compare-builds', str(run_a), str(run_b)]), (1, ['record-b']))
+        assemble.read_build_record(assemble._sidecar(good))
+
+    def test_compare_builds_prints_an_item_for_every_failure(self):
+        """Review m7: an in-scope artifact that cannot be read (here a compressed python.tar, which the comparison
+        refuses) is printed as its item, exit 1, never a traceback."""
+        import gzip
+        root = Path(self.temp.name) / 'unreadable'; root.mkdir()
+        runs = RunFixture(root)
+        run_a, run_b = runs.make('a'), runs.make('b', {'runtime/python.tar': gzip.compress(python_tar(), mtime=0)})
+        self.assertEqual(cli_result(['compare-builds', str(run_a), str(run_b)]), (1, ['python-members']))
+        (run_a / 'build-record.json').write_bytes(b'not json')
+        self.assertEqual(cli_result(['compare-builds', str(run_a), str(run_b)]), (1, ['record-a']))
 
     def test_compare_builds_readback_checks_the_base_digest_per_run(self):
         """readback.json's baseSHA256 is the base image's digest, which is out of scope: it must match its own run's

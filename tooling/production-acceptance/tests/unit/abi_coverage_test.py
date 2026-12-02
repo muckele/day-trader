@@ -4198,8 +4198,9 @@ CONSTRUCT_CHECK_LITERALS = {
                        'right after ELFMAG (SELFMAG 4, :349)'),
     '_EM_AARCH64': (183, 'linux-6.8/include/uapi/linux/elf-em.h:46 EM_AARCH64 (coverage v2 symbol EM_AARCH64)'),
     '_ELF64_HEAD': ('<16sHH', 'linux-6.8/include/uapi/linux/elf.h:226-229 struct elf64_hdr begins e_ident[EI_NIDENT] '
-                              '(16, :207), then Elf64_Half e_type and Elf64_Half e_machine (two bytes each, :19), '
-                              'little-endian (ELFDATA2LSB)'),
+                              '(16, :207), then Elf64_Half e_type and Elf64_Half e_machine (Elf64_Half is __u16, :17), '
+                              'little-endian (ELFDATA2LSB); bound non-circularly by test_elf64_header_prefix_is_bound '
+                              '(review I2, ruling S2-R80)'),
     '_PYC_HEADER_BYTES': (16, 'CPython 3.12.2 Lib/importlib/_bootstrap_external.py:687-690 _classify_pyc needs the first '
                               '16 bytes'),
     '_PYC_HEAD': ('<4sI', 'CPython 3.12.2 Lib/importlib/_bootstrap_external.py:682, :691 the magic is data[:4] and the '
@@ -4208,6 +4209,12 @@ CONSTRUCT_CHECK_LITERALS = {
                              '0b1 | checked << 1: hash-based and checked'),
 }
 CONSTRUCT_CHECK_SCOPED = ('_elf_exec', '_pyc_flags')
+# Review I2 (ruling S2-R80): the first three members of struct elf64_hdr, as an independent transcriber read them from
+# the pinned archive (task-18a-elf64-transcriber-report.md, archive SHA-256 matched): e_ident[EI_NIDENT] of unsigned
+# char (elf.h:227; EI_NIDENT 16 at :207), then e_type and e_machine of Elf64_Half (:228-229), which is __u16 (elf.h:17;
+# asm-generic/int-ll64.h:24 unsigned short); elf32_hdr begins with the same three (:210-212, Elf32_Half also __u16, :10).
+ELF64_HDR_PREFIX = (('e_ident', 'unsigned char', 'EI_NIDENT'), ('e_type', 'Elf64_Half', '__u16'),
+                    ('e_machine', 'Elf64_Half', '__u16'))
 # appliance/normalize_rootfs.py: cap_net_raw+ep (the FILE_CAPABILITY exception) and two policy values.
 NORMALIZE_PATH = ROOT / 'appliance/normalize_rootfs.py'
 NORMALIZE_LITERALS = {
@@ -4307,6 +4314,21 @@ class ConstructionLiteralTests(unittest.TestCase):
                          (aarch32._ELFMAG, aarch32._ELFDATA2LSB, aarch32._ET_EXEC))
         self.assertEqual((checks._ELFMAG, checks._ELFDATA2LSB, checks._ET_EXEC),
                          tuple(AARCH32_SAMPLE_LITERALS[name][0] for name in ('_ELFMAG', '_ELFDATA2LSB', '_ET_EXEC')))
+
+    def test_elf64_header_prefix_is_bound(self):
+        """Review I2 (ruling S2-R80): _ELF64_HEAD is bound, not to its own size, but to Task 10's already-bound
+        _EI_NIDENT, to the transcribed member list ELF64_HDR_PREFIX, to the deriver's AAPCS64 size of __u16 and to
+        Task 10's ELF32 header format, whose first three members are the same."""
+        checks = self.load('task18a_checks_elf64', CONSTRUCT_CHECKS_PATH)
+        aarch32 = checks._aarch32
+        self.assertEqual(aarch32._EI_NIDENT, AARCH32_SAMPLE_LITERALS['_EI_NIDENT'][0])
+        codes = {'EI_NIDENT': '%ds' % aarch32._EI_NIDENT, '__u16': 'H'}
+        self.assertEqual([member[1] for member in ELF64_HDR_PREFIX], ['unsigned char', 'Elf64_Half', 'Elf64_Half'])
+        # Little-endian only because _elf_exec requires ELFDATA2LSB (bound to its oracle) in e_ident.
+        self.assertEqual(checks._ELF64_HEAD, '<' + ''.join(codes[member[2]] for member in ELF64_HDR_PREFIX))
+        self.assertEqual(struct.calcsize('<' + codes['__u16']), d.SCALARS['__u16'])
+        self.assertTrue(aarch32._ELF32_EHDR.startswith(checks._ELF64_HEAD))
+        self.assertEqual(struct.calcsize(checks._ELF64_HEAD), aarch32._EI_NIDENT + 2 * d.SCALARS['__u16'])
 
     def test_normalize_literals_are_justified(self):
         tree = ast.parse(NORMALIZE_PATH.read_text())

@@ -117,11 +117,14 @@ UBUNTU_LIKE = [
 UBUNTU_LIKE_FIXTURE_TAR = tar_of(UBUNTU_LIKE)
 
 
-def population(extra=(), *, setuid=None, capability=None, omit=()):
-    """A whole-population tree for the check pass: an already normalized base, the two marked samples and the rest of
-    /opt/acceptance."""
+ROOT_ENTRY = entry('./', 'dir', mode=0o755)
+
+
+def population(extra=(), *, setuid=None, capability=None, omit=(), root=ROOT_ENTRY):
+    """A whole-population tree for the check pass, as a tar of the population directory has it: the root entry, an
+    already normalized base, the two marked samples and the rest of /opt/acceptance."""
     base = normalize_rootfs.normalize(UBUNTU_LIKE_FIXTURE_TAR)[0]
-    items = [entry(row[0], {tarfile.DIRTYPE: 'dir', tarfile.SYMTYPE: 'sym', tarfile.LNKTYPE: 'hard'}.get(row[1], 'file'),
+    items = [root] + [entry(row[0], {tarfile.DIRTYPE: 'dir', tarfile.SYMTYPE: 'sym', tarfile.LNKTYPE: 'hard'}.get(row[1], 'file'),
                    content=_content(base, row[0]) if row[1] == tarfile.REGTYPE else b'', mode=row[2], uid=row[3],
                    gid=row[4], target=row[5]) for row in records(base)]
     items += [entry('etc/resolv.conf', content=b''),
@@ -268,7 +271,7 @@ class NormalizeRootfsTests(unittest.TestCase):
     def test_check_pass_output_equals_input_and_refuses_any_change(self):
         source = population()
         output, summary = check(source)
-        self.assertEqual(records(output), [(name.lstrip('./'), *rest) for name, *rest in records(source)])
+        self.assertEqual(records(output), [(name.lstrip('./'), *rest) for name, *rest in records(source) if name != '.'])
         self.assertEqual(summary['applied'], {rule: [] for rule in normalize_rootfs.RULES})
         self.assertEqual(summary['pass'], 'CHECK')
         for label, extra in [('setuid elsewhere', entry('opt/acceptance/guest/x', content=b'x', mode=0o4755)),
@@ -289,6 +292,46 @@ class NormalizeRootfsTests(unittest.TestCase):
                 self.denied('XATTR_DENIED', normalize, data)
         self.denied('XATTR_DENIED', check, population([entry('opt/acceptance/guest/y', content=b'y',
                                                              xattrs={'security.capability': CAP_NET_RAW_EP})]))
+
+    def test_root_entry_is_refused_unless_a_plain_directory_in_both_passes(self):
+        """Review I1 (ruling S2-R80): the archive's root entry becomes the image's "/". It is never written, but both
+        passes check it: a non-directory root, any extended attribute on it and any setuid, setgid or sticky bit on it
+        are refused, and so is a second root entry."""
+        bad = [('setgid', entry('./', 'dir', mode=0o2755), 'ROOT_DENIED'),
+               ('setuid', entry('./', 'dir', mode=0o4755), 'ROOT_DENIED'),
+               ('sticky', entry('./', 'dir', mode=0o1777), 'ROOT_DENIED'),
+               ('xattr', entry('./', 'dir', mode=0o755, xattrs={'user.note': b'1'}), 'XATTR_DENIED'),
+               ('default ACL', entry('./', 'dir', mode=0o755,
+                                     xattrs={'system.posix_acl_default': b'\x02\x00\x00\x00'}), 'XATTR_DENIED'),
+               ('file root', entry('.', 'file', content=b'x'), 'ARCHIVE_UNSAFE'),
+               ('link root', entry('.', 'sym', mode=0o777, target='usr'), 'ARCHIVE_UNSAFE')]
+        for label, root, code in bad:
+            with self.subTest(pass_='base', case=label):
+                self.denied(code, normalize, tar_of([root, *UBUNTU_LIKE[1:]]))
+            with self.subTest(pass_='check', case=label):
+                self.denied(code, check, population(root=root))
+        self.denied('ARCHIVE_UNSAFE', normalize, tar_of([*UBUNTU_LIKE, entry('.', 'dir', mode=0o755)]))
+        self.denied('ARCHIVE_UNSAFE', check, population([entry('.', 'dir', mode=0o755)]))
+        # Controls: a plain root directory passes both passes and is not written.
+        self.assertNotIn('.', by_name(normalize(UBUNTU_LIKE_FIXTURE_TAR)))
+        self.assertEqual(records(population())[0][:3], ('.', tarfile.DIRTYPE, 0o755))
+        self.assertNotIn('.', by_name(check(population())[0]))
+
+    def test_link_targets_and_mtimes_are_refused_unless_plain(self):
+        """Review m5 (ruling S2-R80): a link target must be printable ASCII; an absolute one may not hold "." or
+        ".." (its relative form is computed lexically); a sub-second mtime is refused, never truncated."""
+        for label, item in [('control character', entry('a', 'sym', mode=0o777, target='b\x01c')),
+                            ('non-ascii', entry('a', 'sym', mode=0o777, target='caf\u00e9')),
+                            ('backslash', entry('a', 'sym', mode=0o777, target='b\\c')),
+                            ('absolute with ..', entry('lib64', 'sym', mode=0o777, target='/lib/../usr/lib')),
+                            ('absolute with .', entry('a', 'sym', mode=0o777, target='/./usr')),
+                            ('sub-second mtime', entry('a', content=b'x', mtime=MTIME + 0.5))]:
+            with self.subTest(case=label):
+                self.denied('ARCHIVE_UNSAFE', normalize, tar_of([item]))
+        # Controls: a relative target with ".." and a whole-second mtime are kept as they are.
+        kept = by_name(normalize(tar_of([entry('usr', 'dir', mode=0o755),
+                                         entry('usr/x', 'sym', mode=0o777, target='../etc'), entry('b', content=b'x')])))
+        self.assertEqual((kept['usr/x'][5], kept['b'][0]), ('../etc', 'b'))
 
     def test_unsafe_members_refused(self):
         for label, data in [

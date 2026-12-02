@@ -19,6 +19,7 @@ runs a tool: each function reads bytes a tool wrote and refuses anything outside
   and refuse anything else, and Task 19 has an independent transcriber check them against the runner's e2fsprogs
   source before compare-builds' result is trusted (ruling S2-R77 Q8).
 """
+import glob
 import hashlib
 import importlib.util
 import json
@@ -116,7 +117,8 @@ def parse_fragment(data):
 def check_config(config, fragment):
     """Every fragment "=y" symbol is "=y" in CONFIG (else CONFIG_MISSING); every fragment "not set" symbol has no
     value in CONFIG: either its "# ... is not set" line or no line at all, which conf_write gives a symbol it does not
-    write (confdata.c:963-966), else CONFIG_FORBIDDEN. Returns the summary build-record.json keeps."""
+    write (confdata.c:963-966), else CONFIG_FORBIDDEN. Returns the summary build-record.json keeps, with the checked
+    config's SHA-256 (configSHA256), which build_record binds to the run's kernel.config (review m6)."""
     wanted, generated = parse_fragment(fragment), parse_config(config)
     states = {}
     for name, value in sorted(wanted.items()):
@@ -126,12 +128,15 @@ def check_config(config, fragment):
             _fail('CONFIG_FORBIDDEN', 'CONFIG_' + name)
         else:
             states['CONFIG_' + name] = 'NOT_SET' if name in generated else 'ABSENT'
-    return {'version': 1, 'set': sorted('CONFIG_' + n for n, v in wanted.items() if v == 'y'), 'notSet': states}
+    return {'version': 1, 'configSHA256': hashlib.sha256(config).hexdigest(),
+            'set': sorted('CONFIG_' + n for n, v in wanted.items() if v == 'y'), 'notSet': states}
 
 
 # --- helper samples (ELF) ------------------------------------------------------------------------------------------
 def _elf_exec(data):
-    """A little-endian ELF64 AArch64 fixed-address executable (static: nolibc 6.8 cannot self-relocate a static-pie)."""
+    """A little-endian ELF64 AArch64 fixed-address executable, ET_EXEC: so not a static-pie, which is ET_DYN and which
+    nolibc 6.8 cannot self-relocate. Only the ELF header is read, so this does not prove the sample static (review
+    m3); -static is build.sh's."""
     prefix = _ELFMAG + bytes((_ELFCLASS64, _ELFDATA2LSB))
     if len(data) < struct.calcsize(_ELF64_HEAD): _fail('ELF_NOT_EXEC')
     ident, e_type, e_machine = struct.unpack_from(_ELF64_HEAD, data)
@@ -144,8 +149,8 @@ def _samples(path=HELPER_SAMPLES):
 
 
 def check_elf_exec(directory, samples_path=HELPER_SAMPLES):
-    """DIRECTORY holds exactly the helper samples, each named by its id: every compiled sample (a .c source) is a
-    static AArch64 ET_EXEC, and the AArch32 sample is exactly make_aarch32_sample's bytes. Returns {id: sha256}."""
+    """DIRECTORY holds exactly the helper samples, each named by its id: every compiled sample (a .c source) is an
+    AArch64 ET_EXEC, and the AArch32 sample is exactly make_aarch32_sample's bytes. Returns {id: sha256}."""
     directory = Path(directory); samples = _samples(samples_path)
     try:
         names = sorted(entry.name for entry in os.scandir(directory))
@@ -173,9 +178,11 @@ def _pyc_flags(head):
 
 
 def check_pyc(directory):
-    """Every .pyc under DIRECTORY (links not followed) has the checked-hash flags word; at least one exists."""
+    """Every .pyc under DIRECTORY (links not followed) has the checked-hash flags word; at least one exists. A directory
+    the walk cannot read is PYC_UNREADABLE, never skipped (review m4)."""
     count = 0
-    for root, dirs, files in os.walk(directory, followlinks=False):
+    def unreadable(error): _fail('PYC_UNREADABLE', os.path.basename(getattr(error, 'filename', '') or ''))
+    for root, dirs, files in os.walk(directory, followlinks=False, onerror=unreadable):
         dirs.sort()
         for name in sorted(files):
             if not name.endswith('.pyc'): continue
@@ -238,9 +245,19 @@ def ldd_dependencies(data):
     return paths
 
 
-def check_ldd(rootfs, transcripts):
-    """TRANSCRIPTS maps an object name to its ldd output; every dependency path must be a regular file in ROOTFS."""
-    if not transcripts: _fail('LDD_FORMAT')
+def ldd_objects(prefix):
+    """The objects whose ldd output check_ldd needs: python3 and every .so in the prefix's one lib/python3.*/lib-dynload
+    directory (review m9)."""
+    directories = sorted(glob.glob(os.path.join(glob.escape(str(prefix)), 'lib', 'python3.*', 'lib-dynload')))
+    if len(directories) != 1 or not stat.S_ISDIR(os.lstat(directories[0]).st_mode): _fail('LDD_INCOMPLETE')
+    return {'python3'} | {entry.name for entry in os.scandir(directories[0])
+                          if entry.name.endswith('.so') and entry.is_file(follow_symlinks=False)}
+
+
+def check_ldd(rootfs, prefix, transcripts):
+    """TRANSCRIPTS maps an object name to its ldd output, exactly one per ldd_objects(PREFIX) (LDD_INCOMPLETE); every
+    dependency path must be a regular file in ROOTFS."""
+    if set(transcripts) != ldd_objects(prefix): _fail('LDD_INCOMPLETE')
     result = {}
     for name, data in sorted(transcripts.items()):
         paths = ldd_dependencies(data)
@@ -279,7 +296,9 @@ def _child(directory, name):
 
 
 def _ea_value(text, length):
-    if text is None: return None
+    """{length, sha256} of one attribute's printed value. An attribute whose value is not printed cannot be fully
+    read, so it is DEBUGFS_XATTR_UNREAD (review m1)."""
+    if text is None: _fail('DEBUGFS_XATTR_UNREAD', 'length %d' % length)
     if _EA_HEX.fullmatch(text): value = bytes.fromhex(text.replace(' ', ''))
     elif len(text) >= 2 and text[0] == '"' and text[-1] == '"':
         body = text[1:-1]
@@ -287,7 +306,7 @@ def _ea_value(text, length):
         value = _EA_OCTAL.sub(lambda m: chr(int(m.group(1), 8)), body).encode('latin-1')
     else: _fail('DEBUGFS_FORMAT', text[:80])
     if len(value) != length: _fail('DEBUGFS_FORMAT', text[:80])
-    return value.hex()
+    return {'length': length, 'sha256': hashlib.sha256(value).hexdigest()}
 
 
 def _contents(path):
@@ -321,8 +340,8 @@ def debugfs_listing(ls_output, ea_output, contents_tar):
     """The base image's content listing from three raw construction outputs: LS_OUTPUT, a debugfs -f transcript of
     'ls -p "<dir>"' for every directory; EA_OUTPUT, one of 'ea_list "<path>"' for every path; CONTENTS_TAR, a tar of
     'rdump / <dir>' (only its bytes, link targets and kinds are read: rdump's owners and modes are not the image's).
-    Each record is {path, mode (the inode's i_mode), uid, gid, size (null for a directory), xattrs {name: hex or
-    null}, sha256 (a file's bytes, a link's target, null for a directory)}, sorted by path."""
+    Each record is {path, mode (the inode's i_mode), uid, gid, size (null for a directory), xattrs {name: {length,
+    sha256}}, sha256 (a file's bytes, a link's target, null for a directory)}, sorted by path."""
     sections = _sections(_lines(ls_output, 'DEBUGFS_FORMAT'), _LS_COMMAND, 'DEBUGFS_FORMAT')
     if '/' not in sections: _fail('DEBUGFS_FORMAT', 'no root section')
     entries = {}; directories = {'/'}; selves = {}

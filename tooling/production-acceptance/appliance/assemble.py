@@ -1030,6 +1030,11 @@ def build_record(run, facts) -> bytes:
             or any(exceptions['sampleSHA256s'].get(id)!=outputs[RUN_SAMPLES+'/'+id]['sha256']
                    for id in ('capability-attempt','setuid-attempt'))
             or len(exceptions['sampleSHA256s'])!=2): _fail('FACT_INVALID')
+    # Review m6: the epoch is the population manifest's, and the config check is of this run's kernel.config.
+    if read_population_manifest((run/RUN_POPULATION).read_bytes())['sourceDateEpoch']!=epoch: _fail('FACT_INVALID')
+    config_check=document('checks/config.json')
+    if type(config_check) is not dict or config_check.get('configSHA256')!=outputs[RUN_CONFIG]['sha256']:
+        _fail('FACT_INVALID')
     construct_record=document('construct.json')
     if (type(construct_record) is not dict or construct_record.get('base')!=outputs[RUN_BASE]
             or construct_record.get('populationManifestSHA256')!=outputs[RUN_POPULATION]['sha256']): _fail('FACT_INVALID')
@@ -1044,7 +1049,7 @@ def build_record(run, facts) -> bytes:
             'privilegeExceptions':exceptions['sampleSHA256s'],
             'normalize':{'base':document('normalize-base.json'),'check':document('normalize-check.json')},
             'construct':construct_record,
-            'checks':{'config':document('checks/config.json'),'elfExec':document('checks/elf-exec.json'),
+            'checks':{'config':config_check,'elfExec':document('checks/elf-exec.json'),
                       'pyc':document('checks/pyc.json'),'ldd':document('checks/ldd.json')},
             'kernelConfig':{'sha256':outputs[RUN_CONFIG]['sha256'],'sizeBytes':outputs[RUN_CONFIG]['sizeBytes'],
                             'text':config_text},
@@ -1060,8 +1065,9 @@ def _read_fact(path):
 
 
 def read_build_record(data) -> dict:
-    """The strict reader of build-record.json: canonical bytes, the exact top-level fields, and the fields
-    compare-builds and finalize use checked by type."""
+    """The strict reader of build-record.json: canonical bytes, the exact top-level fields, the fields compare-builds
+    and finalize use checked by type, dpkgQuerySHA256 the digest of dpkgQuery, and every required run name in outputs
+    (review m6)."""
     value=_strict_json(data,'BUILD_RECORD_INVALID',BUILD_RECORD_MAX_BYTES)
     try:
         runner=value['runner']; config=value['kernelConfig']; outputs=value['outputs']
@@ -1072,11 +1078,13 @@ def read_build_record(data) -> dict:
             and _COMMIT.fullmatch(value['commit']) is not None and type(value['sourceDateEpoch']) is int
             and value['buildEpochMs']==value['sourceDateEpoch']*1000 and value['network']==BUILD_RECORD_NETWORK
             and set(runner)=={*_RUNNER_FIELDS,'dpkgQuery'} and all(type(v) is str for v in runner.values())
+            and runner['dpkgQuerySHA256']==_sha(runner['dpkgQuery'].encode('utf-8'))
             and set(config)=={'sha256','sizeBytes','text'} and type(config['text']) is str
             and config['sha256']==_sha(config['text'].encode('ascii')) and config['sizeBytes']==len(config['text'])
             and type(outputs) is dict and outputs.get(RUN_CONFIG)=={'sha256':config['sha256'],'sizeBytes':config['sizeBytes']}
             and all(type(v) is dict and set(v)=={'sha256','sizeBytes'} and type(v['sha256']) is str
                     and _HEX64.fullmatch(v['sha256']) and type(v['sizeBytes']) is int for v in outputs.values())
+            and set(_required_run_files())<=set(outputs)
             and _sidecar(value)==data)
         if not ok: raise ValueError
         return value
@@ -1085,7 +1093,7 @@ def read_build_record(data) -> dict:
 
 def _python_members(path):
     rows=[]
-    with tarfile.open(path,mode='r:*') as archive:
+    with tarfile.open(path,mode='r:') as archive:   # uncompressed only: CI writes the runtime tars plain (review m7)
         for member in archive:
             row={'name':member.name,'type':member.type.decode('latin-1'),'mode':member.mode,'size':member.size,
                  'linkname':member.linkname or None,'sha256':None}
@@ -1129,7 +1137,7 @@ def _comparison_items(run):
     result={}
     for id in COMPARISON_SCOPE['in']:
         try: result[id]=item(id)
-        except (ApplianceError,ValueError,OSError,KeyError,tarfile.TarError,EOFError) as error:
+        except Exception as error:   # any failure is that item's (review m7): printed, never a traceback
             result[id]=('UNREADABLE',getattr(error,'code',type(error).__name__))
     return result
 
@@ -1144,7 +1152,7 @@ def compare_builds(run_a, run_b, *, out=None, err=None) -> int:
     records=[]
     for label,run in (('a',run_a),('b',run_b)):
         try: records.append(read_build_record((Path(run)/BUILD_RECORD).read_bytes()))
-        except (ApplianceError,OSError):
+        except Exception:
             print('record-'+label,file=out); return 1
     a,b=records
     if [a['runner'][key] for key in _RUNNER_FIELDS]!=[b['runner'][key] for key in _RUNNER_FIELDS]:
@@ -1152,7 +1160,7 @@ def compare_builds(run_a, run_b, *, out=None, err=None) -> int:
     differing=[]
     for label,run,record in (('a',run_a,a),('b',run_b,b)):
         try: files=_run_files(run)
-        except (ApplianceError,OSError): files=None
+        except Exception: files=None
         if files!=record['outputs'] or record['replica']!=label: differing.append('record-'+label)
     if (a['commit'],a['sourceDateEpoch'])!=(b['commit'],b['sourceDateEpoch']): differing.append('commit')
     if not differing:
@@ -1184,7 +1192,9 @@ def construction_cli(argv, *, out=None, err=None, platform=None, euid=None):
     command,args=argv[0],argv[1:]
     if command=='compare-builds':
         if len(args)!=2: return _usage(err)
-        return compare_builds(args[0],args[1],out=out,err=err)
+        try: return compare_builds(args[0],args[1],out=out,err=err)
+        except Exception:   # a last guard (review m7): an item id, never a traceback
+            print('compare-builds',file=out); return 1
     checks=_construct_checks()
     try:
         if command=='check-config' and len(args)==2:
@@ -1195,10 +1205,10 @@ def construction_cli(argv, *, out=None, err=None, platform=None, euid=None):
                                          'version':1}))
             summary={'version':1,'samples':digests}
         elif command=='check-pyc' and len(args)==1: summary=checks.check_pyc(args[0])
-        elif command=='check-ldd' and len(args)>=2:
-            names=[Path(p).name for p in args[1:]]
+        elif command=='check-ldd' and len(args)>=3:
+            names=[Path(p).name for p in args[2:]]
             if len(set(names))!=len(names): _fail('LDD_FORMAT')
-            summary=checks.check_ldd(args[0],{Path(p).name:Path(p).read_bytes() for p in args[1:]})
+            summary=checks.check_ldd(args[0],args[1],{Path(p).name:Path(p).read_bytes() for p in args[2:]})
         elif command=='debugfs-listing' and len(args)==4:
             _write_new(args[3],checks.debugfs_listing(Path(args[0]).read_bytes(),Path(args[1]).read_bytes(),args[2]))
             summary={'version':1,'listingSHA256':_file_sha(args[3])[0]}

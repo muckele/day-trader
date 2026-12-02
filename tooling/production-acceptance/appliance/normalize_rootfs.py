@@ -19,8 +19,14 @@ It runs twice in construction (ruling S2-R77 Q4):
 Extended attributes are refused everywhere (XATTR_DENIED) except the one FILE_CAPABILITY exception, whose
 security.capability value must be exactly cap_net_raw+ep. That refusal is not a rule: it changes nothing.
 
+The archive's root entry becomes the image's "/" (review I1): it is not written, but both passes refuse a root that
+is not a directory or appears twice (ARCHIVE_UNSAFE), carries any extended attribute (XATTR_DENIED) or any setuid,
+setgid or sticky bit (ROOT_DENIED). Review m5: a link target must be printable ASCII without a backslash, an absolute
+one may not hold a "." or ".." component (its relative form is computed lexically), and a sub-second mtime is
+refused rather than truncated (ARCHIVE_UNSAFE).
+
 Refusal codes: ARCHIVE_UNSAFE, UNAUTHORIZED_INPUT, EXCEPTION_DENIED, EXCEPTIONS_INVALID, XATTR_DENIED,
-CHECK_CHANGED. The CLI prints the canonical summary on success (exit 0), "REFUSED <code>" on a refusal (exit 1), and
+CHECK_CHANGED, ROOT_DENIED. The CLI prints the canonical summary on success (exit 0), "REFUSED <code>" on a refusal (exit 1), and
 exits 78 on a usage error. It never extracts anything.
 """
 import hashlib
@@ -119,6 +125,15 @@ def _name(raw):
     return name
 
 
+def _target(name, target):
+    """A link target as it may be written: printable ASCII without a backslash; an absolute one with no "." or ".."
+    component (review m5)."""
+    if (not target or '\\' in target or any(not 0x20 <= ord(c) <= 0x7e for c in target)
+            or (target.startswith('/') and any(part in ('.', '..') for part in target.split('/')))):
+        _fail('ARCHIVE_UNSAFE')
+    return target
+
+
 def _xattrs(member):
     result = {}
     for key, value in member.pax_headers.items():
@@ -161,7 +176,7 @@ def normalize_stream(source, sink, *, exceptions=None):
     or the mapping read_exceptions returns (check pass)."""
     check = exceptions is not None
     applied = {rule: [] for rule in RULES}
-    seen = set(); found = []
+    seen = set(); found = []; root_seen = False
     exception_paths = {path for _, path, _ in EXCEPTIONS}
     try:
         with tarfile.open(fileobj=source, mode='r:*', encoding='utf-8', errors='surrogateescape') as archive, \
@@ -170,7 +185,15 @@ def normalize_stream(source, sink, *, exceptions=None):
             for member in archive:
                 name = _name(member.name)
                 xattrs = _xattrs(member)
-                if name is None: continue
+                if name is None:
+                    # The root entry (review I1): never written, refused unless a plain directory, in both passes.
+                    if root_seen or not member.isdir() or member.mode != stat.S_IMODE(member.mode):
+                        _fail('ARCHIVE_UNSAFE')
+                    root_seen = True
+                    if xattrs: _fail('XATTR_DENIED')
+                    if member.mode & (stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX): _fail('ROOT_DENIED')
+                    continue
+                if member.mtime != int(member.mtime): _fail('ARCHIVE_UNSAFE')
                 if name in seen: _fail('ARCHIVE_UNSAFE')
                 seen.add(name)
                 if name == POPULATION or name.startswith(POPULATION + '/'):
@@ -187,7 +210,7 @@ def normalize_stream(source, sink, *, exceptions=None):
                 info.mtime = int(member.mtime)
                 info.mode = member.mode
                 if member.issym():
-                    info.linkname = member.linkname
+                    info.linkname = _target(name, member.linkname)
                     if member.linkname.startswith('/'):
                         info.linkname = _relative(name, member.linkname)
                         applied['ABSOLUTE_SYMLINK_TO_RELATIVE'].append(name)
