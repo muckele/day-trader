@@ -2210,6 +2210,7 @@ def broken(case):
         status = dict(h.status)
         changes = {'uid 10001': ('Uid', '10001\t10001\t10001\t10001'), 'gid 10001': ('Gid', '10001\t10001\t10001\t10001'),
                    'groups': ('Groups', '10004 '), 'CapEff': ('CapEff', CAPS_FULL), 'CapBnd': ('CapBnd', CAPS_FULL),
+                   'CapInh': ('CapInh', CAPS_FULL), 'CapPrm': ('CapPrm', CAPS_FULL), 'CapAmb': ('CapAmb', CAPS_FULL),
                    'NoNewPrivs 0': ('NoNewPrivs', '0'), 'Seccomp 0': ('Seccomp', '0'),
                    'Seccomp_filters 2': ('Seccomp_filters', '2')}
         if case in changes:
@@ -2401,7 +2402,10 @@ class NativeProxyChildTests(unittest.TestCase):
         self.assertEqual([e for e in h.log[:w] if e[0] == 'write'], [])
 
     def test_provenance_denials_write_nothing_and_never_read_fd3(self):
-        for case in ('uid 10001', 'gid 10001', 'groups', 'CapEff', 'CapBnd', 'NoNewPrivs 0', 'Seccomp 0',
+        # Each of the five capability sets is a case of its own (Task 12b review m6, Task 17 Step 5): a set left out of
+        # proxy._PROVENANCE_CAPS would otherwise pass unseen.
+        for case in ('uid 10001', 'gid 10001', 'groups', 'CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb',
+                     'NoNewPrivs 0', 'Seccomp 0',
                      'Seccomp_filters 2', 'extra fd 5', 'fd1 not /dev/null', 'fd3 write-only', 'fd4 read-only',
                      'fd3 is fd4', 'program unreadable'):
             with self.subTest(case=case):
