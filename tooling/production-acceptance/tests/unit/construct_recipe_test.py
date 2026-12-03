@@ -1241,6 +1241,18 @@ PART_SIZE = ('part_size() {\n'
              '  local name=$1; shift\n'
              '  printf \'%s\\t%s\\t%s\\n\' "$name" "$(du -s -B1 --apparent-size "$@" | cut -f1)" "$(du -s -B1 "$@" | cut -f1)"\n'
              '}\n')
+# Ruling S2-R94 (owner: "Approve (a), run 7"): npm leaves the installed Node tree before its tar and the population. Its
+# TLS documentation carries a key-like marker the unchanged SECRET_MATERIAL scan refuses (run 6's finalize). Corepack
+# stays. finalize's Node upstream correspondence accepts exactly this exclusion (assemble.RUNTIME_EXCLUSIONS['node']).
+NODE_EXCLUDED = ['lib/node_modules/npm', 'bin/npm', 'bin/npx']
+NODE_EXCLUDE_BLOCK = ('  for f in $NODE_EXCLUDED; do\n'
+                      '    [ -e "$acc/runtime/node/$f" ] || [ -L "$acc/runtime/node/$f" ] || refuse "NODE_EXCLUDED $f"\n'
+                      '  done\n'
+                      '  (cd "$acc/runtime/node" && find $NODE_EXCLUDED \\( -type f -o -type l \\) -print | LC_ALL=C sort) \\\n'
+                      '    > "$OUT/logs/node-excluded.txt"\n'
+                      '  printf \'count %s\\nsha256 %s\\n\' "$(wc -l < "$OUT/logs/node-excluded.txt" | tr -d \' \')" \\\n'
+                      '    "$(sha256sum "$OUT/logs/node-excluded.txt" | cut -d\' \' -f1)" > "$FACTS/toolchain/node-excluded"\n'
+                      '  (cd "$acc/runtime/node" && rm -r $NODE_EXCLUDED)\n')
 # Ruling S2-R81 I3: the only ${{ }} expressions the workflow may hold.
 ALLOWED_EXPRESSIONS = {'matrix.replica', 'github.sha', 'github.workspace', 'env.CONSTRUCT_ROOT', 'success()', 'failure()'}
 STEP_NAMES = ['build_kernel', 'make_initramfs', 'build_python', 'build_samples', 'normalize_base', 'populate',
@@ -1608,8 +1620,11 @@ class RecipeTextTests(unittest.TestCase):
 
     def test_playwright_is_extracted_with_no_install_scripts(self):
         """Ruling S2-R77 Q6: the two verified npm tarballs are extracted under node_modules with their package/ prefix
-        stripped; npm (and so every install script) never runs."""
-        self.assertNotRegex(code(BUILD_SH) + WORKFLOW_TEXT, r'\bnpm\b|\bnpx\b|\byarn\b|postinstall')
+        stripped; npm (and so every install script) never runs. Since S2-R94 the only code line naming npm or npx is
+        the list of paths populate removes (NODE_EXCLUDED)."""
+        executable = code(BUILD_SH).replace("  NODE_EXCLUDED='%s'\n" % ' '.join(NODE_EXCLUDED), '', 1)
+        self.assertEqual(code(BUILD_SH).count("  NODE_EXCLUDED='%s'\n" % ' '.join(NODE_EXCLUDED)), 1)
+        self.assertNotRegex(executable + WORKFLOW_TEXT, r'\bnpm\b|\bnpx\b|\byarn\b|postinstall')
         body = function('populate')
         self.assertIn('tar -xzf "$(input playwright playwright-1.58.2.tgz)" -C "$acc/node_modules/playwright" --strip-components=1', body)
         self.assertIn('tar -xzf "$(input playwright-core playwright-core-1.58.2.tgz)" -C "$acc/node_modules/playwright-core" \\\n    --strip-components=1', body)
@@ -1802,6 +1817,33 @@ class RecipeTextTests(unittest.TestCase):
                 self.assertEqual(uses[0], assignment, name + ' is read before setup() assigns it')
                 value = body[assignment + len(name) + 1:body.index('\n', assignment)]
                 self.assertNotRegex(value, r'(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])' % name)
+
+    # --- Run 7 prep (ruling S2-R94; run 6's finalize refused SECRET_MATERIAL in npm's documentation) ---------------
+    def test_npm_leaves_the_node_tree_before_its_tar_and_the_population(self):
+        """S2-R94: one committed list, NODE_EXCLUDED in setup, equal to finalize's RUNTIME_EXCLUSIONS['node']. populate
+        removes it from the installed Node tree right after the copy: each listed path must be there (NODE_EXCLUDED
+        <path>), the excluded files and links are listed sorted in logs/node-excluded.txt, and their count and SHA-256
+        become the toolchain fact node-excluded (the build record's toolchain map, no schema change). It happens
+        before the mtimes are set, the population is tarred and the node runtime tar is written. Corepack stays."""
+        self.assertIn("  NODE_EXCLUDED='%s'\n" % ' '.join(NODE_EXCLUDED), function('setup'))
+        self.assertEqual(tuple(NODE_EXCLUDED), getattr(assemble, 'RUNTIME_EXCLUSIONS', {}).get('node'))
+        body = function('populate')
+        self.assertIn(NODE_EXCLUDE_BLOCK, body)
+        self.assertBefore(body, 'cp -a "$WORK/node/node-v24.21.0-linux-arm64/." "$acc/runtime/node/"', NODE_EXCLUDE_BLOCK)
+        self.assertBefore(body, NODE_EXCLUDE_BLOCK, 'find "$POP" -exec touch -h -d @$SOURCE_DATE_EPOCH {} +')
+        self.assertBefore(body, NODE_EXCLUDE_BLOCK, 'runtime_tar "$acc/runtime/node" "$OUT/runtime/node.tar"')
+        self.assertNotIn('corepack', code(BUILD_SH))
+        self.assertEqual(code(body).count('rm -r '), 1)
+
+    def test_no_guest_file_references_npm_or_npx(self):
+        """S2-R94: nothing the guest runs needs npm: no repository file populate installs (every guest/ file, the
+        package manifest, the probe modules, the contracts and the schema) names npm or npx."""
+        files = sorted({path for path in payload().values() if path})
+        self.assertTrue(any(str(path).endswith('guest/browser.cjs') for path in files))
+        self.assertTrue(any(str(path).endswith('package.json') for path in files))
+        for path in files:
+            with self.subTest(file=str(path)):
+                self.assertNotRegex(Path(path).read_bytes().decode('utf-8', 'replace'), r'\bnpm\b|\bnpx\b')
 
     # --- Task 18b fix round 5 (rulings S2-R89, S2-R91; Task 19 run 4: the population does not fit the 1 GiB image) ----
     def _after_install(self):

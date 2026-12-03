@@ -1322,6 +1322,13 @@ RUNTIME_UPSTREAM=MappingProxyType({
     'node':(('node','node-v24.21.0-linux-arm64/',''),),
     'chromium':(('chromium','chrome-linux/',''),),
     'playwright':(('playwright','package/','playwright/'),('playwright-core','package/','playwright-core/'))})
+# Ruling S2-R94: the upstream paths build.sh removes from an installed runtime tree before its tar and the population
+# (build.sh's NODE_EXCLUDED; a test binds the two). npm's TLS documentation carries a key-like marker the unchanged
+# SECRET_MATERIAL scan refuses, and no guest file uses npm or npx. The upstream correspondence accepts exactly this
+# exclusion, and each build record's toolchain fact (RUNTIME_EXCLUDED_FACTS) must give the excluded files' and links'
+# count and the SHA-256 of their sorted list.
+RUNTIME_EXCLUSIONS=MappingProxyType({'node':('lib/node_modules/npm','bin/npm','bin/npx')})
+RUNTIME_EXCLUDED_FACTS=MappingProxyType({'node':'node-excluded'})
 # Task 18b's populate (build.sh step 7): the directories it creates under /opt/acceptance, the root's additions (it
 # creates /opt, /proc, /sys, /run and /dev and writes the fixed empty /etc/resolv.conf), and the two probe modules.
 POPULATE_DIRECTORIES=('/opt/acceptance','/opt/acceptance/guest','/opt/acceptance/contracts','/opt/acceptance/appliance',
@@ -1662,9 +1669,20 @@ def _files_and_links(tree):
     return {name:(kind,value) for name,(kind,value,_) in tree.items() if kind!='directory'}
 
 
-def _upstream_correspondence(component, tree, inputs):
+def excluded_fact(names):
+    """The toolchain fact build.sh writes for a runtime exclusion (S2-R94): the count of the excluded files and links,
+    and the SHA-256 of their sorted list, one name and a newline each (logs/<component>-excluded.txt)."""
+    names=sorted(names)
+    return 'count %d\nsha256 %s\n' % (len(names),_sha(''.join(name+'\n' for name in names).encode('utf-8','surrogateescape')))
+
+
+def _upstream_correspondence(component, tree, inputs, records=()):
     """S2-R77 Q1/Q6: the runtime tar's files and links equal the upstream archives', byte for byte, both ways
-    (directories are implied; modes are the admission's, never relaxed). RUNTIME_MISMATCH names component:member."""
+    (directories are implied; modes are the admission's, never relaxed). RUNTIME_MISMATCH names component:member.
+    S2-R94: exactly the declared exclusion (RUNTIME_EXCLUSIONS) is accepted. Each listed path must hold an upstream
+    file or link, any member of the runtime tar at or under a listed path refuses, those upstream members are not
+    expected, and every other upstream member still is. Each of RECORDS must carry the exclusion's toolchain fact
+    (excluded_fact), else RUNTIME_MISMATCH component:excluded."""
     expected={}
     for input_id,strip,add in RUNTIME_UPSTREAM[component]:
         upstream=(_zip_tree(inputs[input_id],strip=strip,label=component) if component=='chromium'
@@ -1672,6 +1690,20 @@ def _upstream_correspondence(component, tree, inputs):
         for name,value in _files_and_links(upstream).items():
             if name in expected: _fail('RUNTIME_MISMATCH',component+':'+name)
             expected[name]=value
+    excluded=RUNTIME_EXCLUSIONS.get(component,())
+    def listed(name): return any(name==path or name.startswith(path+'/') for path in excluded)
+    for path in excluded:
+        if not any(name==path or name.startswith(path+'/') for name in expected): _fail('RUNTIME_MISMATCH',component+':'+path)
+    for name in sorted(tree):
+        if listed(name): _fail('RUNTIME_MISMATCH',component+':'+name)
+    removed=[name for name in expected if listed(name)]
+    for name in removed: del expected[name]
+    if excluded:
+        fact=excluded_fact(removed)
+        for record in records:
+            toolchain=record.get('toolchain') if type(record) is dict else None
+            if type(toolchain) is not dict or toolchain.get(RUNTIME_EXCLUDED_FACTS[component])!=fact:
+                _fail('RUNTIME_MISMATCH',component+':excluded')
     actual=_files_and_links(tree)
     for name in sorted(set(actual)|set(expected)):
         if actual.get(name)!=expected.get(name): _fail('RUNTIME_MISMATCH',component+':'+name)
@@ -1960,7 +1992,7 @@ def _finalize(*, artifacts, source, approval_id, host_launcher, host_broker, out
     for component,name in RUN_RUNTIMES.items():
         tree=_tar_tree(runs[0]/name,label=component)
         _tree_matches_population(tree,entries,RUNTIME_ROOTS[component])
-        if component in RUNTIME_UPSTREAM: _upstream_correspondence(component,tree,inputs)
+        if component in RUNTIME_UPSTREAM: _upstream_correspondence(component,tree,inputs,records)
     checks=_construct_checks()
     ls,ea,contents=(runs[0]/name for name in RUN_DEBUGFS)
     try: listing=checks.debugfs_listing(ls.read_bytes(),ea.read_bytes(),contents)

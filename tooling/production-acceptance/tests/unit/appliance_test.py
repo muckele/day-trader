@@ -866,8 +866,20 @@ EPOCH18C=1764633600
 SOURCE_PREFIX='tooling/production-acceptance/'
 APPROVAL='owner-approval:A1-A3.2026-12-02'
 # Installed trees (name, kind, mode, bytes or link target), sorted by name as build.sh's runtime_tar writes them.
-NODE_TREE=[('bin','dir',0o755,None),('bin/node','file',0o755,b'node program'),('bin/npm','symlink',0o777,'../lib/npm.js'),
+NODE_TREE=[('bin','dir',0o755,None),('bin/node','file',0o755,b'node program'),
            ('lib','dir',0o755,None),('lib/npm.js','file',0o644,b'npm')]
+# Ruling S2-R94: what the upstream Node archive holds beyond the installed tree, npm, which build.sh removes
+# (assemble.RUNTIME_EXCLUSIONS['node']). Its files and links, sorted, give the run's toolchain fact node-excluded.
+NODE_UPSTREAM_ONLY=[('bin/npm','symlink',0o777,'../lib/node_modules/npm/bin/npm-cli.js'),
+                    ('bin/npx','symlink',0o777,'../lib/node_modules/npm/bin/npx-cli.js'),
+                    ('lib/node_modules','dir',0o755,None),('lib/node_modules/npm','dir',0o755,None),
+                    ('lib/node_modules/npm/bin','dir',0o755,None),
+                    ('lib/node_modules/npm/bin/npm-cli.js','file',0o644,b'npm cli'),
+                    ('lib/node_modules/npm/bin/npx-cli.js','file',0o644,b'npx cli'),
+                    ('lib/node_modules/npm/docs/config.md','file',0o644,b'# npm config')]
+NODE_EXCLUDED_NAMES=sorted(name for name,kind,_,_ in NODE_UPSTREAM_ONLY if kind!='dir')
+NODE_EXCLUDED_FACT='count %d\nsha256 %s\n' % (len(NODE_EXCLUDED_NAMES),
+                                              hashlib.sha256(''.join(n+'\n' for n in NODE_EXCLUDED_NAMES).encode()).hexdigest())
 CHROMIUM_TREE=[('chrome','file',0o755,b'chrome program'),('locales','dir',0o755,None),('locales/en-US.pak','file',0o644,b'pak')]
 PYTHON_TREE=[('bin','dir',0o755,None),('bin/python3','file',0o755,b'python3 program'),('lib','dir',0o755,None),
              ('lib/python3.12','dir',0o755,None),('lib/python3.12/os.py','file',0o644,b'# os\n')]
@@ -1011,7 +1023,7 @@ class FinalizeFixture:
         self.source={path:(ROOT/path).read_bytes() if (ROOT/path).is_file() else b'' for path in sorted(repository)}
         self.inputs={'kernel':b'linux-6.8 source tarball','ubuntu-base':b'ubuntu base tarball',
                      'cpython':b'cpython source tarball','e2fsprogs':b'e2fsprogs source tarball',
-                     'node':tree_tar([('','dir',0o755,None)]+NODE_TREE,prefix='node-v24.21.0-linux-arm64/',compression='xz'),
+                     'node':tree_tar([('','dir',0o755,None)]+NODE_TREE+NODE_UPSTREAM_ONLY,prefix='node-v24.21.0-linux-arm64/',compression='xz'),
                      'chromium':chromium_zip(CHROMIUM_TREE),
                      'playwright':tree_tar([(n[len('playwright/'):],k,m,d) for n,k,m,d in PLAYWRIGHT_TREE
                                             if n.startswith('playwright/') and k!='dir'],prefix='package/',compression='gz'),
@@ -1081,7 +1093,7 @@ class FinalizeFixture:
               'runner/image-os':'ubuntu24\n','runner/image-version':'20261201.1.0\n',
               'runner/os-release':'PRETTY_NAME="Ubuntu 24.04.3 LTS"\n','runner/gcc-version':'gcc 13.3.0\n',
               'runner/dpkg-query':'e2fsprogs\t1.47.0-2.4~exp1ubuntu4.1\n','python-configure':'--prefix=/opt/acceptance/runtime/python\n',
-              'toolchain/mke2fs-V':'mke2fs 1.47.0 (5-Feb-2023)\n'}
+              'toolchain/mke2fs-V':'mke2fs 1.47.0 (5-Feb-2023)\n','toolchain/node-excluded':NODE_EXCLUDED_FACT}
         documents={'exceptions.json':{'sampleSHA256s':{id:sha(self.samples[id]) for id in ('capability-attempt','setuid-attempt')},'version':1},
                    'normalize-base.json':{'version':1},'normalize-check.json':{'version':1},
                    'construct.json':{'version':1,'toolSHA256':sha(self.MKE2FS),'base':{'sha256':sha(base),'sizeBytes':len(base)},
@@ -1399,6 +1411,57 @@ class FinalizeTests(unittest.TestCase):
             fx=self.fixture(change,change,name=label.replace(' ','-'))
             with self.subTest(case=label):
                 self.assertEqual(self.run_finalize(fx)[1],code)
+
+    def test_finalize_node_correspondence_accepts_exactly_the_declared_npm_exclusion(self):
+        """Ruling S2-R94: build.sh removes npm (lib/node_modules/npm, bin/npm, bin/npx) from the installed Node tree,
+        because its TLS documentation carries a key-like marker the unchanged SECRET_MATERIAL scan refuses. finalize's
+        Node correspondence accepts exactly that exclusion: every upstream member at or under a listed path must be
+        absent from the runtime tar (RUNTIME_MISMATCH naming it), each listed path must hold an upstream member, and
+        every other upstream member stays present and byte-equal. Both records' toolchain fact node-excluded must be
+        the count and SHA-256 of the excluded files and links, sorted (RUNTIME_MISMATCH node:excluded)."""
+        self.assertEqual(getattr(a,'RUNTIME_EXCLUSIONS',{}).get('node'),('lib/node_modules/npm','bin/npm','bin/npx'))
+        self.assertIsNone(self.run_finalize(self.fixture())[1])
+        def runtime(tree):
+            def change(entries):
+                root='/opt/acceptance/runtime/node'
+                entries[:]=[e for e in entries if not e['path'].startswith(root+'/')]+[entry(root+'/'+n,k,m,d) for n,k,m,d in tree]
+                entries.sort(key=lambda e:e['path'])
+            return {'files':{'runtime/node.tar':tree_tar(tree)},'population':change}
+        upstream={row[0]:row for row in NODE_UPSTREAM_ONLY}
+        with_npm_link=sorted(NODE_TREE+[upstream['bin/npm']])
+        with_npm_cli=sorted(NODE_TREE+[upstream[n] for n in ('lib/node_modules','lib/node_modules/npm','lib/node_modules/npm/bin',
+                                                              'lib/node_modules/npm/bin/npm-cli.js')])
+        lacking=[row for row in NODE_TREE if row[0]!='lib/npm.js']
+        for label,tree,item in [('bin/npm kept',with_npm_link,'node:bin/npm'),
+                                ('npm subtree kept',with_npm_cli,'node:lib/node_modules/npm'),
+                                ('an unlisted upstream file absent',lacking,'node:lib/npm.js')]:
+            change=runtime(tree)
+            fx=self.fixture(change,change,name='npm-'+label.replace(' ','-').replace('/','-'))
+            with self.subTest(case=label):
+                self.assertEqual((self.run_finalize(fx)[1],self.detail),('RUNTIME_MISMATCH',item))
+        # A sibling of a listed path is not excluded: upstream lib/node_modules/npmx/a.js must be present.
+        def sibling(fx):
+            fx.set_input('node',tree_tar([('','dir',0o755,None)]+NODE_TREE+NODE_UPSTREAM_ONLY
+                                         +[('lib/node_modules/npmx','dir',0o755,None),('lib/node_modules/npmx/a.js','file',0o644,b'x')],
+                                         prefix='node-v24.21.0-linux-arm64/',compression='xz'))
+        self.assertEqual((self.run_finalize(self.fixture(name='npm-sibling',adjust=sibling))[1],self.detail),
+                         ('RUNTIME_MISMATCH','node:lib/node_modules/npmx/a.js'))
+        # A listed path that upstream does not hold: the declared list is stale.
+        def no_npx(fx):
+            fx.set_input('node',tree_tar([('','dir',0o755,None)]+NODE_TREE+[r for r in NODE_UPSTREAM_ONLY if r[0]!='bin/npx'],
+                                         prefix='node-v24.21.0-linux-arm64/',compression='xz'))
+        self.assertEqual((self.run_finalize(self.fixture(name='npm-no-npx',adjust=no_npx))[1],self.detail),
+                         ('RUNTIME_MISMATCH','node:bin/npx'))
+        # Each record must carry the exclusion's count and digest.
+        for label,text in [('count off',NODE_EXCLUDED_FACT.replace('count %d' % len(NODE_EXCLUDED_NAMES),'count %d' % (len(NODE_EXCLUDED_NAMES)+1))),
+                           ('digest off',NODE_EXCLUDED_FACT[:-2]+('0' if NODE_EXCLUDED_FACT[-2]!='0' else '1')+'\n')]:
+            def fact(facts, text=text): (facts/'toolchain/node-excluded').write_text(text)
+            fx=self.fixture({'facts':fact},{'facts':fact},name='npm-fact-'+label.replace(' ','-'))
+            with self.subTest(case=label):
+                self.assertEqual((self.run_finalize(fx)[1],self.detail),('RUNTIME_MISMATCH','node:excluded'))
+        def missing(facts): (facts/'toolchain/node-excluded').unlink()
+        fx=self.fixture({'facts':missing},{'facts':missing},name='npm-fact-missing')
+        self.assertEqual((self.run_finalize(fx)[1],self.detail),('RUNTIME_MISMATCH','node:excluded'))
 
     def test_finalize_cross_checks_the_privilege_markers(self):
         """S2-R78 (Q4): the records' privilegeExceptions equal the population's two marker entries: the setuid sample

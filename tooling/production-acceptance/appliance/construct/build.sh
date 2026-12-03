@@ -57,6 +57,8 @@ setup() {
   PY_CONFIGURE_FLAGS='--without-ensurepip --disable-test-modules --without-static-libpython'
   # S2-R89: the packages build_python removes from lib/python3.12 after make install, path-exact (the one list).
   PY_TRIM_PACKAGES='idlelib tkinter lib2to3 turtledemo ensurepip'
+  # S2-R94: the paths populate removes from the installed Node tree (the one list; finalize's RUNTIME_EXCLUSIONS).
+  NODE_EXCLUDED='lib/node_modules/npm bin/npm bin/npx'
   # S2-R88: CPython's optional modules pinned off (configure's py_cv_module_<name>=n/a), the one committed list. Each
   # would otherwise be built from whatever -dev package the runner has preinstalled and link a library Ubuntu Base may
   # lack (Task 19 run 3: _sqlite3 and libsqlite3). build_python refuses unless configure reports each n/a.
@@ -332,6 +334,18 @@ populate() {
   install -d -m 0755 "$WORK/node" "$WORK/chromium"
   tar -xJf "$(input node node-v24.21.0-linux-arm64.tar.xz)" -C "$WORK/node"
   cp -a "$WORK/node/node-v24.21.0-linux-arm64/." "$acc/runtime/node/"
+  # S2-R94: npm leaves the Node tree before its tar and the population. Its TLS documentation carries a key-like marker
+  # the unchanged SECRET_MATERIAL scan refuses (run 6's finalize), and no guest file uses npm or npx. Each listed path
+  # must be there; the excluded files and links, sorted, are kept in logs/, and their count and SHA-256 become the
+  # toolchain fact node-excluded, which finalize checks against its own upstream correspondence.
+  for f in $NODE_EXCLUDED; do
+    [ -e "$acc/runtime/node/$f" ] || [ -L "$acc/runtime/node/$f" ] || refuse "NODE_EXCLUDED $f"
+  done
+  (cd "$acc/runtime/node" && find $NODE_EXCLUDED \( -type f -o -type l \) -print | LC_ALL=C sort) \
+    > "$OUT/logs/node-excluded.txt"
+  printf 'count %s\nsha256 %s\n' "$(wc -l < "$OUT/logs/node-excluded.txt" | tr -d ' ')" \
+    "$(sha256sum "$OUT/logs/node-excluded.txt" | cut -d' ' -f1)" > "$FACTS/toolchain/node-excluded"
+  (cd "$acc/runtime/node" && rm -r $NODE_EXCLUDED)
   unzip -q "$(input chromium chromium-linux-arm64.zip)" -d "$WORK/chromium"
   cp -a "$WORK/chromium/chrome-linux/." "$acc/runtime/chromium/"
   cp -a "$PY_ROOT$PY_PREFIX/." "$acc/runtime/python/"
