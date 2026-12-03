@@ -1148,6 +1148,110 @@ def set_construct_tool(digest):
     return change
 
 
+class ViewSourceTests(unittest.TestCase):
+    """Task 22 (ruling S2-R95): every directory a role view binds read-only (guest/confinement.py VIEW_BIND_SOURCES,
+    read from the code) exists in the population as a directory, or as a link that resolves to one inside it."""
+    CODE = ROOT / 'guest/confinement.py'
+
+    def tree(self, links=None, files=(), dirs=('opt', 'usr', 'usr/lib', 'etc')):
+        root = Path(tempfile.mkdtemp(prefix='view-sources-')); self.addCleanup(shutil_rmtree, root)
+        for name in dirs: (root / name).mkdir(parents=True, exist_ok=True)
+        for name in files: (root / name).write_bytes(b'x')
+        for name, target in (links if links is not None else {'lib': 'usr/lib'}).items(): os.symlink(target, root / name)
+        return root
+
+    def test_the_list_is_read_from_the_confinement_code(self):
+        reader = getattr(a, 'view_bind_sources', None)
+        self.assertTrue(callable(reader), 'no view_bind_sources')
+        self.assertEqual(reader(self.CODE.read_bytes()), ('opt', 'usr', 'lib', 'etc'))
+        spec = importlib.util.spec_from_file_location('task22_confinement', self.CODE)
+        module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        self.assertEqual(reader(self.CODE.read_bytes()), module.VIEW_BIND_SOURCES)
+        code = self.CODE.read_text()
+        line = next(l for l in code.splitlines() if l.startswith('VIEW_BIND_SOURCES='))
+        for name, changed in (('absent', code.replace(line, '')),
+                              ('twice', code.replace(line, line + '\n' + line)),
+                              ('rebound', code + '\nVIEW_BIND_SOURCES+=()\n'),
+                              ('not a literal', code.replace(line, 'VIEW_BIND_SOURCES=tuple(())')),
+                              ('a list', code.replace(line, "VIEW_BIND_SOURCES=['opt']")),
+                              ('empty', code.replace(line, 'VIEW_BIND_SOURCES=()')),
+                              ('repeated', code.replace(line, "VIEW_BIND_SOURCES=('opt','opt')")),
+                              ('a path', code.replace(line, "VIEW_BIND_SOURCES=('usr/lib',)")),
+                              ('a parent', code.replace(line, "VIEW_BIND_SOURCES=('..',)")),
+                              ('not text', code.replace(line, 'VIEW_BIND_SOURCES=(1,)')),
+                              ('no code', '(')):
+            with self.subTest(code=name):
+                with self.assertRaises(a.ApplianceError) as caught:
+                    reader(changed.encode())
+                self.assertEqual(caught.exception.code, 'VIEW_SOURCES_INVALID')
+
+    def verdict(self, check):
+        try: return check()
+        except a.ApplianceError as error: return (error.code, error.detail)
+
+    def test_a_population_holds_every_source_as_a_directory(self):
+        """The population tree as build.sh holds it before construct, never followed outside it: /lib -> usr/lib (as in
+        Ubuntu 24.04.3 arm64) passes and resolves to /usr/lib; a source that is missing, a file, a dangling link, a link
+        to a file or a looping link is VIEW_SOURCE_MISSING naming the source. An absolute link resolves from the
+        population root, never the host's."""
+        check = getattr(a, 'check_view_sources', None)
+        self.assertTrue(callable(check), 'no check_view_sources')
+        sources = ('opt', 'usr', 'lib', 'etc')
+        self.assertEqual(check(sources, a.population_lookup(self.tree())),
+                         [{'source': '/opt', 'resolved': '/opt'}, {'source': '/usr', 'resolved': '/usr'},
+                          {'source': '/lib', 'resolved': '/usr/lib'}, {'source': '/etc', 'resolved': '/etc'}])
+        passing = {'absolute': {'lib': '/usr/lib'}, 'above the root': {'lib': '../../usr/lib'},
+                   'two links': {'lib': 'lib2', 'lib2': 'usr/./lib/'}}
+        for name, links in passing.items():
+            with self.subTest(passes=name):
+                self.assertEqual(check(sources, a.population_lookup(self.tree(links)))[2],
+                                 {'source': '/lib', 'resolved': '/usr/lib'})
+        refused = {'missing': self.tree({}), 'dangling': self.tree({'lib': 'usr/lib64'}),
+                   'to a file': self.tree({'lib': 'usr/lib/x'}, files=('usr/lib/x',)),
+                   'a file': self.tree({}, files=('lib',)), 'a loop': self.tree({'lib': 'lib'}),
+                   'a longer loop': self.tree({'lib': 'lib2', 'lib2': 'lib'}),
+                   'through a file': self.tree({'lib': 'etc/x/lib'}, files=('etc/x',)),
+                   'a host path': self.tree({'lib': '/System/Library'})}
+        for name, tree in refused.items():
+            with self.subTest(refused=name):
+                self.assertEqual(self.verdict(lambda: check(sources, a.population_lookup(tree))),
+                                 ('VIEW_SOURCE_MISSING', '/lib'))
+
+    def test_the_population_manifest_is_checked_the_same_way(self):
+        """finalize's form: the same check over population manifest entries."""
+        check = getattr(a, 'check_view_sources', None)
+        self.assertTrue(callable(check), 'no check_view_sources')
+        base = [entry('/', 'dir', 0o755), entry('/etc', 'dir', 0o755), entry('/opt', 'dir', 0o755),
+                entry('/usr', 'dir', 0o755), entry('/usr/lib', 'dir', 0o755)]
+        def entries(*extra): return {e['path']: e for e in base + list(extra)}
+        sources = ('opt', 'usr', 'lib', 'etc')
+        self.assertEqual(check(sources, a.manifest_lookup(entries(entry('/lib', 'symlink', 0o777, 'usr/lib'))))[2],
+                         {'source': '/lib', 'resolved': '/usr/lib'})
+        for name, extra in (('missing', ()), ('dangling', (entry('/lib', 'symlink', 0o777, 'usr/lib64'),)),
+                            ('a file', (entry('/lib', 'file', 0o644, b'x'),))):
+            with self.subTest(refused=name):
+                self.assertEqual(self.verdict(lambda: check(sources, a.manifest_lookup(entries(*extra)))),
+                                 ('VIEW_SOURCE_MISSING', '/lib'))
+
+    def test_check_view_sources_cli(self):
+        """build.sh's subcommand: check-view-sources POPULATION CONFINEMENT prints its summary and exits 0, or prints
+        REFUSED and the source and exits 1; any other argument count is a usage error (78)."""
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(a.construction_cli(['check-view-sources', str(self.tree()), str(self.CODE)], out=out, err=err), 0,
+                         err.getvalue())
+        self.assertEqual(json.loads(out.getvalue())['viewSources'][2], {'source': '/lib', 'resolved': '/usr/lib'})
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(a.construction_cli(['check-view-sources', str(self.tree({})), str(self.CODE)], out=out, err=err), 1)
+        self.assertEqual(err.getvalue(), 'REFUSED VIEW_SOURCE_MISSING "/lib"\n')
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(a.construction_cli(['check-view-sources', str(self.tree())], out=out, err=err), 78)
+
+
+def shutil_rmtree(path):
+    import shutil
+    shutil.rmtree(path, ignore_errors=True)
+
+
 class FinalizeTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory(prefix='finalize-'); self.addCleanup(self.temp.cleanup)
@@ -1552,6 +1656,16 @@ class FinalizeTests(unittest.TestCase):
             fx=self.fixture(change,change,name='image-'+label.replace(' ','-'))
             with self.subTest(case=label):
                 self.assertEqual((self.run_finalize(fx)[1],self.detail),('BASE_MISMATCH',path))
+
+    def test_finalize_checks_every_view_source_in_the_population(self):
+        """Task 22 (S2-R95): finalize repeats the build's check over the population manifest, with the list read from
+        the reviewed commit's guest/confinement.py: an image whose /lib link dangles is refused (VIEW_SOURCE_MISSING,
+        /lib) before anything is written."""
+        def dangling(entries):
+            entries[:] = [entry('/lib', 'symlink', 0o777, 'usr/lib64') if e['path'] == '/lib' else e for e in entries]
+        fx = self.fixture({'population': dangling}, {'population': dangling}, name='view-sources')
+        self.assertEqual((self.run_finalize(fx)[1], self.detail), ('VIEW_SOURCE_MISSING', '/lib'))
+        self.assertFalse((fx.root / 'out').exists())
 
     def test_finalize_refusals_name_their_item(self):
         """I2: every refusal carries its item (ApplianceError.detail) and the CLI prints it after the code as a JSON

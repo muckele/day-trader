@@ -371,7 +371,7 @@ class StorageTests(unittest.TestCase):
         for role in UIDS:
             with self.subTest(role=role):
                 fs = Filesystem(role, markers=False)
-                for directory in ('opt', 'usr', 'lib', 'lib64', 'etc', 'proc'):
+                for directory in confinement.VIEW_BIND_SOURCES + ('proc',):   # Task 22 (S2-R95): no lib64
                     fs.place('/' + directory, Node('DIRECTORY', 0o755, 0, device=254))
                 fs.place('/dev/null', Node('OTHER', 0o666, 0, device=5))
                 proof = storage.admit_role_storage(role, self.policy(), fs, Kernel(role))
@@ -1018,8 +1018,9 @@ class LinuxView:
         mount = lambda ident, parent, device, root, point, fstype, opts, sup: (
             '%d %d %d:%d %s %s %s - %s %s %s' % ((ident, parent) + device + (root, point, opts, fstype, fstype, sup)))
         self.mounts = [mount(1, 0, RUN_TMPFS, '/' + name + '/.root', '/', 'tmpfs', 'rw,relatime', 'rw,size=262144k')]
-        self.mounts += [mount(2 + i, 1, BASE_DISK, '/' + d, '/' + d, 'ext4', 'ro,relatime', 'ro')
-                        for i, d in enumerate(('opt', 'usr', 'lib', 'lib64', 'etc'))]
+        # Task 22 (S2-R95): the view's one bind list; the image's /lib is a link to usr/lib, which the bind follows.
+        self.mounts += [mount(2 + i, 1, BASE_DISK, '/usr/lib' if d == 'lib' else '/' + d, '/' + d, 'ext4', 'ro,relatime',
+                              'ro') for i, d in enumerate(confinement.VIEW_BIND_SOURCES)]
         self.mounts += [
             mount(7, 1, RUN_TMPFS, '/' + name + '/.state/tmp', '/tmp', 'tmpfs', 'rw,relatime', 'rw,size=262144k'),
             mount(8, 1, RUN_TMPFS, '/' + name + '/.state/var', '/var', 'tmpfs', 'rw,relatime', 'rw,size=262144k'),
@@ -1392,11 +1393,14 @@ class NativeStoragePortTests(unittest.TestCase):
         def default_run_inodes(view):  # the run tmpfs mounted without nr_inodes (mm/shmem.c:4312, :140-146)
             for path in ('/run/acceptance/browser', '/tmp', '/var'):
                 view.statfs[path] = (RUN_BYTES // PAGE, PAGE, 251658)
-        def read_only_tmp(view): view.mounts[6] = view.mounts[6].replace('/tmp rw,relatime', '/tmp ro,relatime')
-        def missing_var(view): del view.mounts[7]
+        # Task 22 (S2-R95): rows found by mount point, not by position (the view's base list changed length).
+        def at(view, point): return next(i for i, row in enumerate(view.mounts) if row.split()[4] == point)
+        def read_only_tmp(view):
+            view.mounts[at(view, '/tmp')] = view.mounts[at(view, '/tmp')].replace('/tmp rw,relatime', '/tmp ro,relatime')
+        def missing_var(view): del view.mounts[at(view, '/var')]
         def stacked_tmp(view): view.mounts.append('16 7 0:26 / /tmp rw,relatime - tmpfs tmpfs rw,size=65536k')
-        def bad_major(view): view.mounts[6] = view.mounts[6].replace(' 0:24 ', ' 00:24 ')
-        def short_row(view): view.mounts[6] = '7 1 0:24 /x /tmp rw,relatime'
+        def bad_major(view): view.mounts[at(view, '/tmp')] = view.mounts[at(view, '/tmp')].replace(' 0:24 ', ' 00:24 ')
+        def short_row(view): view.mounts[at(view, '/tmp')] = '7 1 0:24 /x /tmp rw,relatime'
         cases = (('an active swap', swap, dict(active_swaps=('/dev/vdb',), hibernation=True)),
                  ('no /proc/swaps', no_swaps, None),
                  ('a writable base disk', rw_base, dict(base_read_only=False, writable_disks=1)),

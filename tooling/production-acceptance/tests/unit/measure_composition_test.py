@@ -322,6 +322,66 @@ class ProbeHookTests(unittest.TestCase):
         self.assertEqual([row['status'] for row in epoch.rows].count('OBSERVED'), len(CATALOGUE) - 1)
 
 
+    # --- Task 22 (ruling S2-R95): a family's failure before its ready frame -----------------------------------------
+    def test_a_probe_family_that_fails_before_its_ready_frame_reports_it(self):
+        """Task 22 (S2-R95): a measured probe family that fails before its ready frame (here its fixture placement, test
+        errno 2) writes one failure frame on its ready pipe (30) naming the step PROBE_FIXTURE, through the reporter its
+        measured spawn lends it (spawn_waiting's _FailureReporter); the next operation runs. A gate family that fails
+        the same way writes none."""
+        op = 'CONTROLLER.socket-AF_VSOCK'; k = CATALOGUE.index(op)
+        reporter = getattr(c, '_FailureReporter', None)
+        for measuring in (True, False):
+            with self.subTest(measuring=measuring):
+                setup = epoch_setup()
+                binding, channel, clock, budget, family = setup
+                active = during(family, op)
+                def place(port, operation, active=active):
+                    if active(): raise FileNotFoundError(2, 'inert fixture /run/secret')
+                family.authority.place_foreign_fixture = place
+                writes, write = [], family.b.os.write
+                family.b.os.write = lambda fd, data, write=write: (writes.append((fd, bytes(data))), write(fd, data))[1]
+                kernel = family.fixtures.kernel
+                if measuring and reporter is not None:
+                    spawn = kernel.spawn_waiting
+                    kernel.spawn_waiting = lambda launch, entry, spawn=spawn: spawn(launch, reporter(entry, family.b, 30))
+                try:
+                    epoch = (measured_epoch(setup) if measuring
+                             else p.qualify_probe_epoch(binding, family.fixtures, budget))
+                except Exception:
+                    epoch = None
+                frames = [data for fd, data in writes if fd == 30 and data[:4] == b'FAIL']
+                if measuring:
+                    self.assertEqual(len(frames), 1)
+                    self.assertEqual(cf.failure_frame_value(self, frames[0]),
+                                     {'errno': 2, 'kind': 'FileNotFoundError', 'step': 'PROBE_FIXTURE'})
+                    self.assertNotIn(b'secret', frames[0])
+                    self.assertEqual((epoch.rows[k]['status'], epoch.rows[k + 1]['status']), ('FAILED', 'OBSERVED'))
+                else:
+                    self.assertEqual(frames, [])
+
+    def test_a_start_failure_row_takes_its_spawns_step_errno_and_exit(self):
+        """Task 22 (S2-R95; M14): an operation whose family never sent its ready frame (RoleStartFailure) is FAILED
+        ROLE_START_FAILED, and the row's existing step, errno and exit fields take the failed spawn's failure frame and
+        the child's own exit code, from the measuring kernel port (measured_failure; test values); the next runs."""
+        setup = epoch_setup()
+        binding, channel, clock, budget, family = setup
+        op = 'CONTROLLER.socket-AF_VSOCK'; k = CATALOGUE.index(op)
+        kernel = family.fixtures.kernel; spawn = kernel.spawn_waiting; active = during(family, op)
+        def failing(launch, entry):
+            if not active(): return spawn(launch, entry)
+            owned = c.NativeOwned(990, binding.runId, launch.role, object(), object())
+            kernel._owned[owned] = {'child': None, 'terminal': None, 'launch': launch, 'measure': dict(
+                phase='PROBE', role=launch.role, outcome='ROLE_START_FAILED', exitCode=78, frameRefusal=None,
+                failure={'errno': 2, 'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB'})}
+            raise c.RoleStartFailure(owned)
+        kernel.spawn_waiting = failing
+        epoch = measured_epoch(setup)
+        row = epoch.rows[k]
+        self.assertEqual((row['status'], row['kind'], row['step'], row['errno'], row['exit']),
+                         ('FAILED', 'ROLE_START_FAILED', 'VIEW_BIND_LIB', 2, 78))
+        self.assertEqual(epoch.rows[k + 1]['status'], 'OBSERVED')
+
+
 class RowDecisionTests(unittest.TestCase):
     """Fix round 1, review I1 (S2-R69): the gate's one row decision (_row_refusal), which both the gate's epoch and the
     measure-mode epoch call; M14's `accepted` and `refusal` are its answer."""
@@ -552,7 +612,7 @@ class RoleHookTests(unittest.TestCase):
         kernel.spawn_waiting(launch, lambda port: None)
         self.assertEqual([{key: value for key, value in row.items() if key != 'threads'} for row in record.spawns],
                          [dict(phase='ROLES', role='BROWSER', rehashMs=750, readyMs=125, waitingMs=250, outcome='WAITING',
-                               exitCode=None)])
+                               exitCode=None, failure=None, frameRefusal=None)])
         self.assertGreaterEqual(record.spawns[0]['threads'], 1)
         self.assertEqual(len(made), 5)
         kernel, launch, record, made = self.spawn_world(True, waiting=b'')
@@ -900,9 +960,14 @@ class MeasurementCompositionTests(unittest.TestCase):
         run = mt.measure(composition=mt.CannedComposition(mt.canned_record()), devices=mt.CannedDevices())
         self.assertEqual(run.value_of('M12'), {'roles': {'CONTROLLER': [[5, 'NODE_EPOLL', 524290, None]], 'BROWSER': [],
                                                          'VERIFIER': [], 'PROXY': []}})
-        spawn = dict(readyMs=150, waitingMs=180, outcome='WAITING')
-        self.assertEqual(run.value_of('M13'), {'spawns': [dict(spawn, role=role, exitCode=0 if role == 'PROXY' else None)
-                                                          for role in ('CONTROLLER', 'BROWSER', 'VERIFIER', 'PROXY')]})
+        # Task 22 (S2-R95): each spawn's failure frame and refusal, and the probe phase's spawns too.
+        spawn = dict(readyMs=150, waitingMs=180, outcome='WAITING', failure=None, frameRefusal=None)
+        self.assertEqual(run.value_of('M13'), {
+            'spawns': [dict(spawn, role=role, exitCode=0 if role == 'PROXY' else None)
+                       for role in ('CONTROLLER', 'BROWSER', 'VERIFIER', 'PROXY')],
+            'probeSpawns': [dict(spawn, role='BROWSER', exitCode=None),
+                            dict(spawn, role='CONTROLLER', readyMs=None, waitingMs=None, outcome='ROLE_START_FAILED',
+                                 exitCode=78, failure={'errno': 2, 'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB'})]})
         m14 = run.value_of('M14')
         self.assertEqual((m14['ended'], len(m14['rows']), m14['rows'][1]['status'], m14['rows'][1]['errno']),
                          (None, len(CATALOGUE), 'FAILED', 38))

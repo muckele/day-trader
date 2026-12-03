@@ -1242,30 +1242,57 @@ def _native_storage_bindings(bindings):
 storage._seal_native_gate(_native_storage_bindings,ConfinementError)
 
 
+# Task 22 (ruling S2-R95): the read-only base each role view binds from the appliance root, the one list, in bind
+# order. establish_views binds and remounts each; the view's mount table (_view_mount_points), its read-only check
+# (_native_observe), its skeleton (_view_skeleton) and the probe family's cleanup scopes take them from here, and the
+# construction (assemble.py check-view-sources, finalize) reads this assignment from the code and refuses an image
+# without each as a directory. Task 21 boot 1 bound a fifth source Ubuntu 24.04.3 arm64 does not have (ENOENT, exit 78
+# in every confined child). The image's /lib is a link to usr/lib, which the bind follows, so the view's /lib is a
+# read-only mount of /usr/lib (each program's PT_INTERP is /lib/ld-linux-aarch64.so.1).
+VIEW_BIND_SOURCES=('opt','usr','lib','etc')
+# Task 22 (S2-R95): the closed set of steps a confined child can be in between fork and exec, the step its failure
+# frame names. CHILD_STDIO is spawn_waiting's inner child before its port exists; CHILD_ENTRY the entry's own checks
+# before its first port step (exec_role's launch re-preparation); VIEW_* establish_views (VIEW_BIND_<SOURCE> each
+# VIEW_BIND_SOURCES bind and its read-only remount); then the port's later methods; PROBE_FIXTURE and READY are the
+# probe family's own placement and ready frame (a role's READY is write_ready); EXEC is execve itself.
+PRE_EXEC_STEPS=('CHILD_STDIO','CHILD_ENTRY','VIEW_SETSID','VIEW_PRIVATE','VIEW_ROOT','VIEW_ROOT_BIND',
+                *('VIEW_BIND_'+directory.upper() for directory in VIEW_BIND_SOURCES),'VIEW_STATE','VIEW_SHM',
+                'VIEW_CRASH','VIEW_NULL','VIEW_PIVOT','VIEW_DETACH','VIEW_PROC','VIEW_RLIMIT','CLOSE_FDS',
+                'DROP_CREDENTIALS','CLEAR_CAPABILITIES','NO_NEW_PRIVS','SECCOMP','INSPECT_PROGRAMS','ATTESTATION',
+                'STORAGE','PROBE_FIXTURE','READY','EXEC')
+
+
 class NativeChildPort:
     """Single-threaded, child-only effect port. No public later spawn/UID RPC."""
     def __init__(self, bindings, launch, pins, ready_fd=None):
         self.b,self.launch,self.pins,self.ready_fd=bindings,launch,pins,ready_fd
         self.digest=None
+        self.step='CHILD_ENTRY'   # Task 22 (S2-R95): the pre-exec step this child is in (PRE_EXEC_STEPS)
 
     def establish_views(self,views,*,reuse_state=False):
         # reuse_state is the storage cleanup child's only (C7): it re-binds the state a stopped child of this role
         # left (its .state and crash directories) instead of requiring them fresh. The view root is always fresh.
         if views != self.launch.views or type(reuse_state) is not bool: _fail('VIEW_DENIED')
         b=self.b; root=views.root+'/.root'; uid=self.launch.uid
+        self.step='VIEW_SETSID'
         b.os.setsid() # detach inherited controlling terminal before any worker
+        self.step='VIEW_PRIVATE'
         b.syscall(40,None,b'/',None,262144|16384,None) # recursive private propagation
+        self.step='VIEW_ROOT'
         b.os.makedirs(root,mode=0o755,exist_ok=False)
         # pivot_root needs the new root to be a mount root: bind it onto itself
         # (Linux 6.8 fs/namespace.c:4174-4177, 4235-4238).
+        self.step='VIEW_ROOT_BIND'
         try: b.syscall(40,root.encode(),root.encode(),None,4096,None)
         except OSError: _fail('VIEW_ROOT_BIND_FAILED')
         # Read-only base is never copied to a writable overlay. Role mutable
         # state remains on the already bounded guest-private /run tmpfs.
-        for directory in ('opt','usr','lib','lib64','etc'):
+        for directory in VIEW_BIND_SOURCES:
+            self.step='VIEW_BIND_'+directory.upper()
             target=root+'/'+directory; b.os.makedirs(target,mode=0o755,exist_ok=False)
             b.syscall(40,('/'+directory).encode(),target.encode(),None,4096,None)
             b.syscall(40,None,target.encode(),None,4096|32|1,None)
+        self.step='VIEW_STATE'
         state=views.root+'/.state'
         b.os.makedirs(state,mode=0o700,exist_ok=reuse_state); b.os.chown(state,uid,uid)
         for directory in ('tmp','var','run/acceptance/'+views.role.lower()):
@@ -1275,15 +1302,18 @@ class NativeChildPort:
             b.syscall(40,source.encode(),target.encode(),None,4096,None)
         # C7 (E5, P50): /dev/shm is the role's own 64 MiB tmpfs, mounted in place of a state bind (never stacked
         # on one). No parent ever unmounts it: the role's mount namespace teardown reclaims it (P16).
+        self.step='VIEW_SHM'
         shm=root+'/dev/shm'; b.os.makedirs(shm,mode=0o755,exist_ok=False)
         b.syscall(40,b'tmpfs',shm.encode(),b'tmpfs',2|4|8,
                   ('size=%d,mode=0700,uid=%d,gid=%d'%(storage.SHM_BYTES,uid,uid)).encode('ascii'))
         # The role's own 0700 crash directory on the bootstrap-mounted 1 MiB crash tmpfs, bound here, before the
         # detach: after it the pre-pivot tree, the crash source included, is unreachable (K6).
+        self.step='VIEW_CRASH'
         crash='/run/acceptance/crash/'+views.role.lower()
         b.os.makedirs(crash,mode=0o700,exist_ok=reuse_state); b.os.chown(crash,uid,uid)
         target=root+'/run/acceptance/crash'; b.os.makedirs(target,mode=0o755,exist_ok=False)
         b.syscall(40,crash.encode(),target.encode(),None,4096,None)
+        self.step='VIEW_NULL'
         b.os.makedirs(root+'/proc',mode=0o755,exist_ok=False)
         null=b.os.open(root+'/dev/null',64|128|524288|32768,0o600); b.os.close(null)
         b.syscall(40,b'/dev/null',(root+'/dev/null').encode(),None,4096,None)
@@ -1293,19 +1323,24 @@ class NativeChildPort:
         # Chromium's namespace sandbox. pivot_root(".", ".") stacks the old
         # root on "."; umount2(".", MNT_DETACH) detaches that whole old tree.
         # Runs before seccomp. No fallback after any failure.
+        self.step='VIEW_PIVOT'
         try: b.os.chdir(root)
         except OSError: _fail('VIEW_PIVOT_FAILED')
         try: b.syscall(41,b'.',b'.')
         except OSError: _fail('VIEW_PIVOT_FAILED')
+        self.step='VIEW_DETACH'
         try: b.syscall(39,b'.',2)
         except OSError: _fail('VIEW_OLD_ROOT_DETACH_FAILED')
         try: b.os.chdir('/')
         except OSError: _fail('VIEW_PIVOT_FAILED')
+        self.step='VIEW_PROC'
         b.syscall(40,b'proc',b'/proc',b'proc',2|4|8,None)
+        self.step='VIEW_RLIMIT'
         b.resource.setrlimit(b.resource.RLIMIT_CORE,(0,0))
         b.resource.setrlimit(b.resource.RLIMIT_NOFILE,(4096,4096))
 
     def close_unaudited_fds(self,fds):
+        self.step='CLOSE_FDS'
         if fds != self.launch.fds: _fail('FD_DENIED')
         retained=set(self.pins.values())
         if self.ready_fd is not None: retained.add(self.ready_fd)
@@ -1318,6 +1353,7 @@ class NativeChildPort:
         for fd in range(5): self.b.os.set_inheritable(fd,True)
 
     def drop_credentials(self,uid,gid):
+        self.step='DROP_CREDENTIALS'
         if uid!=self.launch.uid or gid!=uid: _fail('UID_DENIED')
         self.b.syscall(159,0,0)
         self.b.syscall(167,47,4,0,0,0)
@@ -1325,11 +1361,15 @@ class NativeChildPort:
         self.b.syscall(149,gid,gid,gid); self.b.syscall(147,uid,uid,uid)
 
     def clear_capabilities(self):
+        self.step='CLEAR_CAPABILITIES'
         self.b.syscall(91,NativeMemory(bytearray(struct.pack('<II',0x20080522,0))),NativeMemory(bytearray(24)))
 
-    def no_new_privs(self): self.b.syscall(167,38,1,0,0,0)
+    def no_new_privs(self):
+        self.step='NO_NEW_PRIVS'
+        self.b.syscall(167,38,1,0,0,0)
 
     def install_seccomp(self,program,flags):
+        self.step='SECCOMP'
         if flags!=1 or not 0<len(program)<=4096: _fail('TSYNC_FAILED')
         instructions=NativeMemory(bytearray(filter_bytes(program)))
         header=NativeMemory(bytearray(struct.pack('<H6xQ',len(program),0)),{8:instructions})
@@ -1338,6 +1378,7 @@ class NativeChildPort:
         return result
 
     def inspect_programs(self):
+        self.step='INSPECT_PROGRAMS'
         verified=self.b.pin_programs(self.launch.programs)
         try:
             for path,fd in verified.items():
@@ -1347,6 +1388,7 @@ class NativeChildPort:
         return self.launch.programs
 
     def inspect(self):
+        self.step='ATTESTATION'
         return _native_observe(self.b,self.b.os.getpid(),self.launch,self.digest,self.pins,False,local=True)
 
     def uid(self):
@@ -1364,6 +1406,7 @@ class NativeChildPort:
         # C7, Stage 2 Task 5 (C10-65): the native storage policy and the native descriptor-relative storage port over
         # this child's own sealed LinuxBindings (tests/guest/storage_test.py qualifies it natively). Over any other
         # bindings no native storage port exists: NATIVE_STORAGE_PORT_UNAVAILABLE.
+        self.step='STORAGE'
         return storage.NATIVE_POLICY,self._storage_port()
 
     def observe(self):
@@ -1384,6 +1427,7 @@ class NativeChildPort:
     def write_ready(self,storage_digest):
         """P17: the one helper-to-bootstrap record after admission, one write of _READY_FRAME_BYTES: the 64 hex
         filter digest, then the fixed 32-byte storage digest."""
+        self.step='READY'
         if type(storage_digest) is not bytes or len(storage_digest)!=32: _fail('STORAGE_INVALID')
         if self.ready_fd is None or type(self.digest) is not str or re.fullmatch('[0-9a-f]{64}',self.digest) is None:
             _fail('ROLE_START_FAILED')
@@ -1392,11 +1436,13 @@ class NativeChildPort:
             _fail('ROLE_START_FAILED')
 
     def exec_pinned(self,argv,programs,storage_digest):
+        self.step='READY'
         if argv!=self.launch.argv or programs!=self.launch.programs or argv[0] not in self.pins: _fail('PROGRAM_DENIED')
         if type(storage_digest) is not bytes or len(storage_digest)!=32: _fail('STORAGE_INVALID')
         if self.ready_fd is not None: self.write_ready(storage_digest)
         # Executable is the same held verified FD; script path is on the pinned
         # read-only base, rechecked immediately before exec. No shell/environment.
+        self.step='EXEC'
         self.b.os.execve(self.pins[argv[0]],argv,{})
         _fail('EXEC_RETURNED')
 
@@ -1408,13 +1454,114 @@ def _view_mount_points(role):
     fs/proc_namespace.c show_mountinfo, root taken at open). Task 14 adds
     /run/acceptance/crash (P50); /dev/shm is now the role's own tmpfs.
     """
-    return ('/','/opt','/usr','/lib','/lib64','/etc','/tmp','/var',
+    return ('/',*('/'+directory for directory in VIEW_BIND_SOURCES),'/tmp','/var',
             '/run/acceptance/'+role.lower(),'/dev/shm','/run/acceptance/crash','/dev/null','/proc')
 
 
 # P17: the ready frame, the one fixed helper-to-bootstrap record written after admission: the 64 hex filter
 # digest, then the fixed 32-byte storage digest.
 _READY_FRAME_BYTES=64+32
+# Task 22 (ruling S2-R95): a measured child's failure frame, written on the ready pipe when it fails between fork and
+# exec: FAIL, then the canonical JSON object {errno, kind, step} padded with spaces to a fixed length, the ready frame's
+# 96 bytes plus 64 (a ready frame's first 64 bytes are lower-case hex, so FAIL never begins one). kind is the failure's
+# fixed kind (failure_kind), step one of PRE_EXEC_STEPS, errno the original OSError's integer or null. It holds no pid,
+# path text or message. Only a measured spawn's child writes one (_FailureReporter); a gate spawn's child never does.
+_FAILURE_FRAME=b'FAIL'
+_FAILURE_FRAME_BYTES=_READY_FRAME_BYTES+64
+# The frame's integer bound (the measurement record's: JSON safe integer, 2**53 - 1), a policy bound, not a Linux value.
+_FAILURE_ERRNO_LIMIT=9007199254740991
+
+
+def _failure_origin(error):
+    """The exception a failure frame reports: exec_role's catch-all turns any other exception into ROLE_START_FAILED
+    (raised while handling it), and the frame reports the exception it replaced, its __context__."""
+    context=getattr(error,'__context__',None)
+    if (type(error) is ConfinementError and error.args==('ROLE_START_FAILED',) and context is not None
+            and not isinstance(context,ConfinementError)): return context
+    return error
+
+
+def _failure_errno(error):
+    """The errno of the first OSError along ERROR's __cause__ / __context__ chain (ERROR itself first), within the
+    frame's bound; None when there is none."""
+    seen=set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        number=error.errno if isinstance(error,OSError) else None
+        if type(number) is int and 0<=number<=_FAILURE_ERRNO_LIMIT: return number
+        error=error.__cause__ if error.__cause__ is not None else error.__context__
+    return None
+
+
+def failure_frame(step,error):
+    """Task 22 (S2-R95): the one failure frame of a child that failed at STEP with ERROR (_FAILURE_FRAME_BYTES)."""
+    origin=_failure_origin(error)
+    body=json.dumps({'errno':_failure_errno(origin),'kind':failure_kind(origin),'step':step},
+                    separators=(',',':'),sort_keys=True).encode('ascii')
+    if len(_FAILURE_FRAME)+len(body)>_FAILURE_FRAME_BYTES:
+        body=json.dumps({'errno':None,'kind':'FAILURE_FRAME_LIMIT','step':None},separators=(',',':'),
+                        sort_keys=True).encode('ascii')
+    return _FAILURE_FRAME+body.ljust(_FAILURE_FRAME_BYTES-len(_FAILURE_FRAME),b' ')
+
+
+def _failure_facts(frame):
+    """The parent's strict reading of one failure frame: {errno, kind, step} when FRAME is exactly one (its length, its
+    prefix, canonical JSON of exactly those keys, space padding, a step of PRE_EXEC_STEPS, a kind by the one code rule
+    or a class name, errno a non-negative integer within the bound or null); else None."""
+    if type(frame) is not bytes or len(frame)!=_FAILURE_FRAME_BYTES or frame[:len(_FAILURE_FRAME)]!=_FAILURE_FRAME:
+        return None
+    body=frame[len(_FAILURE_FRAME):].rstrip(b' ')
+    try: value=json.loads(body.decode('ascii'))
+    except (ValueError,UnicodeError,RecursionError): return None
+    if (type(value) is not dict or set(value)!={'errno','kind','step'}
+            or json.dumps(value,separators=(',',':'),sort_keys=True).encode('ascii')!=body
+            or value['step'] not in PRE_EXEC_STEPS or type(value['kind']) is not str
+            or not (failure_code(value['kind']) or FAILURE_NAME.fullmatch(value['kind']))
+            or (value['errno'] is not None and (type(value['errno']) is not int
+                                                or not 0<=value['errno']<=_FAILURE_ERRNO_LIMIT))):
+        return None
+    return value
+
+
+class _FailureReporter:
+    """Task 22 (S2-R95): a measured spawn's entry (spawn_waiting installs it only when its port measures). It lends
+    itself to the child port (failure_reporter), runs ENTRY, and reports the first failure before exec once on the
+    ready pipe while the port still holds it, as one failure frame naming the port's step; the inner child then exits
+    78 as it does unmeasured. A test's _exit sentinel (no Exception) is never reported."""
+    def __init__(self,entry,bindings,ready):
+        self.entry,self.b,self.ready=entry,bindings,ready
+        self.started=self.written=False
+
+    def __call__(self,port):
+        self.started=True
+        try: port.failure_reporter=self
+        except Exception: pass
+        try: return self.entry(port)
+        except Exception as error:
+            if getattr(port,'ready_fd',None) is not None: self.report(getattr(port,'step',None),error)
+            raise
+
+    def report(self,step,error):
+        """One frame, once; a failed write changes nothing."""
+        if self.written: return
+        self.written=True
+        try: self.b.os.write(self.ready,failure_frame(step,error))
+        except BaseException: pass
+
+    def report_unstarted(self,error):
+        """spawn_waiting's inner child failed before ENTRY ran (its stdio setup): step CHILD_STDIO."""
+        if not self.started: self.report('CHILD_STDIO',error)
+
+
+def report_failure(port):
+    """Task 22 (S2-R95): from a confined child's own failure handler (the probe family's, which exits by itself), report
+    the exception being handled once on its ready pipe when its spawn is measured (the port holds a _FailureReporter)
+    and its ready frame is not yet written (ready_fd still set). Never raises."""
+    try:
+        reporter=getattr(port,'failure_reporter',None)
+        if type(reporter) is _FailureReporter and getattr(port,'ready_fd',None) is not None:
+            reporter.report(getattr(port,'step',None),sys.exc_info()[1])
+    except Exception: pass
 
 
 def _stat_identity(value):
@@ -1427,7 +1574,7 @@ def _view_skeleton(views):
     root,name=views.root+'/.root',views.role.lower()
     return tuple(root+suffix for suffix in (
         '/run/acceptance/'+name,'/run/acceptance/crash','/run/acceptance','/run','/dev/shm','/dev','/proc',
-        '/tmp','/var','/etc','/lib64','/lib','/usr','/opt',''))
+        '/tmp','/var',*('/'+directory for directory in reversed(VIEW_BIND_SOURCES)),''))
 
 
 def _view_backing(views):
@@ -1571,7 +1718,7 @@ def _native_observe(b,pid,launch,digest,pins,waiting,local=False,current_fds=Non
     # P47: a missing, stacked (duplicate) or extra row, such as an old-root
     # /run, /dev or /sys left attached, is a view other than the pivoted one.
     if sorted(points)!=sorted(_view_mount_points(launch.role)): _fail('VIEW_DENIED')
-    if any('ro' not in mounts.get('/'+directory,(set(),None))[0] for directory in ('opt','usr','lib','lib64','etc')): _fail('VIEW_DENIED')
+    if any('ro' not in mounts.get('/'+directory,(set(),None))[0] for directory in VIEW_BIND_SOURCES): _fail('VIEW_DENIED')
     for path in ('/tmp','/var','/run/acceptance/'+launch.role.lower()):
         if mounts.get(path,(None,None))[1]!='tmpfs': _fail('VIEW_DENIED')
         metadata=b.os.stat(prefix+path)
@@ -1986,7 +2133,8 @@ _FAMILY_CLOSED=object()
 class _PortMeasure:
     """A kernel port's measurement record (Task 16b-1): PHASE ('PROBE' or 'ROLES', set by the measurement composition);
     SPAWNS, one dict per spawn_waiting call in order {phase, role, threads, rehashMs, readyMs, waitingMs, outcome,
-    exitCode}; WAITING, role -> the (fd, link class, flags, errno) rows above FD4 its last unbound WAITING inspection
+    exitCode, failure, frameRefusal} (Task 22: failure the child's failure frame {kind, errno, step}, frameRefusal
+    FAILURE_FRAME_DENIED for a malformed one); WAITING, role -> the (fd, link class, flags, errno) rows above FD4 its last unbound WAITING inspection
     saw. It holds integers, fixed literals and role names only, never a pid, path, key or frame."""
     __slots__=('phase','spawns','waiting')
 
@@ -2476,6 +2624,8 @@ class _KernelPortCore:
             command,result,stop,ready=pairs[:4]
             exits=pairs[4] if record is not None else None
             if record is not None: record['threads']=threading.active_count()
+            # Task 22 (S2-R95): a measured child reports a failure before exec on its ready pipe (_FailureReporter).
+            if record is not None: entry=_FailureReporter(entry,b,ready[1])
             outer=b.os.fork()
             if outer==0:
                 inner=None; reaped=False; kill_sent=False; outcome=78; natural=None
@@ -2548,6 +2698,8 @@ class _KernelPortCore:
                 except BaseException:
                     # Setup/control/wait errors never deliberately abandon the
                     # exact child while its direct-parent authority survives.
+                    # Task 22: a measured inner child that failed before its entry ran (stdio) reports it too.
+                    if exits is not None and inner==0: entry.report_unstarted(sys.exc_info()[1])
                     outcome=0 if reap_inner() else 78
                 if exits is not None and natural is not None:
                     # Task 16b-1 (Task 12b C1): a measuring parent learns how the inner child ended by itself. One
@@ -2570,6 +2722,8 @@ class _KernelPortCore:
             b.os.set_blocking(stop[1],False)
             if record is not None: forked=_monotonic_seconds(b)
             frame=self._read_exact(ready[0],_READY_FRAME_BYTES,self._start_step(limit_ms))
+            if record is not None and frame[:len(_FAILURE_FRAME)]==_FAILURE_FRAME:
+                self._measure_failure(record,ready[0],frame,limit_ms)
             if record is not None: record['readyMs']=_elapsed_ms(b,forked)
             digest=frame[:64].decode('ascii')
             if not re.fullmatch('[0-9a-f]{64}',digest): _fail('ROLE_START_FAILED')
@@ -2594,6 +2748,7 @@ class _KernelPortCore:
             return replacement
         except BaseException as error:
             if record is not None: record['outcome']=failure_kind(error)
+            if record is not None and owned is not None: self._measure_late_failure(record,ready[0],limit_ms)
             if owned is not None: raise RoleStartFailure(owned) from None
             # No child exists before fork returns. A failed fork closes every
             # endpoint and pin. The child branch never returns to this cleanup.
@@ -2697,12 +2852,66 @@ class _KernelPortCore:
         except Exception:
             pass
 
+    def _measure_read(self,fd,count,limit_ms):
+        """Task 22 (measure only): up to COUNT bytes from FD within one start step, stopping at its EOF; (bytes, EOF
+        seen). Never raises."""
+        data=bytearray()
+        try:
+            until=self.b.monotonic()+self._start_step(limit_ms)/1000
+            while len(data)<count and self.b.monotonic()<until:
+                ready,_,_=self.b.select([fd],[],[],min(0.01,max(0,until-self.b.monotonic())))
+                if ready:
+                    part=self.b.os.read(fd,count-len(data))
+                    if not part: return bytes(data),True
+                    data.extend(part)
+        except Exception: pass
+        return bytes(data),False
+
+    def _measure_frame(self,record,frame,fd,limit_ms):
+        """Task 22: record FRAME, read whole, as the spawn's failure when it is exactly one failure frame followed by
+        the ready pipe's EOF (the helper's exit, so its EXIT frame is in place); anything else is FAILURE_FRAME_DENIED."""
+        facts=_failure_facts(frame)
+        if facts is not None:
+            extra,_=self._measure_read(fd,1,limit_ms)
+            if extra: facts=None
+        if facts is None: record['frameRefusal']='FAILURE_FRAME_DENIED'
+        else: record['failure']=facts
+
+    def _measure_failure(self,record,fd,head,limit_ms):
+        """Task 22 (S2-R95): a measured child sent a failure frame in place of its ready frame. Its rest is read and the
+        frame recorded (_measure_frame); the start fails ROLE_START_FAILED, exactly as the frame's absence would."""
+        rest,_=self._measure_read(fd,_FAILURE_FRAME_BYTES-len(head),limit_ms)
+        self._measure_frame(record,head+rest,fd,limit_ms)
+        _fail('ROLE_START_FAILED')
+
+    def _measure_late_failure(self,record,fd,limit_ms):
+        """Task 22 (S2-R95): a measured start that failed after its ready frame arrived (an exec that failed): a failure
+        frame already waiting behind the ready frame is recorded (_measure_frame). Nothing waiting, or EOF, records
+        nothing. Never raises."""
+        try:
+            if record['readyMs'] is None or record['failure'] is not None or record['frameRefusal'] is not None: return
+            ready,_,_=self.b.select([fd],[],[],0)
+            if not ready: return
+            frame,_=self._measure_read(fd,_FAILURE_FRAME_BYTES,limit_ms)
+            if frame: self._measure_frame(record,frame,fd,limit_ms)
+        except Exception: pass
+
+    def measured_failure(self,owned):
+        """Task 22 (S2-R95; M14): a measured spawn's start-failure facts for the probe epoch's row, from its record: the
+        failure frame's step and errno and the child's own exit code, each or null. None when this port does not
+        measure OWNED's spawn."""
+        state=self._owned.get(owned) if type(owned) is NativeOwned else None
+        record=None if state is None else state.get('measure')
+        if type(record) is not dict: return None
+        failure=record.get('failure') or {}
+        return {'step':failure.get('step'),'errno':failure.get('errno'),'exit':record.get('exitCode')}
+
     def _spawn_record(self,launch):
         """Task 16b-1: a new spawn record in the measurement record, or None when this port is not measuring."""
         measure=self._measure
         if measure is None: return None
         record=dict(phase=measure.phase,role=launch.role,threads=None,rehashMs=None,readyMs=None,waitingMs=None,
-                    outcome=None,exitCode=None)
+                    outcome=None,exitCode=None,failure=None,frameRefusal=None)
         measure.spawns.append(record)
         return record
 

@@ -426,6 +426,9 @@ construct_image() {
     part_size guest --exclude="$acc/runtime" --exclude="$acc/node_modules" "$acc"
     part_size total "$POP"
   } > "$OUT/logs/population-sizes.txt"
+  # S2-R95 (Task 22): every directory a role view binds read-only (guest/confinement.py VIEW_BIND_SOURCES, read from the
+  # copy the image installs) is a directory of the population, itself or through links inside it; else the build stops.
+  assemble check-view-sources "$POP" "$POP/opt/acceptance/guest/confinement.py" > "$FACTS/checks/view-sources.json"
   local tool
   tool=$(command -v mke2fs)
   assemble construct --population "$POP" --base "$OUT/base" --epoch "$SOURCE_DATE_EPOCH" \

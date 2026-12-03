@@ -1110,7 +1110,7 @@ class ConfinementTests(unittest.TestCase):
         return m.BootstrapConfig(kernel or Kernel(), RUN, programs, **changes)
     def observed_native(self,drift=None):
         b=InertBindings(); launch=c.prepare_role('BROWSER',c.RoleConfig(self.config(),c.role_fds('BROWSER',RUN)))
-        base='/proc/300'; readonly=('opt','usr','lib','lib64','etc')
+        base='/proc/300'; readonly=c.VIEW_BIND_SOURCES   # Task 22 (S2-R95): the view's one list, no lib64
         files={base+'/status':b'Uid:\t10002 10002 10002 10002\nGid:\t10002 10002 10002 10002\nGroups:\nCapEff:\t0\nCapPrm:\t0\nCapInh:\t0\nCapAmb:\t0\nCapBnd:\t0\nNoNewPrivs:\t1\nSeccomp:\t2\nSeccomp_filters:\t1\n',
                base+'/stat':b'300 (node) S 1 300 300 0 -1 4194560\n',
                base+'/fdinfo/3':b'flags:\t00\n',base+'/fdinfo/4':b'flags:\t01\n',
@@ -1118,7 +1118,7 @@ class ConfinementTests(unittest.TestCase):
         # The Task 8b view (P47) with Task 14's role tmpfs and crash bind (P50): the self-bound root, the read-only
         # base, role state on the /run tmpfs (0:2), /dev/shm (0:3), /run/acceptance/crash (0:4), /dev/null, /proc.
         mounts='1 0 0:2 /acceptance/browser/.root / rw - tmpfs base rw\n'
-        mounts+=''.join('1 0 0:1 / /'+d+' '+('rw' if drift=='readonly' and d=='opt' else 'ro')+' - ext4 base ro\n' for d in readonly)
+        mounts+=''.join('1 0 0:1 '+IMAGE_MOUNT_ROOTS.get(d,'/'+d)+' /'+d+' '+('rw' if drift=='readonly' and d=='opt' else 'ro')+' - ext4 base ro\n' for d in readonly)
         mounts+=''.join('1 0 0:2 / /'+d+' rw - '+('ext4' if drift=='tmpfs' else 'tmpfs')+' base rw\n' for d in ('tmp','var','run/acceptance/browser'))
         mounts+='1 0 0:3 / /dev/shm rw,nosuid,nodev,noexec - tmpfs tmpfs rw,size=65536k,mode=700,uid=10002,gid=10002\n'
         mounts+='1 0 0:4 /browser /run/acceptance/crash rw,nosuid,nodev,noexec - tmpfs tmpfs rw,size=1024k\n'
@@ -1609,7 +1609,7 @@ class ConfinementTests(unittest.TestCase):
                            b'size=67108864,mode=0700,uid=10002,gid=10002')])
         # Every read-only base directory is bound once and remounted read-only right after its bind (Task 9:
         # reviewer M18 left /etc writable and survived the opt-only assertions).
-        for directory in ('opt','usr','lib','lib64','etc'):
+        for directory in c.VIEW_BIND_SOURCES:
             target=('/run/acceptance/browser/.root/'+directory).encode()
             bind=(40,(('/'+directory).encode(),target,None,4096,None)); remount=(40,(None,target,None,4129,None))
             with self.subTest(directory=directory):
@@ -1991,7 +1991,7 @@ class ConfinementTests(unittest.TestCase):
         name=role.lower(); R='/run/acceptance/'+name+'/.root'; S='/run/acceptance/'+name+'/.state'
         skeleton=[('unlink',R+'/dev/null')]+[('rmdir',R+suffix) for suffix in (
             '/run/acceptance/'+name,'/run/acceptance/crash','/run/acceptance','/run','/dev/shm','/dev','/proc',
-            '/tmp','/var','/etc','/lib64','/lib','/usr','/opt','')]
+            '/tmp','/var',*('/'+d for d in reversed(c.VIEW_BIND_SOURCES)),'')]
         backing=[('rmdir',S+suffix) for suffix in ('/run/acceptance/'+name,'/run/acceptance','/run','/var','/tmp','')]
         return skeleton,backing+[('rmdir','/run/acceptance/crash/'+name)]
     def test_storage_cleanup_child_is_fixed_operation(self):
@@ -2398,6 +2398,329 @@ class ConfinementTests(unittest.TestCase):
                     probe.OfflineProbeFixtures(c, kernel, config, authority)
 
 
+# --- Task 22 (ruling S2-R95): the view's one bind list, and a measured child's pre-exec failure frame ----------------
+# The failure frame as these tests read it, independently of confinement's own parser: b'FAIL', then the canonical
+# JSON object {errno, kind, step}, padded with spaces to FAILURE_FRAME_BYTES (the ready frame's 96 bytes plus 64).
+FAILURE_FRAME_BYTES = 160
+# The image these tests stand for (Ubuntu 24.04.3 arm64): /opt, /usr and /etc are directories, /lib is a link to usr/lib
+# and there is no /lib64. A bind of /lib follows the link, so the view's /lib mount shows root /usr/lib in mountinfo.
+IMAGE_MOUNT_ROOTS = {'lib': '/usr/lib'}
+
+
+def failure_frame_value(test, data):
+    """The {errno, kind, step} of one failure frame DATA, after checking its exact form."""
+    test.assertEqual((len(data), data[:4]), (FAILURE_FRAME_BYTES, b'FAIL'))
+    body = data[4:].rstrip(b' ')
+    value = json.loads(body.decode('ascii'))
+    test.assertEqual(json.dumps(value, separators=(',', ':'), sort_keys=True).encode('ascii'), body)
+    test.assertEqual(set(value), {'errno', 'kind', 'step'})
+    return value
+
+
+def view_effects(b, fail=None):
+    """establish_views' effects on InertBindings B, each recorded in b.calls as view_port records them; FAIL(entry) True
+    raises the OSError it returns from that effect (after recording it)."""
+    def record(entry, result=None):
+        b.calls.append(entry)
+        error = fail(entry) if fail is not None else None
+        if error is not None: raise error
+        return result
+    b.os.makedirs = lambda path, mode, exist_ok: record(('mkdir', (path, mode, exist_ok)))
+    b.os.chdir = lambda path: record(('chdir', (path,)))
+    b.os.chown = lambda *a: record(('chown', a))
+    b.os.open = lambda *a: record(('open', a), 99)
+    b.os.setsid = lambda: record(('setsid', ()))
+    b.resource.setrlimit = lambda *a: record(('setrlimit', a))
+    b.syscall = lambda nr, *args: record((nr, args), 0)
+
+
+def inner_child(launch, entry, *, measuring, install=None, stdio_fault=None):
+    """Task 22: spawn_waiting's inner child over inert effects. Both forks return 0, so this run is the role child itself,
+    from its stdio setup through ENTRY(port) to its _exit. The ready pipe is (26, 27); the measurement-only pipe (28, 29)
+    exists only when MEASURING. STDIO_FAULT, if given, is raised by the /dev/null open. Returns (writes, exits): every
+    write as (fd, bytes) and every _exit code."""
+    b = InertBindings(); writes, exits = [], []
+    pairs = iter(((20, 21), (22, 23), (24, 25), (26, 27), (28, 29))); forks = iter((0, 0)); duplicates = iter(range(40, 60))
+    b.check_appliance = lambda: None; b.pin_programs = lambda pins: {c.NODE: 19}
+    b.os.pipe2 = lambda flags: next(pairs); b.os.fork = lambda: next(forks); b.os.dup = lambda fd: next(duplicates)
+    b.os.dup2 = lambda fd, target, inheritable=True: None
+    b.os.write = lambda fd, data: (writes.append((fd, bytes(data))), len(data))[1]
+    def open_(path, *args):
+        if stdio_fault is not None: raise stdio_fault
+        return 30
+    b.os.open = open_
+    def leave(code):
+        exits.append(code); raise ExecBoundary()
+    b.os._exit = leave
+    if install is not None: install(b)
+    kernel = c.OfflineKernelPort(b)
+    if measuring: kernel.observe_measurement(c.measure_seal())
+    try: kernel.spawn_waiting(launch, entry)
+    except ExecBoundary: pass
+    return writes, exits
+
+
+def spawn_reading(ready, *, measuring, result=b'WAITING\n', view=None):
+    """Task 22: spawn_waiting's parent side over inert pipes, as ConfinementTests.spawn_parent, with READY the bytes the
+    ready pipe (26) holds before its EOF and RESULT the result pipe's (22) before its EOF. MEASURING adds the fifth,
+    measurement-only pipe (28, 29). Returns (kernel, launch, reads): each read as (fd, bytes)."""
+    b = InertBindings(); b.check_appliance = lambda: None; b.pin_programs = lambda pins: {c.NODE: 19}
+    pairs = iter(((20, 21), (22, 23), (24, 25), (26, 27), (28, 29))); b.os.pipe2 = lambda flags: next(pairs)
+    b.os.fork = lambda: 501; b.os.close = lambda fd: None; b.os.set_blocking = lambda fd, flag: None
+    b.os.fstat = lambda fd: types.SimpleNamespace(st_dev=254, st_ino=999)
+    streams = {26: bytearray(ready), 22: bytearray(result)}; reads = []
+    def select(readers, writers, errors, timeout):
+        found = [fd for fd in readers if fd in streams]
+        if not found: b.advance(0.01)
+        return found, [], []
+    def read(fd, size):
+        data = bytes(streams[fd][:size]); del streams[fd][:size]; reads.append((fd, data)); return data
+    b.select, b.os.read = select, read
+    b.read_file = lambda path, limit=65536: {'/proc/501/task/501/children': b'701\n'}[path]
+    b.os.readlink = lambda path: {'/proc/701/fd/3': 'pipe:[30]', '/proc/701/fd/4': 'pipe:[40]'}[path]
+    view = view or StorageView('BROWSER', [])
+    def stat(path):
+        _, dev, ino = view.identity(path[len('/proc/701/root'):])
+        return types.SimpleNamespace(st_dev=dev, st_ino=ino)
+    b.os.stat = stat
+    kernel = c.OfflineKernelPort(b)
+    if measuring: kernel.observe_measurement(c.measure_seal())
+    launch = c.prepare_role('BROWSER', c.RoleConfig(ConfinementTests().config(), c.role_fds('BROWSER', RUN)))
+    return kernel, launch, reads
+
+
+def failure_bytes(value, padding=b' '):
+    body = json.dumps(value, separators=(',', ':'), sort_keys=True).encode('ascii')
+    return b'FAIL' + body + padding * (FAILURE_FRAME_BYTES - 4 - len(body))
+
+
+class PreExecFailureFrameTests(unittest.TestCase):
+    """Task 22 (ruling S2-R95): the view's bind list is one constant without lib64; a measured child that fails between
+    fork and exec writes one bounded frame {kind, errno, step} on the ready pipe; the parent reads it strictly and
+    records it (M13, M14); a gate spawn is unchanged."""
+
+    def launch(self, role='CONTROLLER'):
+        return c.prepare_role(role, c.RoleConfig(ConfinementTests().config(), c.role_fds(role, RUN)))
+
+    def test_the_view_binds_one_list_without_lib64(self):
+        """(1) VIEW_BIND_SOURCES is the one list: opt, usr, lib, etc (the image has no /lib64; /lib is a link to usr/lib,
+        which the bind follows). establish_views binds and remounts read-only exactly these, in order; the mount table
+        check, the read-only check, the view skeleton and the probe family's cleanup scopes take them from the constant,
+        and no guest file names lib64."""
+        sources = getattr(c, 'VIEW_BIND_SOURCES', None)
+        self.assertEqual(sources, ('opt', 'usr', 'lib', 'etc'))
+        b = InertBindings(); view_effects(b)
+        launch = self.launch('BROWSER'); R = '/run/acceptance/browser/.root'
+        c.NativeChildPort(b, launch, {}).establish_views(launch.views)
+        binds = [args[0].decode() for nr, args in b.calls if nr == 40 and args[0] is not None
+                 and args[3] == 4096 and not args[0].startswith(b'/run/')]
+        self.assertEqual(binds, ['/' + d for d in sources] + ['/dev/null'])
+        self.assertEqual(c._view_mount_points('BROWSER')[:1 + len(sources)], ('/',) + tuple('/' + d for d in sources))
+        self.assertEqual(c._view_skeleton(launch.views)[-1 - len(sources):],
+                         tuple(R + '/' + d for d in reversed(sources)) + (R,))
+        tree = ast.parse((ROOT / 'guest/confinement.py').read_text())
+        users = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+                 and any(isinstance(n, ast.Name) and n.id == 'VIEW_BIND_SOURCES' for n in ast.walk(node))}
+        self.assertLessEqual({'establish_views', '_view_mount_points', '_view_skeleton', '_native_observe'}, users)
+        probe = ast.parse((ROOT / 'tests/guest/confinement_probe.py').read_text())
+        owner = next(n for n in ast.walk(probe) if isinstance(n, ast.ClassDef) and n.name == '_ProbeFamilyOwner')
+        self.assertIn('VIEW_BIND_SOURCES', ast.unparse(owner))
+        for path in sorted((ROOT / 'guest').glob('*.py')) + sorted((ROOT / 'tests/guest').glob('*.py')):
+            with self.subTest(path=path.name):
+                self.assertNotIn('lib64', path.read_text())
+
+    def test_a_measured_child_reports_its_failure_step_and_errno_on_the_ready_pipe(self):
+        """(3) boot 1's failure, offline: the bind of /lib fails with ENOENT (test value 2) in the CONTROLLER child.
+        Measured, the child writes exactly one failure frame on the ready pipe (27): kind FileNotFoundError and errno 2,
+        taken from the OSError exec_role's catch-all replaced, and the step VIEW_BIND_LIB; it holds no path, message or
+        pid; then the child exits 78. A gate child writes nothing on the ready pipe and exits 78, as before."""
+        launch = self.launch()
+        def install(b):
+            view_effects(b, fail=lambda entry: FileNotFoundError(2, 'inert /lib secret-path text')
+                         if entry[0] == 40 and entry[1][0] == b'/lib' else None)
+        entry = lambda port: c.exec_role(launch, kernel=port)
+        writes, exits = inner_child(launch, entry, measuring=True, install=install)
+        frames = [data for fd, data in writes if fd == 27]
+        self.assertEqual(len(frames), 1, writes)
+        self.assertEqual(failure_frame_value(self, frames[0]), {'errno': 2, 'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB'})
+        for text in (b'/lib', b'secret', b'inert', b'701', b'501'):
+            self.assertNotIn(text, frames[0])
+        self.assertEqual(exits[:1], [78])
+        writes, exits = inner_child(launch, entry, measuring=False, install=install)
+        self.assertEqual(([w for w in writes if w[0] == 27], exits[:1]), ([], [78]))
+
+    def test_the_stdio_setup_is_a_pre_exec_step_too(self):
+        """(3) A failure in the inner child's own stdio setup, before any child port exists, is reported with step
+        CHILD_STDIO (test errno 24); a gate child reports nothing."""
+        launch = self.launch()
+        writes, exits = inner_child(launch, lambda port: None, measuring=True, stdio_fault=OSError(24, 'inert stdio'))
+        frames = [data for fd, data in writes if fd == 27]
+        self.assertEqual(len(frames), 1, writes)
+        self.assertEqual(failure_frame_value(self, frames[0]), {'errno': 24, 'kind': 'OSError', 'step': 'CHILD_STDIO'})
+        writes, _ = inner_child(launch, lambda port: None, measuring=False, stdio_fault=OSError(24, 'inert stdio'))
+        self.assertEqual([w for w in writes if w[0] == 27], [])
+
+    def test_each_pre_exec_step_is_named_from_the_closed_set(self):
+        """(3) The child port names the step it is in: each establish_views effect, each later port method, and the
+        entry's own checks before its first step (CHILD_ENTRY); with CHILD_STDIO (spawn_waiting) and PROBE_FIXTURE and
+        READY (the probe family), every name in PRE_EXEC_STEPS is used and no other."""
+        steps = getattr(c, 'PRE_EXEC_STEPS', None)
+        self.assertIsInstance(steps, tuple)
+        launch = self.launch('BROWSER'); R = '/run/acceptance/browser/.root'; RB = R.encode()
+        seen = set()
+        def step_at(effect):
+            b = InertBindings()
+            view_effects(b, fail=lambda entry: OSError(1, 'inert') if effect(entry) else None)
+            port = c.NativeChildPort(b, launch, {})
+            with self.assertRaises(Exception): port.establish_views(launch.views)
+            return getattr(port, 'step', None)
+        view = [
+            (lambda e: e == ('setsid', ()), 'VIEW_SETSID'),
+            (lambda e: e == (40, (None, b'/', None, 278528, None)), 'VIEW_PRIVATE'),
+            (lambda e: e == ('mkdir', (R, 0o755, False)), 'VIEW_ROOT'),
+            (lambda e: e == (40, (RB, RB, None, 4096, None)), 'VIEW_ROOT_BIND'),
+            *((lambda e, d=d: e == (40, (None, RB + b'/' + d.encode(), None, 4129, None)), 'VIEW_BIND_' + d.upper())
+              for d in getattr(c, 'VIEW_BIND_SOURCES', ())),
+            (lambda e: e[0] == 'mkdir' and e[1][0] == '/run/acceptance/browser/.state', 'VIEW_STATE'),
+            (lambda e: e[0] == 40 and e[1][0] == b'tmpfs', 'VIEW_SHM'),
+            (lambda e: e[0] == 40 and e[1][0] == b'/run/acceptance/crash/browser', 'VIEW_CRASH'),
+            (lambda e: e[0] == 40 and e[1][0] == b'/dev/null', 'VIEW_NULL'),
+            (lambda e: e == (41, (b'.', b'.')), 'VIEW_PIVOT'),
+            (lambda e: e == (39, (b'.', 2)), 'VIEW_DETACH'),
+            (lambda e: e[0] == 40 and e[1][0] == b'proc', 'VIEW_PROC'),
+            (lambda e: e[0] == 'setrlimit', 'VIEW_RLIMIT')]
+        for effect, name in view:
+            with self.subTest(step=name):
+                self.assertEqual(step_at(effect), name); seen.add(name)
+        def failing(b):
+            b.syscall = lambda nr, *args: (_ for _ in ()).throw(OSError(1, 'inert'))
+            b.pin_programs = lambda pins: (_ for _ in ()).throw(OSError(1, 'inert'))
+            b.read_file = lambda *args: (_ for _ in ()).throw(OSError(1, 'inert'))
+            b.os.execve = lambda *args: (_ for _ in ()).throw(OSError(13, 'inert'))
+            b.os.write = lambda fd, data: 0
+        methods = [('CHILD_ENTRY', lambda p: None),
+                   ('CLOSE_FDS', lambda p: p.close_unaudited_fds(launch.fds)),
+                   ('DROP_CREDENTIALS', lambda p: p.drop_credentials(launch.uid, launch.uid)),
+                   ('CLEAR_CAPABILITIES', lambda p: p.clear_capabilities()),
+                   ('NO_NEW_PRIVS', lambda p: p.no_new_privs()),
+                   ('SECCOMP', lambda p: p.install_seccomp(launch.filter, 1)),
+                   ('INSPECT_PROGRAMS', lambda p: p.inspect_programs()),
+                   ('ATTESTATION', lambda p: p.inspect()),
+                   ('STORAGE', lambda p: p.storage_ports()),
+                   ('READY', lambda p: p.write_ready(bytes(32))),
+                   ('EXEC', lambda p: (setattr(p, 'digest', 'd' * 64), p.exec_pinned(launch.argv, launch.programs, bytes(32))))]
+        for name, call in methods:
+            with self.subTest(step=name):
+                b = InertBindings(); failing(b)
+                port = c.NativeChildPort(b, launch, {c.NODE: 19}, ready_fd=None if name == 'EXEC' else 27)
+                try: call(port)
+                except Exception: pass
+                self.assertEqual(getattr(port, 'step', None), name); seen.add(name)
+        self.assertEqual(set(steps) - seen, {'CHILD_STDIO', 'PROBE_FIXTURE'})
+        self.assertEqual(len(steps), len(set(steps)))
+
+    def test_the_frame_reports_the_original_error_and_is_bounded(self):
+        """(3) errno comes from the original OSError, through __context__ where exec_role's catch-all replaced it (and
+        through __cause__); a coded failure keeps its code with the errno beneath it; no errno is null; a frame is
+        exactly FAILURE_FRAME_BYTES of canonical text, whatever the error's message."""
+        frame = getattr(c, 'failure_frame', None)
+        self.assertTrue(callable(frame), 'no failure_frame')
+        def raised(outer, inner=None, cause=False):
+            try:
+                try: raise inner
+                except BaseException as error:
+                    if cause: raise outer from error
+                    raise outer
+            except BaseException as error: return error
+        replaced = raised(c.ConfinementError('ROLE_START_FAILED'), FileNotFoundError(2, 'x' * 500))
+        coded = raised(c.ConfinementError('VIEW_PIVOT_FAILED'), PermissionError(1, 'inert'))
+        caused = raised(c.ConfinementError('TSYNC_FAILED'), OSError(22, 'inert'), cause=True)
+        cases = [(replaced, {'errno': 2, 'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB'}),
+                 (coded, {'errno': 1, 'kind': 'VIEW_PIVOT_FAILED', 'step': 'VIEW_BIND_LIB'}),
+                 (caused, {'errno': 22, 'kind': 'TSYNC_FAILED', 'step': 'VIEW_BIND_LIB'}),
+                 (c.ConfinementError('ROLE_DENIED'), {'errno': None, 'kind': 'ROLE_DENIED', 'step': 'VIEW_BIND_LIB'}),
+                 (ValueError('free text /secret'), {'errno': None, 'kind': 'ValueError', 'step': 'VIEW_BIND_LIB'})]
+        for error, expected in cases:
+            with self.subTest(expected=expected):
+                data = frame('VIEW_BIND_LIB', error)
+                self.assertEqual(failure_frame_value(self, data), expected)
+                self.assertNotIn(b'secret', data); self.assertNotIn(b'xxx', data)
+
+    def test_the_measuring_parent_records_a_failure_frame_strictly(self):
+        """(3) A measured spawn whose ready pipe holds one failure frame, then EOF: RoleStartFailure, and the spawn record
+        keeps {kind, errno, step} (failure), with no ready time. Every malformed frame is the parent's own refusal
+        (frameRefusal FAILURE_FRAME_DENIED) and records nothing of it. The outcome is ROLE_START_FAILED either way."""
+        good = {'errno': 2, 'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB'}
+        kernel, launch, _ = spawn_reading(failure_bytes(good), measuring=True)
+        with self.assertRaises(c.RoleStartFailure): kernel.spawn_waiting(launch, lambda port: None)
+        record = kernel._measure.spawns[-1]
+        self.assertEqual((record.get('failure'), record.get('frameRefusal'), record['readyMs'], record['outcome']),
+                         (good, None, None, 'ROLE_START_FAILED'))
+        body = json.dumps(good, separators=(',', ':'), sort_keys=True).encode('ascii')
+        malformed = {
+            'truncated': failure_bytes(good)[:120],
+            'a second frame after it': failure_bytes(good) + failure_bytes(good),
+            'padding not spaces': failure_bytes(good, padding=b'\0'),
+            'not canonical': b'FAIL' + body.replace(b',', b', ', 1) + b' ' * (FAILURE_FRAME_BYTES - 5 - len(body)),
+            'another key': failure_bytes(dict(good, pid=701)),
+            'a key missing': failure_bytes({'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB'}),
+            'a step outside the set': failure_bytes(dict(good, step='VIEW_BIND_LIB64')),
+            'a lower-case step': failure_bytes(dict(good, step='view_bind_lib')),
+            'a kind that is no code or name': failure_bytes(dict(good, kind='no such file')),
+            'an overlong kind': failure_bytes(dict(good, kind='E' * 65)),
+            'a negative errno': failure_bytes(dict(good, errno=-2)),
+            'a boolean errno': failure_bytes(dict(good, errno=True)),
+            'a text errno': failure_bytes(dict(good, errno='2')),
+            'a fractional errno': failure_bytes(dict(good, errno=2.0)),
+            'not ascii': b'FAIL' + body.replace(b'File', b'Fil\xc3\xa9') + b' ' * (FAILURE_FRAME_BYTES - 5 - len(body))}
+        for name, data in malformed.items():
+            with self.subTest(frame=name):
+                kernel, launch, _ = spawn_reading(data, measuring=True)
+                with self.assertRaises(c.RoleStartFailure): kernel.spawn_waiting(launch, lambda port: None)
+                record = kernel._measure.spawns[-1]
+                self.assertEqual((record.get('failure'), record.get('frameRefusal'), record['outcome']),
+                                 (None, 'FAILURE_FRAME_DENIED', 'ROLE_START_FAILED'))
+
+    def test_a_failure_after_the_ready_frame_is_read_from_the_ready_pipe(self):
+        """(3) exec fails after the ready frame (step EXEC, test errno 13): the result pipe ends with no WAITING; the
+        measuring parent then finds the failure frame behind the ready frame and records it. A ready frame with nothing
+        behind it records no failure and no refusal."""
+        view = StorageView('BROWSER', [])
+        ready = b'd' * 64 + view.digest()
+        late = {'errno': 13, 'kind': 'PermissionError', 'step': 'EXEC'}
+        kernel, launch, _ = spawn_reading(ready + failure_bytes(late), measuring=True, result=b'', view=view)
+        with self.assertRaises(c.RoleStartFailure): kernel.spawn_waiting(launch, lambda port: None)
+        record = kernel._measure.spawns[-1]
+        self.assertEqual((record.get('failure'), record.get('frameRefusal'), record['outcome']), (late, None, 'ROLE_START_FAILED'))
+        self.assertIsNotNone(record['readyMs'])
+        kernel, launch, _ = spawn_reading(ready, measuring=True, result=b'', view=view)
+        with self.assertRaises(c.RoleStartFailure): kernel.spawn_waiting(launch, lambda port: None)
+        record = kernel._measure.spawns[-1]
+        self.assertEqual((record.get('failure'), record.get('frameRefusal')), (None, None))
+
+    def test_a_gate_parent_reads_a_failure_frame_as_today(self):
+        """(3) GATE: a spawn that is not measured reads the ready pipe exactly as before: 96 bytes, refused by the digest
+        check (ROLE_START_FAILED, RoleStartFailure); it parses no failure frame, reads nothing more, and records nothing."""
+        good = {'errno': 2, 'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB'}
+        kernel, launch, reads = spawn_reading(failure_bytes(good), measuring=False)
+        with self.assertRaises(c.RoleStartFailure): kernel.spawn_waiting(launch, lambda port: None)
+        self.assertEqual(reads, [(26, failure_bytes(good)[:96])])
+        self.assertIsNone(kernel._measure)
+
+    def test_the_probe_epoch_row_takes_the_spawn_failure(self):
+        """(3) M14: a measured kernel port gives a failed spawn's failure-frame step and errno and the child's own exit
+        code (measured_failure), for the probe epoch's row; an unmeasured port gives none."""
+        good = {'errno': 2, 'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB'}
+        kernel, launch, _ = spawn_reading(failure_bytes(good), measuring=True)
+        with self.assertRaises(c.RoleStartFailure) as failure: kernel.spawn_waiting(launch, lambda port: None)
+        facts = getattr(kernel, 'measured_failure', lambda owned: None)
+        kernel._owned[failure.exception.owned]['measure']['exitCode'] = 78
+        self.assertEqual(facts(failure.exception.owned), {'step': 'VIEW_BIND_LIB', 'errno': 2, 'exit': 78})
+        kernel, launch, _ = spawn_reading(failure_bytes(good), measuring=False)
+        with self.assertRaises(c.RoleStartFailure) as failure: kernel.spawn_waiting(launch, lambda port: None)
+        self.assertIsNone(getattr(kernel, 'measured_failure', lambda owned: None)(failure.exception.owned))
+
+
 class LiteralProc:
     """Literal Linux 6.8 /proc text and view stat facts for one confined role (Task 9: T8-04, T8-09, P47).
 
@@ -2447,7 +2770,8 @@ class LiteralProc:
         # (size in KiB, then mode, uid, gid, inode64); a row without them shows only ro/rw.
         role_tmpfs = 'rw,size=65536k,mode=700,uid=%d,gid=%d,inode64' % (self.uid, self.uid)
         self.mounts = ([('/', '/acceptance/' + self.name + '/.root', 'rw,relatime', 'tmpfs', '0:25')] +
-                       [('/' + d, '/' + d, 'ro,relatime', 'ext4', '254:0') for d in ('opt', 'usr', 'lib', 'lib64', 'etc')] +
+                       [('/' + d, IMAGE_MOUNT_ROOTS.get(d, '/' + d), 'ro,relatime', 'ext4', '254:0')
+                        for d in c.VIEW_BIND_SOURCES] +
                        [(p, '/acceptance/' + self.name + '/.state' + p, 'rw,relatime', 'tmpfs', '0:25') for p in state] +
                        [('/dev/shm', '/', 'rw,nosuid,nodev,noexec,relatime', 'tmpfs', '0:41', role_tmpfs),
                         ('/run/acceptance/crash', '/' + self.name, 'rw,nosuid,nodev,noexec,relatime', 'tmpfs', '0:26',

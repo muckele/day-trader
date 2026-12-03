@@ -209,9 +209,11 @@ def canned_rows(failed_at=1):
     return rows
 
 
-def canned_spawn(phase, role, threads=1, exit_code=None, outcome='WAITING'):
-    return dict(phase=phase, role=role, threads=threads, rehashMs=40, readyMs=150, waitingMs=180, outcome=outcome,
-                exitCode=exit_code)
+def canned_spawn(phase, role, threads=1, exit_code=None, outcome='WAITING', **changes):
+    spawn = dict(phase=phase, role=role, threads=threads, rehashMs=40, readyMs=150, waitingMs=180, outcome=outcome,
+                 exitCode=exit_code, failure=None, frameRefusal=None)
+    spawn.update(changes)
+    return spawn
 
 
 CANNED_STATUS = dict(mask=0, enabled=1, failure=1, rateLimit=0, backlogLimit=64, lost=0, backlog=0, featureBitmap=127,
@@ -267,7 +269,11 @@ def canned_record(**changes):
                          ['proxy', 'OBSERVED', 30, None], ['runtime', 'OBSERVED', 8, None],
                          ['event', 'OBSERVED', 25, None], ['current-source', 'OBSERVED', 1, None]],
         'epoch': CannedEpoch(canned_rows()),
-        'spawns': [canned_spawn('PROBE', 'BROWSER'), canned_spawn('PROBE', 'CONTROLLER', threads=3)]
+        # Task 22 (S2-R95): the second probe spawn failed before its ready frame and reported it (test values).
+        'spawns': [canned_spawn('PROBE', 'BROWSER'),
+                   canned_spawn('PROBE', 'CONTROLLER', threads=3, exit_code=78, outcome='ROLE_START_FAILED',
+                                readyMs=None, waitingMs=None,
+                                failure={'errno': 2, 'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB'})]
                   + [canned_spawn('ROLES', role, threads=2) for role in ('CONTROLLER', 'BROWSER', 'VERIFIER')]
                   + [canned_spawn('ROLES', 'PROXY', threads=2, exit_code=0)],
         'waiting': {'CONTROLLER': [(5, 'NODE_EPOLL', 524290, None)], 'BROWSER': [], 'VERIFIER': [], 'PROXY': []},

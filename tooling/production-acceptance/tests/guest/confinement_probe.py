@@ -643,6 +643,8 @@ def _measured_epoch(binding, fixtures, receivers, port, kill_syscalls, current):
                 except Exception as error:
                     row.update(status='FAILED', kind=_confinement().failure_kind(error))
                     row.update(getattr(error, 'measured', None) or {})
+                    if type(error) is _confinement().RoleStartFailure:
+                        row.update(_spawn_failure(fixtures, error) or {})
                     if receivers._active == (receiver, nonce):
                         # The receiver protocol stays in order: an open BEFORE always gets its AFTER.
                         try: receivers.observe(receiver, nonce, 'AFTER')
@@ -656,6 +658,17 @@ def _measured_epoch(binding, fixtures, receivers, port, kill_syscalls, current):
     finished = _monotonic_ms(fixtures.clock)
     return MeasuredProbeEpoch(binding, rows, ended, finished - began if None not in (began, finished) else None,
                               fixtures._measure_clocks, kills, _seal=_MEASURED_EPOCH_SEAL)
+
+
+def _spawn_failure(fixtures, error):
+    """Task 22 (S2-R95; M14): a family that never sent its ready frame (RoleStartFailure): its spawn's failure-frame step
+    and errno and the child's own exit code, from the measuring kernel port (measured_failure), as the row's existing
+    step, errno and exit; None when the port gives none. Never raises."""
+    try:
+        facts = fixtures.kernel.measured_failure(error.owned)
+    except Exception:
+        return None
+    return facts if type(facts) is dict and set(facts) == {'step', 'errno', 'exit'} else None
 
 
 def _measured_operation(case, operation, receiver, nonce, fixtures, receivers, port, kill_syscalls, current, row, kills):
@@ -1478,7 +1491,8 @@ class _ProbeFamilyOwner:
         # so only empty directories are removed here.
         self.crash='/run/acceptance/crash/'+role.lower()
         self.scopes = (root+'/run/acceptance/'+role.lower(),root+'/run/acceptance/crash',root+'/run/acceptance',
-            root+'/run',root+'/dev/shm',root+'/dev',*(root+'/'+d for d in ('proc','tmp','var','etc','lib64','lib','usr','opt')),root,
+            root+'/run',root+'/dev/shm',root+'/dev',
+            *(root+'/'+d for d in ('proc','tmp','var',*reversed(_confinement().VIEW_BIND_SOURCES))),root,
             state+'/run/acceptance/'+role.lower(),state+'/run/acceptance',state+'/run',
             state+'/var',state+'/tmp',state,self.crash)
 
@@ -1632,6 +1646,7 @@ class _ProbeFixturesCore:
             try:
                 port.establish_views(launch.views); port.close_unaudited_fds(launch.fds)
                 # C10-55: still privileged and the init of the family's own PID namespace; nothing here is the attempt.
+                port.step='PROBE_FIXTURE'   # Task 22 (S2-R95): the step a failure frame names
                 self.authority.place_foreign_fixture(port,operation)
                 port.drop_credentials(launch.uid,launch.uid); port.clear_capabilities(); port.no_new_privs()
                 if port.install_seccomp(launch.filter,1)!=0: raise ProbeFailure('TSYNC_FAILED')
@@ -1640,6 +1655,7 @@ class _ProbeFixturesCore:
                 # adversarial attempt. A fixed frame authenticates this pipe:
                 # the filter digest, then (P17) the binding of the family's
                 # own five scope roots; a probe family admits no storage.
+                port.step='READY'
                 port.b.os.write(port.ready_fd,port.digest.encode('ascii')+port.scope_digest())
                 for fd in set(port.pins.values())|{port.ready_fd}: port.b.os.close(fd)
                 port.pins={}; port.ready_fd=None
@@ -1654,17 +1670,22 @@ class _ProbeFixturesCore:
                 if port.b.os.read(3,4)!=b'EXIT': raise ProbeFailure('PROBE_RELEASE_DENIED')
                 port.b.os._exit(0)
             except RuntimeGateUnavailable as error:
+                # Task 22 (S2-R95): measured, a failure before the ready frame is reported on the ready pipe first.
+                if measuring: c.report_failure(port)
                 # Finite unavailable result, no raw exception or private data.
                 data=(_measured_failure_frame('unavailable',error,measured) if measuring
                       else b'{"unavailable":"HELPER_SAMPLE_UNAVAILABLE"}')
                 port.b.os.write(4,struct.pack(_FRAME_LENGTH,len(data))+data)
                 port.b.os._exit(78)
             except ProbeFailure as error:
+                if measuring: c.report_failure(port)
                 data=(_measured_failure_frame('failed',error,measured) if measuring
                       else b'{"failed":"PROBE_OPERATION_FAILED"}')
                 port.b.os.write(4,struct.pack(_FRAME_LENGTH,len(data))+data)
                 port.b.os._exit(78)
-            except BaseException: port.b.os._exit(78)
+            except BaseException:
+                if measuring: c.report_failure(port)
+                port.b.os._exit(78)
         owned=None
         try:
             try: owned=self.kernel.spawn_waiting(launch,child); family.owned=owned

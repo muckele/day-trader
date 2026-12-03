@@ -1478,6 +1478,16 @@ class RecipeTextTests(unittest.TestCase):
         self.assertIn('assemble record-inputs "$HERE/inputs.json" "$OUT/inputs" "$FACTS/inputs-verified.json"',
                       function('fetch_inputs'))
 
+    def test_build_checks_every_view_source_before_construct(self):
+        """Task 22 (S2-R95): construct_image runs `assemble check-view-sources` over the population, with the list read
+        from the guest/confinement.py the image installs, before `assemble construct`; under set -e a refusal stops the
+        build there."""
+        body = code(function('construct_image'))
+        check = 'assemble check-view-sources "$POP" "$POP/opt/acceptance/guest/confinement.py"'
+        self.assertIn(check, body)
+        self.assertLess(body.index(check), body.index('assemble construct'))
+        self.assertEqual(payload().get('/opt/acceptance/guest/confinement.py'), ROOT / 'guest/confinement.py')
+
     def test_population_installs_every_guest_file_and_the_payload(self):
         """Carries C12-C18: every file of guest/ (the derived set; GUEST_MODULES and storage.py, protocol.py and
         observation.cjs among them), init.py 0755, the root's /proc, /sys, /run and /dev, the fixed empty

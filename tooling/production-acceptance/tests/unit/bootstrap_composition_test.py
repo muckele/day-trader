@@ -1277,7 +1277,9 @@ class LiteralRoleProc:
             # The Task 8b view (P47) with Task 14's role tmpfs (0:3) and crash bind (0:4, P50): self-bound root,
             # read-only base, role state, /dev/shm, /run/acceptance/crash, /dev/null and /proc.
             mounts='1 0 0:2 /acceptance/'+role.lower()+'/.root / rw - tmpfs base rw\n'
-            mounts+=''.join('1 0 0:1 / /'+d+' ro - ext4 base ro\n' for d in ('opt','usr','lib','lib64','etc'))
+            # Task 22 (S2-R95): the view's one bind list (no lib64); /lib's bind follows the image's link to usr/lib.
+            mounts+=''.join('1 0 0:1 '+('/usr/lib' if d=='lib' else '/'+d)+' /'+d+' ro - ext4 base ro\n'
+                            for d in c.VIEW_BIND_SOURCES)
             mounts+=''.join('1 0 0:2 / /'+d+' rw - tmpfs base rw\n' for d in
                             ('tmp','var','run/acceptance/'+role.lower()))
             mounts+='1 0 0:3 / /dev/shm rw,nosuid,nodev,noexec - tmpfs shm rw,size=65536k,mode=700,uid=%d,gid=%d\n'%(uid,uid)

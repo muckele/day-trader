@@ -434,13 +434,24 @@ def _m12(composed):
                       for role, rows in waiting.items()}}
 
 
+def _spawn_row(row):
+    """One spawn of M13: its role, ready-frame and WAITING times from the fork, outcome (WAITING or the failure's kind),
+    the child's own exit code when it ended by itself (negative for a signal), and (Task 22, S2-R95) the failure frame
+    it sent before exec ({kind, errno, step}) or the parent's refusal of a malformed one (frameRefusal)."""
+    failure = row['failure']
+    return {'role': _token(row['role']), 'readyMs': row['readyMs'], 'waitingMs': row['waitingMs'],
+            'outcome': _optional_token(row['outcome']), 'exitCode': row['exitCode'],
+            'failure': None if failure is None else {'kind': _token(failure['kind']), 'errno': failure['errno'],
+                                                     'step': _token(failure['step'])},
+            'frameRefusal': _optional_token(row['frameRefusal'])}
+
+
 def _m13(composed):
-    """M13 (C10-45; Task 12b C1): each role spawn's ready-frame and WAITING times from the fork, its outcome (WAITING or
-    the failure's kind) and, when its child ended by itself, that child's own exit code (negative for a signal)."""
+    """M13 (C10-45; Task 12b C1): each role spawn (spawns) and, Task 22 (S2-R95), each probe family's spawn
+    (probeSpawns), in order (_spawn_row)."""
     record = _composed(composed, 'roles')
-    return {'spawns': [{'role': _token(row['role']), 'readyMs': row['readyMs'], 'waitingMs': row['waitingMs'],
-                        'outcome': _optional_token(row['outcome']), 'exitCode': row['exitCode']}
-                       for row in record['spawns'] if row['phase'] == 'ROLES']}
+    return {'spawns': [_spawn_row(row) for row in record['spawns'] if row['phase'] == 'ROLES'],
+            'probeSpawns': [_spawn_row(row) for row in record['spawns'] if row['phase'] == 'PROBE']}
 
 
 def _epoch_of(composed):

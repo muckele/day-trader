@@ -6,6 +6,7 @@ adds native construction (construct: run by build.sh on the Linux runner as
 root, refused anywhere else) and the comparison of two construction runs.
 Signer trust and runtime qualification remain unavailable.
 """
+import ast
 from dataclasses import dataclass
 import hashlib
 import importlib.util
@@ -1050,6 +1051,94 @@ def read_population_manifest(data) -> dict:
     except (ValueError,TypeError,KeyError,AttributeError): _fail('POPULATION_INVALID')
 
 
+# Task 22 (ruling S2-R95): the tree path of the code that names the role view's bind sources, and the name it binds.
+VIEW_SOURCES_CODE = 'guest/confinement.py'
+VIEW_SOURCES_NAME = 'VIEW_BIND_SOURCES'
+_VIEW_SOURCE = re.compile('[a-z][a-z0-9_]{0,63}')
+
+
+def view_bind_sources(code) -> tuple:
+    """VIEW_BIND_SOURCES as guest/confinement.py's bytes CODE state it, read from the code (never copied): exactly one
+    module-level assignment binds the name, nothing else rebinds it, and its value is a literal, non-empty tuple of
+    distinct directory names (one path component each); else VIEW_SOURCES_INVALID."""
+    try: tree = ast.parse(code.decode('utf-8'))
+    except (SyntaxError, UnicodeError, ValueError, TypeError, AttributeError): _fail('VIEW_SOURCES_INVALID', 'confinement')
+    assigned = [node.value for node in tree.body if isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name) and node.targets[0].id == VIEW_SOURCES_NAME]
+    stores = [node for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id == VIEW_SOURCES_NAME
+              and not isinstance(node.ctx, ast.Load)]
+    if len(assigned) != 1 or len(stores) != 1: _fail('VIEW_SOURCES_INVALID', VIEW_SOURCES_NAME)
+    try: sources = ast.literal_eval(assigned[0])
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError): _fail('VIEW_SOURCES_INVALID', VIEW_SOURCES_NAME)
+    if (type(sources) is not tuple or not sources or len(set(sources)) != len(sources)
+            or any(type(name) is not str or _VIEW_SOURCE.fullmatch(name) is None for name in sources)):
+        _fail('VIEW_SOURCES_INVALID', VIEW_SOURCES_NAME)
+    return sources
+
+
+def population_lookup(root):
+    """The population tree at ROOT as a lookup: an absolute population path -> (type, link target or None), or None
+    when nothing is there. Every component is lstat-ed: nothing is followed by the host, so no host path is ever read."""
+    root = Path(root)
+    def lookup(path):
+        try:
+            target = root.joinpath(*path.split('/')[1:]) if path != '/' else root
+            s = os.lstat(target)
+        except (OSError, ValueError): return None
+        if stat.S_ISLNK(s.st_mode): return ('symlink', os.readlink(target))
+        return ('directory' if stat.S_ISDIR(s.st_mode) else 'file' if stat.S_ISREG(s.st_mode) else 'other', None)
+    return lookup
+
+
+def manifest_lookup(entries):
+    """The population manifest ENTRIES ({path: entry}) as the same lookup."""
+    def lookup(path):
+        found = entries.get(path)
+        return None if found is None else (found['type'], found['target'])
+    return lookup
+
+
+def resolve_population_path(lookup, path):
+    """(resolved path, type) of the absolute population PATH, following every link as the kernel does, inside the
+    population only: a relative target from the link's directory, an absolute one from the population root, '..' at
+    the root staying there. None when a component is missing, a component before the last is not a directory, or the
+    links loop (the same link reached again with the same remaining path)."""
+    parts, resolved, seen = [part for part in path.split('/') if part], [], set()
+    while parts:
+        part = parts.pop(0)
+        if part == '.': continue
+        if part == '..':
+            if resolved: resolved.pop()
+            continue
+        candidate = '/' + '/'.join(resolved + [part])
+        found = lookup(candidate)
+        if found is None: return None
+        kind, target = found
+        if kind == 'symlink':
+            state = (candidate, tuple(parts))
+            if state in seen or type(target) is not str or not target: return None
+            seen.add(state)
+            if target.startswith('/'): resolved = []
+            parts = [piece for piece in target.split('/') if piece] + parts
+            continue
+        if parts and kind != 'directory': return None
+        resolved.append(part)
+    final = '/' + '/'.join(resolved)
+    found = lookup(final)
+    return None if found is None else (final, found[0])
+
+
+def check_view_sources(sources, lookup) -> list:
+    """Task 22 (S2-R95): each view bind source of SOURCES is a directory of the population LOOKUP, itself or through
+    links that resolve inside it; [{source, resolved}] in order, or VIEW_SOURCE_MISSING naming the first that is not."""
+    rows = []
+    for name in sources:
+        found = resolve_population_path(lookup, '/' + name)
+        if found is None or found[1] != 'directory': _fail('VIEW_SOURCE_MISSING', '/' + name)
+        rows.append({'source': '/' + name, 'resolved': found[0]})
+    return rows
+
+
 def construct(population, base, *, epoch, tool, runner, xattrs=_linux_xattrs):
     """Build step 8: record the population manifest, run the fixed mke2fs argv (construct_argv) through RUNNER(argv,
     env) to write BASE, check that the population did not change, and check the image: a whole number of 512-byte
@@ -1984,6 +2073,10 @@ def _finalize(*, artifacts, source, approval_id, host_launcher, host_broker, out
     if not _IDENTITY_TEXT.fullmatch(environment): _fail('BUILD_ENVIRONMENT','runner')
     population=_named(RUN_POPULATION,read_population_manifest,(runs[0]/RUN_POPULATION).read_bytes())
     entries={entry['path']:entry for entry in population['entries']}
+    # Task 22 (S2-R95): the build's check repeated: every view bind source the reviewed commit's confinement code names
+    # is a directory of the population (itself or through links inside it).
+    if VIEW_SOURCES_CODE not in files: _fail('SOURCE_INVALID',VIEW_SOURCES_CODE)
+    check_view_sources(view_bind_sources(files[VIEW_SOURCES_CODE]),manifest_lookup(entries))
     samples={id:outputs_a[RUN_SAMPLES+'/'+id]['sha256'] for id,_ in _construct_checks()._samples()}
     _marker_cross_check(entries,records)
     _special_bits(entries,records)
@@ -2086,7 +2179,7 @@ def _finalize(*, artifacts, source, approval_id, host_launcher, host_broker, out
 
 def _usage(err):
     print('usage: assemble.py construct|readback|build-record|compare-builds|check-config|check-elf-exec|check-pyc|'
-          'check-ldd|debugfs-listing|check-inputs|record-inputs|admit-rootfs|finalize ...',file=err)
+          'check-ldd|check-view-sources|debugfs-listing|check-inputs|record-inputs|admit-rootfs|finalize ...',file=err)
     return 78
 
 
@@ -2124,6 +2217,10 @@ def construction_cli(argv, *, out=None, err=None, platform=None, euid=None):
                                          'version':1}))
             summary={'version':1,'samples':digests}
         elif command=='check-pyc' and len(args)==1: summary=checks.check_pyc(args[0])
+        elif command=='check-view-sources' and len(args)==2:
+            # Task 22 (S2-R95): POPULATION CONFINEMENT, before construct.
+            summary={'version':1,'viewSources':check_view_sources(view_bind_sources(Path(args[1]).read_bytes()),
+                                                                  population_lookup(_safe_path(args[0],'POPULATION_UNSAFE')))}
         elif command=='check-ldd' and len(args)>=3:
             names=[Path(p).name for p in args[2:]]
             if len(set(names))!=len(names): _fail('LDD_FORMAT')
