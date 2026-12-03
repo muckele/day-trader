@@ -938,11 +938,24 @@ def entry(path, kind, mode, data=None, xattrs=None):
     return value
 
 
+def ea_text(data):
+    """An attribute value as debugfs 1.47.0's ea_list prints it (debugfs/xattrs.c:28-66, lib/support/cstring.c:99-131,
+    as Task 19 transcribed them), written here from the transcription for the fixtures: hex, "%02x " per byte, when at
+    most len*7/8 bytes are printable; else a quoted C string."""
+    printable=sum(0x20<=b<=0x7e for b in data)
+    if printable<=len(data)*7//8: return ''.join('%02x ' % b for b in data)
+    letters={7:'a',8:'b',12:'f',10:'n',9:'t',11:'v',0x5c:'\\',0x27:"'",0x22:'"'}
+    return '"'+''.join('\\'+letters[b] if b in letters else '\\%03o' % b if b<0x20 or b>0x7e else chr(b)
+                       for b in data)+'"'
+
+
 def debugfs_outputs(directory, entries, contents, change=None):
     """Construction step 9's three raw outputs (debugfs/ls.txt, ea.txt, contents.tar) for a base image holding exactly
-    ENTRIES (the population manifest's) plus /lost+found, written in the formats construct_checks.debugfs_listing reads
-    (INFERENCE, as recorded there; Task 19 transcribes them). CHANGE edits the image's rows first, as an mke2fs that got
-    something wrong would have: a row's 'data' overrides its file bytes. Bytes not known are zeros of the entry's size."""
+    ENTRIES (the population manifest's) plus /lost+found, written in e2fsprogs 1.47.0's formats as Task 19 transcribed
+    them (ruling S2-R92): each ls -p section ends with one empty line, /lost+found shows its preallocated empty blocks
+    as inode-0 entries (as run 5's did), and each value is printed as debugfs would (ea_text). CHANGE edits the image's
+    rows first, as an mke2fs that got something wrong would have: a row's 'data' overrides its file bytes. Bytes not
+    known are zeros of the entry's size."""
     rows=[dict(item) for item in entries]+[entry('/lost+found','dir',0o700)]
     if change: change(rows)
     by={row['path']:row for row in rows}
@@ -955,13 +968,15 @@ def debugfs_outputs(directory, entries, contents, change=None):
     for d in sorted(path for path,row in by.items() if row['type']=='directory'):
         ls+=['debugfs: ls -p "%s"' % d,line(d,'.'),line(posixpath.dirname(d),'..')]
         ls+=[line(path,posixpath.basename(path)) for path in sorted(by) if path!='/' and posixpath.dirname(path)==d]
+        if d=='/lost+found': ls+=['/0/000000/0/0//0/']*3
+        ls.append('')
     ea=[]
     for path in sorted(by):
         ea.append('debugfs: ea_list "%s"' % path)
         if by[path]['xattrs']:
             ea.append('Extended attributes:')
             for name,value in sorted(by[path]['xattrs'].items()):
-                data=bytes.fromhex(value); ea.append('  %s (%d) = %s ' % (name,len(data),' '.join('%02x' % b for b in data)))
+                data=bytes.fromhex(value); ea.append('  %s (%d) = %s' % (name,len(data),ea_text(data)))
     sink=io.BytesIO()
     with tarfile.open(fileobj=sink,mode='w',format=tarfile.GNU_FORMAT) as archive:
         root=tarfile.TarInfo('.'); root.type=tarfile.DIRTYPE; archive.addfile(root)

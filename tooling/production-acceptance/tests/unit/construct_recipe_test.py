@@ -165,12 +165,22 @@ def rootfs(directory):
     return directory
 
 
-# --- debugfs fixtures (INFERENCE formats; contract S5) -------------------------------------------------------------
+# --- debugfs fixtures (formats transcribed from e2fsprogs 1.47.0, task-19-format-transcriber-report.md; S2-R92) ----
+# Each `ls -p` section ends with exactly one empty line (debugfs/ls.c:244); /lost+found's preallocated empty blocks
+# print as inode-0 entries `/0/000000/0/0//0/` (ls.c:114-115 with DIRENT_FLAG_INCLUDE_EMPTY), as in run 5.
 LS = ('debugfs: ls -p "/"\n'
       '/2/040755/0/0/.//\n/2/040755/0/0/..//\n/11/040700/0/0/lost+found//\n/12/040755/0/0/etc//\n'
-      '/14/120777/0/0/bin/7/\n/15/100755/0/0/cap/{cap}/\n'
-      'debugfs: ls -p "/lost+found"\n/11/040700/0/0/.//\n/2/040755/0/0/..//\n'
-      'debugfs: ls -p "/etc"\n/12/040755/0/0/.//\n/2/040755/0/0/..//\n/13/100644/0/0/resolv.conf/0/\n')
+      '/14/120777/0/0/bin/7/\n/15/100755/0/0/cap/{cap}/\n\n'
+      'debugfs: ls -p "/lost+found"\n/11/040700/0/0/.//\n/2/040755/0/0/..//\n/0/000000/0/0//0/\n/0/000000/0/0//0/\n\n'
+      'debugfs: ls -p "/etc"\n/12/040755/0/0/.//\n/2/040755/0/0/..//\n/13/100644/0/0/resolv.conf/0/\n\n')
+# Excerpts of Task 19 run 5's real debugfs output (run-a/debugfs/ls.txt and ea.txt; public Ubuntu paths only), copied
+# exactly: two ls -p sections and the image's one attribute.
+REAL_LS_SECTIONS = {
+    '/var/spool': ['/11817/040755/0/0/.//', '/11298/040755/0/0/..//', '/11818/120777/0/0/mail/7/', ''],
+    '/lost+found': ['/11/040700/0/0/.//', '/2/040755/0/0/..//', '/0/000000/0/0//0/', '/0/000000/0/0//0/',
+                    '/0/000000/0/0//0/', '']}
+REAL_EA_SECTION = ['Extended attributes:',
+                   '  security.capability (20) = 01 00 00 02 00 20 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ']
 CAP = b'\x01\x00\x00\x02\x00\x20\x00\x00' + bytes(12)
 EA = ('debugfs: ea_list "/"\ndebugfs: ea_list "/bin"\ndebugfs: ea_list "/cap"\nExtended attributes:\n'
       '  security.capability (20) = 01 00 00 02 00 20 00 00 00 00 00 00 00 00 00 00 00 00 00 00 \n'
@@ -512,10 +522,16 @@ class ToolOutputCheckTests(unittest.TestCase):
         self.assertEqual(assemble.construction_cli(['check-ldd', str(root), str(prefix), str(self.root / 'ldd/python3'),
                                                     str(self.root / 'ldd' / HEAPQ)], out=io.StringIO(), err=io.StringIO()), 0)
 
+    def listed(self, ls, ea, contents):
+        """debugfs_listing's parsed output, or a test failure naming the refusal (RED stays on assertions)."""
+        try: return json.loads(checks.debugfs_listing(ls, ea, contents))
+        except ConstructError as error: self.fail('refused %s %s' % (error.code, error.detail))
+
     def test_debugfs_listing_from_the_raw_outputs(self):
-        """INFERENCE formats (contract S5): ls -p lines, ea_list lines and the -f echo; any other line is refused."""
+        """The transcribed formats (S2-R92; contract S5): ls -p lines, ea_list lines and the -f echo; any other line is
+        refused."""
         cap = b'capability program'
-        listing = json.loads(checks.debugfs_listing(LS.format(cap=len(cap)).encode(), EA.encode(), _tar(self.root, contents_tar())))
+        listing = self.listed(LS.format(cap=len(cap)).encode(), EA.encode(), _tar(self.root, contents_tar()))
         self.assertEqual([entry['path'] for entry in listing['entries']],
                          ['/', '/bin', '/cap', '/etc', '/etc/resolv.conf', '/lost+found'])
         rows = {entry['path']: entry for entry in listing['entries']}
@@ -527,22 +543,23 @@ class ToolOutputCheckTests(unittest.TestCase):
         self.assertEqual(rows['/etc/resolv.conf']['sha256'], hashlib.sha256(b'').hexdigest())
         self.assertEqual((rows['/']['mode'], rows['/']['size'], rows['/']['sha256']), (0o40755, None, None))
         quoted = EA.replace('  security.capability (20) = 01 00 00 02 00 20 00 00 00 00 00 00 00 00 00 00 00 00 00 00 \n',
-                            '  user.note (4) = "a\\001bc"\n')
-        quoted_rows = json.loads(checks.debugfs_listing(LS.format(cap=len(cap)).encode(), quoted.encode(),
-                                                        _tar(self.root, contents_tar())))['entries']
+                            '  user.note (9) = "a\\001bcdefgh"\n')
+        quoted_rows = self.listed(LS.format(cap=len(cap)).encode(), quoted.encode(), _tar(self.root, contents_tar()))['entries']
         self.assertEqual(next(e for e in quoted_rows if e['path'] == '/cap')['xattrs'],
-                         {'user.note': {'length': 4, 'sha256': hashlib.sha256(b'a\x01bc').hexdigest()}})
+                         {'user.note': {'length': 9, 'sha256': hashlib.sha256(b'a\x01bcdefgh').hexdigest()}})
         ls_ok, ea_ok = LS.format(cap=len(cap)), EA
         bad = [('stray line', ls_ok + 'hello\n', ea_ok, contents_tar(), 'DEBUGFS_FORMAT'),
-               ('missing section', ls_ok.replace('debugfs: ls -p "/lost+found"\n/11/040700/0/0/.//\n/2/040755/0/0/..//\n',
-                                                 ''), ea_ok, contents_tar(), 'DEBUGFS_FORMAT'),
+               ('missing section', ls_ok.replace('debugfs: ls -p "/lost+found"\n/11/040700/0/0/.//\n/2/040755/0/0/..//\n'
+                                                 '/0/000000/0/0//0/\n/0/000000/0/0//0/\n\n', ''), ea_ok, contents_tar(),
+                'DEBUGFS_FORMAT'),
                ('missing ea section', ls_ok, ea_ok.replace('debugfs: ea_list "/bin"\n', ''), contents_tar(),
                 'DEBUGFS_FORMAT'),
                ('length mismatch', ls_ok, ea_ok.replace('(20)', '(21)'), contents_tar(), 'DEBUGFS_FORMAT'),
-               # Review m1: an attribute whose value debugfs does not print cannot be fully read, so it is refused.
+               # S2-R92 (c): debugfs prints every value of length 1-39 not named system.data (xattrs.c:73-79), so a
+               # missing one is a format error; review m1's DEBUGFS_XATTR_UNREAD stays for the values it omits.
                ('value not printed', ls_ok, ea_ok.replace('  security.capability (20) = 01 00 00 02 00 20 00 00 00 00 00 00 '
                                                           '00 00 00 00 00 00 00 00 \n', '  security.capability (20)\n'),
-                contents_tar(), 'DEBUGFS_XATTR_UNREAD'),
+                contents_tar(), 'DEBUGFS_FORMAT'),
                ('long value not printed', ls_ok, ea_ok.replace('Extended attributes:\n', 'Extended attributes:\n  user.long (50)\n'),
                 contents_tar(), 'DEBUGFS_XATTR_UNREAD'),
                ('unquoted value', ls_ok, ea_ok.replace('= 01 00', '= zz 00'), contents_tar(), 'DEBUGFS_FORMAT'),
@@ -558,6 +575,128 @@ class ToolOutputCheckTests(unittest.TestCase):
         for label, ls, ea, contents, code in bad:
             with self.subTest(case=label):
                 denied(self, code, checks.debugfs_listing, ls.encode(), ea.encode(), _tar(self.root, contents))
+
+    # --- Task 18a fix round 3 (ruling S2-R92; Task 19 run 5's real debugfs output) --------------------------------
+    def test_debugfs_ls_sections_end_with_exactly_one_blank_line(self):
+        """S2-R92 (a): debugfs/ls.c:244 prints one empty line after every listing, even an empty or failed one. Each
+        section must end with exactly one; a missing, doubled or misplaced one refuses. The real run 5 sections parse."""
+        self.assertTrue(hasattr(checks, "_ls_section"), "the ls -p section parser")
+        self.assertEqual(sorted(checks._ls_section('/var/spool', REAL_LS_SECTIONS['/var/spool'])), ['.', '..', 'mail'])
+        self.assertEqual(checks._ls_section('/var/spool', REAL_LS_SECTIONS['/var/spool'])['mail'], (0o120777, 0, 0, 7))
+        cap = b'capability program'; ls_ok = LS.format(cap=len(cap))
+        self.listed(ls_ok.encode(), EA.encode(), _tar(self.root, contents_tar()))
+        for label, ls in [('missing after the last section', ls_ok[:-1]),
+                          ('missing between sections', ls_ok.replace('/cap/%d/\n\n' % len(cap), '/cap/%d/\n' % len(cap))),
+                          ('doubled', ls_ok.replace('/cap/%d/\n\n' % len(cap), '/cap/%d/\n\n\n' % len(cap))),
+                          ('inside a section', ls_ok.replace('/2/040755/0/0/..//\n/11/', '/2/040755/0/0/..//\n\n/11/'))]:
+            with self.subTest(case=label):
+                denied(self, 'DEBUGFS_FORMAT', checks.debugfs_listing, ls.encode(), EA.encode(), _tar(self.root, contents_tar()))
+
+    def test_debugfs_inode_zero_entries_only_in_the_exact_form(self):
+        """S2-R92 (b): an entry with inode 0 prints with a zeroed inode (ls.c:114-115), so it is accepted only as
+        /0/000000/0/0/<name>/0/, its name possibly empty, and skipped as not a file. Any other inode-0 form refuses."""
+        self.assertTrue(hasattr(checks, "_ls_section"), "the ls -p section parser")
+        section = checks._ls_section('/lost+found', REAL_LS_SECTIONS['/lost+found'])
+        self.assertEqual(sorted(section), ['.', '..'])
+        named = checks._ls_section('/d', ['/5/040755/0/0/.//', '/2/040755/0/0/..//', '/0/000000/0/0/gone/0/', ''])
+        self.assertEqual(sorted(named), ['.', '..'])
+        for line in ['/0/000000/0/0//1/', '/0/040755/0/0//0/', '/0/000000/0/0///', '/0/000000/1/0//0/',
+                     '/0/000000/0/0//0', '/00/000000/0/0//0/', '/0/0000000/0/0//0/']:
+            with self.subTest(line=line):
+                denied(self, 'DEBUGFS_FORMAT', checks._ls_section, '/d',
+                       ['/5/040755/0/0/.//', '/2/040755/0/0/..//', line, ''])
+
+    def test_debugfs_ea_values_follow_the_transcribed_rendering(self):
+        """S2-R92 (c), debugfs/xattrs.c:28-82 and lib/support/cstring.c:99-131: a value is printed only for lengths
+        1-39 and names other than system.data; it is hex ("%02x " per byte, lowercase, a trailing space) when its
+        printable bytes (0x20-0x7e) number at most len*7/8, else a quoted C string with \\a \\b \\f \\n \\t \\v \\\\ \\'
+        \\" and \\ooo for any other byte below 32 or above 126. The printed form must be exactly the one debugfs writes.
+        An omitted value (length 0, 40 or more, or system.data) stays DEBUGFS_XATTR_UNREAD. The real line parses."""
+        self.assertTrue(hasattr(checks, "_ea_section"), "the ea_list section parser")
+        self.assertEqual(checks._ea_section('/x', REAL_EA_SECTION),
+                         {'security.capability': {'length': 20, 'sha256': hashlib.sha256(CAP).hexdigest()}})
+        def value(line):
+            try: return checks._ea_section('/x', ['Extended attributes:', line])['n']
+            except ConstructError as error: self.fail('refused %s %s' % (error.code, error.detail))
+        def sha(data): return {'length': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+        # One control byte and eight printable ones: 8 > 9*7/8 (7), so each of these is printed as a string.
+        escapes = [('\\%s' % letter, bytes([code]) + b'abcdefgh') for letter, code in
+                   [('a', 7), ('b', 8), ('f', 12), ('n', 10), ('t', 9), ('v', 11)]]
+        escapes += [('\\%03o' % code, bytes([code]) + b'abcdefgh') for code in (0, 13, 27, 127, 128, 255)]
+        for label, line, data in [
+                *(('escape ' + text, '  n (9) = "%sabcdefgh"' % text, data) for text, data in escapes),
+                ('the three printable escapes', '  n (8) = "\\\\\\\'\\"abcde"', b'\\\'"abcde'),
+                ('threshold: 8 bytes, 7 printable, hex', '  n (8) = 61 62 63 64 65 66 67 00 ', b'abcdefg\x00'),
+                ('threshold: 8 printable, string', '  n (8) = "abcdefgh"', b'abcdefgh'),
+                ('one printable byte, string', '  n (1) = "a"', b'a'),
+                ('one other byte, hex', '  n (1) = 00 ', b'\x00')]:
+            with self.subTest(case=label):
+                self.assertEqual(value(line), sha(data))
+        for label, line, code in [
+                ('hex without its trailing space', '  n (1) = 00', 'DEBUGFS_FORMAT'),
+                ('upper-case hex', '  n (1) = 0A ', 'DEBUGFS_FORMAT'),
+                ('hex where debugfs prints a string', '  n (3) = 61 62 63 ', 'DEBUGFS_FORMAT'),
+                ('a string where debugfs prints hex', '  n (3) = "a\\000b"', 'DEBUGFS_FORMAT'),
+                ('octal where a letter escape is due', '  n (9) = "\\007abcdefgh"', 'DEBUGFS_FORMAT'),
+                ('a letter escape for carriage return', '  n (9) = "\\rabcdefgh"', 'DEBUGFS_FORMAT'),
+                ('octal for a printable byte', '  n (8) = "\\101abcdefg"', 'DEBUGFS_FORMAT'),
+                ('octal above a byte', '  n (9) = "\\777abcdefgh"', 'DEBUGFS_FORMAT'),
+                ('an unescaped quote', '  n (9) = "a"bcdefgh"', 'DEBUGFS_FORMAT'),
+                ('an unknown escape', '  n (9) = "\\qabcdefg"', 'DEBUGFS_FORMAT'),
+                ('a value printed at length 40', '  n (40) = "%s"' % ('a' * 40), 'DEBUGFS_FORMAT'),
+                ('a value printed at length 0', '  n (0) = ""', 'DEBUGFS_FORMAT'),
+                ('a value printed for system.data', '  system.data (3) = "abc"', 'DEBUGFS_FORMAT'),
+                ('omitted at length 0', '  n (0)', 'DEBUGFS_XATTR_UNREAD'),
+                ('omitted at length 40', '  n (40)', 'DEBUGFS_XATTR_UNREAD'),
+                ('omitted for system.data', '  system.data (60)', 'DEBUGFS_XATTR_UNREAD'),
+                ('missing at length 5', '  n (5)', 'DEBUGFS_FORMAT'),
+                ('a name with a quote', '  n"x (1) = "a"', 'DEBUGFS_FORMAT'),
+                ('one space of indent', ' n (1) = "a"', 'DEBUGFS_FORMAT')]:
+            with self.subTest(case=label):
+                denied(self, code, checks._ea_section, '/x', ['Extended attributes:', line])
+        self.assertEqual(checks._ea_section('/x', []), {})   # an inode without attributes prints nothing
+        for label, lines in [('heading alone', ['Extended attributes:']), ('no heading', ['  n (1) = "a"']),
+                             ('a blank line', ['Extended attributes:', '  n (1) = "a"', '']),
+                             ('a name twice', ['Extended attributes:', '  n (1) = "a"', '  n (1) = "b"'])]:
+            with self.subTest(case=label):
+                denied(self, 'DEBUGFS_FORMAT', checks._ea_section, '/x', lines)
+
+    def test_debugfs_echo_and_banner_as_transcribed(self):
+        """S2-R92 (d), debugfs/debugfs.c:2485-2529 and :2568-2569: each command is echoed on stdout as "debugfs: " and
+        the command file's line, before its output; the banner "debugfs 1.47.0 (5-Feb-2023)" and every error go to
+        stderr, which the listing does not read. So stdout holds nothing before the first echo, and a banner line, a
+        comment echoed verbatim or an empty request in stdout refuses."""
+        cap = b'capability program'; ls_ok = LS.format(cap=len(cap)); contents = _tar(self.root, contents_tar())
+        self.listed(ls_ok.encode(), EA.encode(), contents)
+        for label, ls, ea in [('banner first', 'debugfs 1.47.0 (5-Feb-2023)\n' + ls_ok, EA),
+                              ('text before the first echo', 'warning\n' + ls_ok, EA),
+                              ('a banner in a section', ls_ok.replace('/cap/%d/\n' % len(cap),
+                                                                      '/cap/%d/\ndebugfs 1.47.0 (5-Feb-2023)\n' % len(cap)), EA),
+                              ('an empty request', ls_ok + 'debugfs: \n', EA),
+                              ('a comment echoed', ls_ok + '# ls -p "/x"\n', EA),
+                              ('banner in ea', ls_ok, 'debugfs 1.47.0 (5-Feb-2023)\n' + EA),
+                              ('unquoted path', ls_ok.replace('debugfs: ls -p "/etc"', 'debugfs: ls -p /etc'), EA)]:
+            with self.subTest(case=label):
+                denied(self, 'DEBUGFS_FORMAT', checks.debugfs_listing, ls.encode(), ea.encode(), contents)
+
+    def test_debugfs_modes_come_from_ls_never_from_rdump(self):
+        """S2-R92 (e), debugfs/dump.c:58-98, :199-247, :298: rdump copies only the nine rwx bits (no setuid, setgid or
+        sticky), gives a link no mode or owner, skips special files and copies each hard link as a file of its own.
+        So the listing's mode, owner and size come from ls -p; contents.tar gives only kinds, bytes and link targets,
+        whatever its modes and owners. A special file in contents.tar refuses (rdump never writes one)."""
+        cap = b'capability program'; ls_setuid = LS.format(cap=len(cap)).replace('/15/100755/0/0/cap/', '/15/104755/0/0/cap/')
+        sink = io.BytesIO()
+        with tarfile.open(fileobj=io.BytesIO(contents_tar()), mode='r:') as source, \
+                tarfile.open(fileobj=sink, mode='w', format=tarfile.GNU_FORMAT) as target:
+            for member in source:
+                member.mode, member.uid, member.gid = 0o700, 1000, 1000   # rdump's own modes and a non-root dump
+                target.addfile(member, source.extractfile(member) if member.isreg() else None)
+        rows = {e['path']: e for e in self.listed(ls_setuid.encode(), EA.encode(), _tar(self.root, sink.getvalue()))['entries']}
+        self.assertEqual((rows['/cap']['mode'], rows['/cap']['uid'], rows['/etc']['mode']), (0o104755, 0, 0o40755))
+        self.assertEqual(rows['/bin']['mode'], 0o120777)
+        denied(self, 'DEBUGFS_CONTENTS', checks.debugfs_listing, LS.format(cap=len(cap)).encode(), EA.encode(),
+               _tar(self.root, contents_tar(extra=[('./etc/fifo', tarfile.FIFOTYPE)])))
+
 
 
 def _tar(root, data):

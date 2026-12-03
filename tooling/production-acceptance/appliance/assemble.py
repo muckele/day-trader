@@ -1764,9 +1764,9 @@ def _special_bits(entries, records):
 
 def _base_matches_population(listing, entries):
     """Fix round 1, I1 (and m5 for everything in the image): the booted image holds exactly the population. LISTING is
-    run-a's base listing (construct_checks.debugfs_listing over step 9's raw debugfs outputs; INFERENCE formats until
-    Task 19's transcription). It must hold every population entry and /lost+found (a directory owned 0:0, with no
-    attribute and nothing in it) and nothing else, each with the entry's kind, mode (special bits included), owner, size,
+    run-a's base listing (construct_checks.debugfs_listing over step 9's raw debugfs outputs; formats transcribed by
+    Task 19, ruling S2-R92). It must hold every population entry and /lost+found (a directory owned 0:0, with no
+    attribute and nothing in it but its inode-0 entries, which the listing skips) and nothing else, each with the entry's kind, mode (special bits included), owner, size,
     extended attributes (each value's length and SHA-256) and content SHA-256 (a link's: its target's). No entry may carry
     an extended attribute but the capability marker. BASE_MISMATCH names the path: an mke2fs that dropped the setuid bit
     or the capability attribute is refused, so the two privilege probes cannot pass vacuously."""
