@@ -52,7 +52,11 @@ setup() {
   PY_PREFIX=/opt/acceptance/runtime/python
   PY_ROOT=$WORK/python-root
   E2FSPROGS_VERSION=1.47.0
-  PY_CONFIGURE_FLAGS='--without-ensurepip --disable-test-modules'
+  # S2-R91: --without-static-libpython (run 4's configure log line 59, "checking for --with-static-libpython... yes",
+  # shows the option in 3.12.2): the static library is neither built nor installed (Task 19 run 4's full image).
+  PY_CONFIGURE_FLAGS='--without-ensurepip --disable-test-modules --without-static-libpython'
+  # S2-R89: the packages build_python removes from lib/python3.12 after make install, path-exact (the one list).
+  PY_TRIM_PACKAGES='idlelib tkinter lib2to3 turtledemo ensurepip'
   # S2-R88: CPython's optional modules pinned off (configure's py_cv_module_<name>=n/a), the one committed list. Each
   # would otherwise be built from whatever -dev package the runner has preinstalled and link a library Ubuntu Base may
   # lack (Task 19 run 3: _sqlite3 and libsqlite3). build_python refuses unless configure reports each n/a.
@@ -225,6 +229,25 @@ build_python() {
   make -C "$WORK/python-src/Python-3.12.2" -j"$(nproc)" > "$OUT/logs/python-build.log" 2>&1
   SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH make -C "$WORK/python-src/Python-3.12.2" install DESTDIR="$PY_ROOT" \
     > "$OUT/logs/python-install.log" 2>&1
+  # S2-R89/S2-R91: the trim, so the population fits the fixed 1 GiB image (Task 19 run 4). No static library may be
+  # installed (PYTHON_STATIC_LIBRARY). The test suite is never installed (--disable-test-modules; run 4's configure log
+  # line 676, "checking for --disable-test-modules... no") and must be absent. Each of PY_TRIM_PACKAGES must be a
+  # directory and is removed; every optimized .pyc (opt-1, opt-2) is removed, and a pattern matching nothing refuses
+  # (PYTHON_TRIM). Then the debug information of the program and of every lib-dynload module is stripped, before
+  # python3 is copied from python3.12. Every .pyc left is still checked (check_pyc_flags 3).
+  local lib="$PY_ROOT$PY_PREFIX/lib/python3.12" item found
+  found=$(find "$PY_ROOT$PY_PREFIX" -name 'libpython*.a' -print)
+  [ -z "$found" ] || refuse "PYTHON_STATIC_LIBRARY $found"
+  [ ! -e "$lib/test" ] || refuse 'PYTHON_TRIM test is present'
+  for item in $PY_TRIM_PACKAGES; do
+    [ -d "$lib/$item" ] && [ ! -L "$lib/$item" ] || refuse "PYTHON_TRIM $item"
+    rm -r "$lib/$item"
+  done
+  for item in opt-1 opt-2; do
+    [ -n "$(find "$PY_ROOT$PY_PREFIX" -name "*.$item.pyc" -print -quit)" ] || refuse "PYTHON_TRIM *.$item.pyc"
+    find "$PY_ROOT$PY_PREFIX" -name "*.$item.pyc" -type f -delete
+  done
+  strip --strip-debug "$PY_ROOT$PY_PREFIX/bin/python3.12" "$lib"/lib-dynload/*.so
   # bin/python3 is installed as a link to python3.12; the fixed member and installed path bin/python3 must be a regular
   # file (EXECUTABLE_MAPPING, the read-back), so the link is replaced by a copy of the program.
   [ -L "$PY_ROOT$PY_PREFIX/bin/python3" ] && [ -f "$PY_ROOT$PY_PREFIX/bin/python3.12" ] || refuse 'python3 layout'
@@ -367,8 +390,28 @@ populate() {
 
 # Step 8: the base image, from the fixed mke2fs argv (construct), with the population manifest and its record. The
 # exact mke2fs binary construct ran is kept as OUT/tools/mke2fs (ruling S2-R82 N2): finalize pins the manifest's tool by
-# its bytes, which must be construct.json's toolSHA256 in both runs.
+# its bytes, which must be construct.json's toolSHA256 in both runs. Before mke2fs, logs/population-sizes.txt gives each
+# part's size (rulings S2-R89, S2-R91), so an image the population does not fit is quantified; logs/ reaches the Mac on
+# failure.
+part_size() {
+  # One line of logs/population-sizes.txt: NAME, then du -s over the rest (one path, with any --exclude), in
+  # apparent bytes and in allocated bytes.
+  local name=$1; shift
+  printf '%s\t%s\t%s\n' "$name" "$(du -s -B1 --apparent-size "$@" | cut -f1)" "$(du -s -B1 "$@" | cut -f1)"
+}
+
 construct_image() {
+  local acc=$POP/opt/acceptance
+  {
+    printf 'part\tapparentBytes\tallocatedBytes\n'
+    part_size base --exclude="$acc" "$POP"
+    part_size node "$acc/runtime/node"
+    part_size chromium "$acc/runtime/chromium"
+    part_size python "$acc/runtime/python"
+    part_size playwright "$acc/node_modules"
+    part_size guest --exclude="$acc/runtime" --exclude="$acc/node_modules" "$acc"
+    part_size total "$POP"
+  } > "$OUT/logs/population-sizes.txt"
   local tool
   tool=$(command -v mke2fs)
   assemble construct --population "$POP" --base "$OUT/base" --epoch "$SOURCE_DATE_EPOCH" \

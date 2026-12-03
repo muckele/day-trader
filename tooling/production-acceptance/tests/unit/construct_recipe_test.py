@@ -1064,6 +1064,44 @@ OBSERVED_RUN3_MODULE_LINES = (
     'checking for stdlib extension module zlib... yes\n'
     'checking for stdlib extension module _bz2... missing\n'
     'checking for stdlib extension module _lzma... missing\n')
+# Rulings S2-R89 and S2-R91 (Task 19 run 4: mke2fs could not allocate a block in the fixed 1 GiB image). CPython's install
+# is trimmed after make install: the static library is never built (--without-static-libpython; run 4's configure log
+# line 59 "checking for --with-static-libpython... yes" shows the option in 3.12.2) and none may be installed; the
+# test suite is never installed (--disable-test-modules; line 676 "checking for --disable-test-modules... no") and must
+# be absent; five unused packages and the optimized .pyc files are removed; then the debug information is stripped.
+PY_CONFIGURE_FLAGS = '--without-ensurepip --disable-test-modules --without-static-libpython'
+PY_TRIM_PACKAGES = ['idlelib', 'tkinter', 'lib2to3', 'turtledemo', 'ensurepip']
+PY_STATIC_GUARD = ('  found=$(find "$PY_ROOT$PY_PREFIX" -name \'libpython*.a\' -print)\n'
+                   '  [ -z "$found" ] || refuse "PYTHON_STATIC_LIBRARY $found"\n')
+PY_TRIM_BLOCK = ('  [ ! -e "$lib/test" ] || refuse \'PYTHON_TRIM test is present\'\n'
+                 '  for item in $PY_TRIM_PACKAGES; do\n'
+                 '    [ -d "$lib/$item" ] && [ ! -L "$lib/$item" ] || refuse "PYTHON_TRIM $item"\n'
+                 '    rm -r "$lib/$item"\n'
+                 '  done\n'
+                 '  for item in opt-1 opt-2; do\n'
+                 '    [ -n "$(find "$PY_ROOT$PY_PREFIX" -name "*.$item.pyc" -print -quit)" ] || refuse "PYTHON_TRIM *.$item.pyc"\n'
+                 '    find "$PY_ROOT$PY_PREFIX" -name "*.$item.pyc" -type f -delete\n'
+                 '  done\n')
+PY_STRIP = '  strip --strip-debug "$PY_ROOT$PY_PREFIX/bin/python3.12" "$lib"/lib-dynload/*.so\n'
+# Rulings S2-R89 and S2-R91: the population's size per part, before mke2fs (construct_image, before assemble construct).
+SIZE_PARTS = ['base', 'node', 'chromium', 'python', 'playwright', 'guest', 'total']
+SIZE_REPORT = ('  local acc=$POP/opt/acceptance\n'
+               '  {\n'
+               "    printf 'part\\tapparentBytes\\tallocatedBytes\\n'\n"
+               '    part_size base --exclude="$acc" "$POP"\n'
+               '    part_size node "$acc/runtime/node"\n'
+               '    part_size chromium "$acc/runtime/chromium"\n'
+               '    part_size python "$acc/runtime/python"\n'
+               '    part_size playwright "$acc/node_modules"\n'
+               '    part_size guest --exclude="$acc/runtime" --exclude="$acc/node_modules" "$acc"\n'
+               '    part_size total "$POP"\n'
+               '  } > "$OUT/logs/population-sizes.txt"\n')
+PART_SIZE = ('part_size() {\n'
+             '  # One line of logs/population-sizes.txt: NAME, then du -s over the rest (one path, with any --exclude), in\n'
+             '  # apparent bytes and in allocated bytes.\n'
+             '  local name=$1; shift\n'
+             '  printf \'%s\\t%s\\t%s\\n\' "$name" "$(du -s -B1 --apparent-size "$@" | cut -f1)" "$(du -s -B1 "$@" | cut -f1)"\n'
+             '}\n')
 # Ruling S2-R81 I3: the only ${{ }} expressions the workflow may hold.
 ALLOWED_EXPRESSIONS = {'matrix.replica', 'github.sha', 'github.workspace', 'env.CONSTRUCT_ROOT', 'success()', 'failure()'}
 STEP_NAMES = ['build_kernel', 'make_initramfs', 'build_python', 'build_samples', 'normalize_base', 'populate',
@@ -1625,6 +1663,82 @@ class RecipeTextTests(unittest.TestCase):
                 self.assertEqual(uses[0], assignment, name + ' is read before setup() assigns it')
                 value = body[assignment + len(name) + 1:body.index('\n', assignment)]
                 self.assertNotRegex(value, r'(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])' % name)
+
+    # --- Task 18b fix round 5 (rulings S2-R89, S2-R91; Task 19 run 4: the population does not fit the 1 GiB image) ----
+    def _after_install(self):
+        body = function('build_python')
+        install = 'SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH make -C "$WORK/python-src/Python-3.12.2" install DESTDIR="$PY_ROOT"'
+        self.assertIn(install, body)
+        return body, install
+
+    def test_python_static_library_is_not_built_and_none_is_installed(self):
+        """S2-R91 (N2): configure gets --without-static-libpython (with the two earlier flags, in setup's one
+        PY_CONFIGURE_FLAGS, so the facts' python-configure line records it), and after make install a guard refuses
+        PYTHON_STATIC_LIBRARY if any libpython*.a is anywhere under the install prefix."""
+        self.assertIn("  PY_CONFIGURE_FLAGS='%s'\n" % PY_CONFIGURE_FLAGS, function('setup'))
+        self.assertEqual(PY_CONFIGURE_FLAGS.split(), ['--without-ensurepip', '--disable-test-modules', '--without-static-libpython'])
+        body, install = self._after_install()
+        self.assertIn(PY_CONFIGURE_BLOCK, body)   # the flags reach configure and the facts unchanged in form
+        self.assertIn(PY_STATIC_GUARD, body)
+        self.assertBefore(body, install, PY_STATIC_GUARD)
+        self.assertBefore(body, PY_STATIC_GUARD, PY_TRIM_BLOCK)
+
+    def test_python_install_is_trimmed_path_exact(self):
+        """S2-R89 and S2-R91 (N1): one committed list, PY_TRIM_PACKAGES in setup: each of the five must be a directory
+        (not a link) under lib/python3.12, else PYTHON_TRIM <name>, and is removed. lib/python3.12/test must be absent.
+        Every *.opt-1.pyc and *.opt-2.pyc under the prefix is removed; a pattern that matches nothing refuses. It runs
+        after make install, then the strip, then the python3 copy, then the unchanged checked-hash check of every .pyc
+        left and the ldd transcripts."""
+        self.assertIn("  PY_TRIM_PACKAGES='%s'\n" % ' '.join(PY_TRIM_PACKAGES), function('setup'))
+        self.assertEqual(len(re.findall(r'^\s*PY_TRIM_PACKAGES=', code(BUILD_SH), re.M)), 1)
+        body, install = self._after_install()
+        self.assertIn('  local lib="$PY_ROOT$PY_PREFIX/lib/python3.12" item found\n', body)
+        self.assertIn(PY_TRIM_BLOCK, body)
+        self.assertBefore(body, install, PY_TRIM_BLOCK)
+        self.assertBefore(body, PY_TRIM_BLOCK, PY_STRIP)
+        self.assertBefore(body, PY_STRIP, 'cp -p "$PY_ROOT$PY_PREFIX/bin/python3.12" "$PY_ROOT$PY_PREFIX/bin/python3"')
+        self.assertBefore(body, 'cp -p "$PY_ROOT$PY_PREFIX/bin/python3.12"', '  check_pyc_flags 3\n')
+        self.assertBefore(body, '  check_pyc_flags 3\n', 'ldd "$PY_ROOT$PY_PREFIX/bin/python3" > "$WORK/ldd/python3"')
+        self.assertEqual(body.count('rm -r '), 1)
+
+    def test_python_debug_information_is_stripped_before_the_copy(self):
+        """S2-R89: strip --strip-debug, exactly once, on the python3.12 program and every lib-dynload module, after the
+        trim and before python3 is copied from python3.12 (so both are stripped) and before the ldd transcripts."""
+        body, install = self._after_install()
+        self.assertIn(PY_STRIP, body)
+        self.assertEqual(len(re.findall(r'^\s*strip\s', code(BUILD_SH), re.M)), 1)
+        self.assertBefore(body, PY_STRIP, 'cp -p "$PY_ROOT$PY_PREFIX/bin/python3.12" "$PY_ROOT$PY_PREFIX/bin/python3"')
+        self.assertBefore(body, PY_STRIP, 'for module in "$PY_ROOT$PY_PREFIX"/lib/python3.12/lib-dynload/*.so; do')
+
+    def test_population_sizes_are_reported_before_mke2fs(self):
+        """S2-R89 and S2-R91: construct_image writes logs/population-sizes.txt before assemble construct (mke2fs), so
+        a full image is quantified and logs/ reaches the Mac on failure: for each part (base outside opt/acceptance,
+        node, chromium, python, playwright, guest as the rest of opt/acceptance, and the total), du -s's apparent bytes
+        and allocated bytes."""
+        self.assertIn('\n' + PART_SIZE, BUILD_SH)
+        body = function('construct_image')
+        self.assertIn(SIZE_REPORT, body)
+        self.assertBefore(body, SIZE_REPORT, 'assemble construct --population "$POP"')
+        self.assertEqual(re.findall(r'^    part_size (\w+)', SIZE_REPORT, re.M), SIZE_PARTS)
+        self.assertBefore('\n'.join(main_commands()), 'step populate', 'step construct_image')
+
+    def test_guest_imports_none_of_the_trimmed_packages(self):
+        """S2-R89: the guest's imports stay satisfied. No installed Python file of the payload (every guest/*.py and
+        the two probe modules, as populate installs them) imports a removed package or the absent test suite, at any
+        depth of the file (an import inside a function counts)."""
+        import ast
+        files = sorted({path for installed, path in payload().items() if str(path).endswith('.py')})
+        self.assertTrue(any(str(path).endswith('guest/init.py') for path in files))
+        self.assertTrue(any(str(path).endswith('tests/guest/confinement_probe.py') for path in files))
+        removed = set(PY_TRIM_PACKAGES) | {'test'}
+        for path in files:
+            imported = set()
+            for node in ast.walk(ast.parse(Path(path).read_text())):
+                if isinstance(node, ast.Import): imported |= {alias.name.split('.')[0] for alias in node.names}
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    imported.add(node.module.split('.')[0])
+            with self.subTest(file=str(path)):
+                self.assertEqual(imported & removed, set())
 
     # --- Task 18b fix round 4 (ruling S2-R88, owner: "Approve option (a) and run 4") ----------------------------------
     def test_python_optional_modules_are_pinned_off_in_configure(self):
