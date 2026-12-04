@@ -1,12 +1,14 @@
 """Offline contract tests: literal wire oracles; no native socket is opened."""
 import dataclasses
 import copy
+import enum
 import errno
 import hashlib
 import hmac
 import importlib.util
 import json
 import pathlib
+import selectors
 import socket
 import sys
 import threading
@@ -46,6 +48,42 @@ def proof(sequence=1, nonce=NONCE, run_id='1' * 32, key=VSOCK_KEY):
     """Independent C4 oracle: HMAC-SHA256(k_vsock, domain || nonce || runId || sequence (8-byte BE))."""
     message = b'acceptance:vsock-stream:v1\0' + nonce + run_id.encode('ascii') + sequence.to_bytes(8, 'big')
     return hmac.new(key, message, hashlib.sha256).digest()
+
+
+# --- Task 22d (S2-R99): the native socket constants as the real stdlib types them ---------------------------------------
+# CPython 3.12's socket.py (lines 76-89) replaces _socket's integer AF_*, SOCK_* and MSG_* constants with members of its
+# own IntEnum/IntFlag classes AddressFamily, SocketKind and MsgFlag; SOL_SOCKET, SO_ERROR and SHUT_WR stay plain int, and
+# selectors.EVENT_READ/EVENT_WRITE are plain int. Boot 4's PROXY child refused the real module on exactly this, so every
+# native socket double here carries these types, built the way socket.py builds them. The numbers are Linux's, used as
+# test values only.
+NATIVE_SOCKET_INTEGERS = dict(AF_INET=2, AF_VSOCK=40, SOCK_STREAM=1, SOCK_NONBLOCK=2048, SOCK_CLOEXEC=524288,
+                              SOL_SOCKET=1, SO_ERROR=4, SHUT_WR=1, MSG_CTRUNC=8)
+SOCKET_FAMILIES = ('AddressFamily', 'SocketKind', 'MsgFlag')
+# The ruling's table, an independent oracle: each constant's family class, or None where only exactly int is admitted.
+NATIVE_SOCKET_FAMILY = dict(AF_INET='AddressFamily', AF_VSOCK='AddressFamily', SOCK_STREAM='SocketKind',
+                            SOCK_NONBLOCK='SocketKind', SOCK_CLOEXEC='SocketKind', SOL_SOCKET=None, SO_ERROR=None,
+                            SHUT_WR=None, MSG_CTRUNC='MsgFlag')
+
+
+def replica_socket_constants(integers=NATIVE_SOCKET_INTEGERS):
+    """The nine constants and three family classes a stdlib socket module has over INTEGERS: _socket's plain ints, then
+    socket.py's own IntEnum._convert_ and IntFlag._convert_ calls, with its filters, on a scratch module."""
+    name = 'acceptance_proxy_test_socket_replica'
+    module = types.ModuleType(name)
+    vars(module).update(integers)
+    sys.modules[name] = module
+    try:
+        enum.IntEnum._convert_('AddressFamily', name, lambda C: C.isupper() and C.startswith('AF_'))
+        enum.IntEnum._convert_('SocketKind', name, lambda C: C.isupper() and C.startswith('SOCK_'))
+        enum.IntFlag._convert_('MsgFlag', name, lambda C: C.isupper() and C.startswith('MSG_'))
+    finally:
+        del sys.modules[name]
+    return {key: vars(module)[key] for key in (*integers, *SOCKET_FAMILIES)}
+
+
+SOCKET_CONSTANTS = replica_socket_constants()
+# Class doubles of the socket module inherit these; namespace doubles spread SOCKET_CONSTANTS.
+SocketConstants = type('SocketConstants', (), dict(SOCKET_CONSTANTS))
 
 
 class Clock:
@@ -1431,9 +1469,7 @@ class ProxyTests(unittest.TestCase):
                 return data, [], 0, None
             def shutdown(self, how): pass
             def close(self): self.closes += 1
-        class SocketModule:
-            AF_VSOCK = 40; SOCK_STREAM = 1; SOCK_NONBLOCK = 2048; SOCK_CLOEXEC = 524288
-            SOL_SOCKET = 1; SO_ERROR = 4; SHUT_WR = 1
+        class SocketModule(SocketConstants):
             @staticmethod
             def CMSG_SPACE(size): return size + 16
             def socket(self, *args): return Endpoint(*args)
@@ -1526,9 +1562,7 @@ class ProxyTests(unittest.TestCase):
                 count=min(5, len(data)); content=bytes(data[:count])
                 self.writes.append((fd, content)); self.output.extend(content); return count
             def close(self, fd): self.closes.append(fd)
-        class FakeSocketModule:
-            AF_INET=2; AF_VSOCK=40; SOCK_STREAM=1; SOCK_NONBLOCK=2048; SOCK_CLOEXEC=524288
-            SOL_SOCKET=1; SO_ERROR=4; SHUT_WR=1; MSG_CTRUNC=8
+        class FakeSocketModule(SocketConstants):
             @staticmethod
             def CMSG_SPACE(size): return size + 16
             def socket(self, *args): raise AssertionError('native socket must remain inert')
@@ -1677,9 +1711,7 @@ class ProxyTests(unittest.TestCase):
             def connect_ex(self,address): self.calls.append(('connect_ex',address)); return 0
             def getsockopt(self,*args): return self.error
             def close(self): self.closes += 1
-        class SocketModule:
-            AF_INET=2; AF_VSOCK=40; SOCK_STREAM=1; SOCK_NONBLOCK=2048; SOCK_CLOEXEC=524288
-            SOL_SOCKET=1; SO_ERROR=4; SHUT_WR=1; MSG_CTRUNC=8
+        class SocketModule(SocketConstants):
             def __init__(self): self.created=[]
             @staticmethod
             def CMSG_SPACE(size): return size + 16
@@ -1767,9 +1799,7 @@ class ProxyTests(unittest.TestCase):
             def getsockopt(self, level, option): return 0
             def send(self, data): return len(data)
             def close(self): self.closes += 1
-        class SocketModule:
-            AF_VSOCK=40; SOCK_STREAM=1; SOCK_NONBLOCK=2048; SOCK_CLOEXEC=524288
-            SOL_SOCKET=1; SO_ERROR=4
+        class SocketModule(SocketConstants):
             def __init__(self): self.endpoint=Endpoint()
             def socket(self, *args): return self.endpoint
         class Selectors:
@@ -1839,8 +1869,7 @@ class ProxyTests(unittest.TestCase):
             def close(self):
                 self.attempts += 1
                 if self.permanent or self.attempts <= self.failures: raise OSError('close')
-        class SocketModule:
-            AF_INET=2; SOCK_STREAM=1; SOCK_NONBLOCK=2048; SOCK_CLOEXEC=524288
+        class SocketModule(SocketConstants):
             def __init__(self, endpoint): self.endpoint=endpoint
             def socket(self, *args): return self.endpoint
         class Closing:
@@ -2028,9 +2057,7 @@ class CompositionHarness:
             def register(self, fd, event): pass
             def select(self, timeout): return [(types.SimpleNamespace(fd=4),2)]
             def close(self): pass
-        self.socket = types.SimpleNamespace(AF_INET=2, AF_VSOCK=40, SOCK_STREAM=1,
-            SOCK_NONBLOCK=2048, SOCK_CLOEXEC=524288, SOL_SOCKET=1, SO_ERROR=4,
-            SHUT_WR=1, MSG_CTRUNC=8, CMSG_SPACE=lambda size: size+16,
+        self.socket = types.SimpleNamespace(**SOCKET_CONSTANTS, CMSG_SPACE=lambda size: size+16,
             socket=lambda family, kind, protocol: Endpoint(family))
         self.selector_module = types.SimpleNamespace(DefaultSelector=Selector,
             SelectSelector=SelectWriter, EVENT_READ=1, EVENT_WRITE=2)
@@ -2235,6 +2262,20 @@ def broken(case):
     return apply
 
 
+# Task 22d (S2-R99, part B): the PROXY child's exit code for each refusal before WAITING, an independent oracle of the
+# ruling's table. 1 stays CPython's own (an uncaught exception or a startup failure); the codes after WAITING (0 for a
+# complete run, else 1) are unchanged.
+START_EXIT = dict(argv=64, bindings_refused=69, bindings_raised=70, STATUS=80, CHANNEL=81, LINKS=82, PROGRAM=83,
+                  LISTING=84, audit_raised=85, entry_bindings=86, admitted_bindings=87, waiting_write=88)
+# The audit step at which each broken() case refuses: the status facts; FD3/FD4 fdinfo flags and fstat identities; the
+# FD0-4 links (with the distinct-identity check that shares their condition); the program read; the P43 listing.
+PROVENANCE_CASE_STEPS = {
+    'uid 10001': 'STATUS', 'gid 10001': 'STATUS', 'groups': 'STATUS', 'CapInh': 'STATUS', 'CapPrm': 'STATUS',
+    'CapEff': 'STATUS', 'CapBnd': 'STATUS', 'CapAmb': 'STATUS', 'NoNewPrivs 0': 'STATUS', 'Seccomp 0': 'STATUS',
+    'Seccomp_filters 2': 'STATUS', 'extra fd 5': 'LISTING', 'fd1 not /dev/null': 'LINKS', 'fd3 write-only': 'CHANNEL',
+    'fd4 read-only': 'CHANNEL', 'fd3 is fd4': 'LINKS', 'program unreadable': 'PROGRAM'}
+
+
 class NativeChild(CompositionHarness):
     """Task 12b (R-12b-10): the native PROXY child. CompositionHarness's inert OS plus this child's own /proc/self
     table (status text, the fd listing, the FD0-4 links and fdinfo) and its program file bytes. run() calls
@@ -2409,10 +2450,13 @@ class NativeProxyChildTests(unittest.TestCase):
                      'Seccomp_filters 2', 'extra fd 5', 'fd1 not /dev/null', 'fd3 write-only', 'fd4 read-only',
                      'fd3 is fd4', 'program unreadable'):
             with self.subTest(case=case):
+                # Task 22d (S2-R99): the refused step's own code (it was 1), still having written and read nothing.
+                step = PROVENANCE_CASE_STEPS[case]
                 h = NativeChild(self, proc=broken(case)).run()
-                self.assertEqual((h.exit, bytes(h.output)), (1, b'')); self.assertNotIn(('read', 3), h.log)
-                self.assertRaisesRegex(proxy.ProxyError, '^PROVENANCE_DENIED$', proxy.audit_inherited_provenance,
-                                       NativeChild(self, proc=broken(case)).os)
+                self.assertEqual((h.exit, bytes(h.output)), (START_EXIT[step], b'')); self.assertNotIn(('read', 3), h.log)
+                with self.assertRaisesRegex(proxy.ProxyError, '^PROVENANCE_DENIED$') as refused:
+                    proxy.audit_inherited_provenance(NativeChild(self, proc=broken(case)).os)
+                self.assertEqual(getattr(refused.exception, 'step', None), step)
 
     def test_adoption_requires_this_process_sealed_provenance(self):
         h = NativeChild(self)
@@ -3228,5 +3272,253 @@ class ProxyCompositionTests(unittest.TestCase):
                          (0, 'COMPLETE', 'PROVEN'))
         self.assertIs(h.budget.started, True, 'the terminal STOP starts it, once')
         self.assertTrue(all(e.closes == 1 for e in h.endpoints))
+
+
+# --- Task 22d (S2-R99): the native bindings take the real stdlib's constant types; each start refusal has its code -----
+def _inert(*_):
+    raise AssertionError('qualification calls no effect')
+
+
+def socket_double(**values):
+    """A stdlib socket module double for qualify_native_bindings: its two callables, then VALUES."""
+    return types.SimpleNamespace(socket=_inert, CMSG_SPACE=_inert, **values)
+
+
+def qualified(socket_module, selectors_module=None):
+    """qualify_native_bindings over inert os, time and runner (and selectors, unless given), as the pinned Linux AArch64
+    worker: the NativeBindings, or the refusal's code."""
+    os_module = types.SimpleNamespace(read=_inert, write=_inert, close=_inert)
+    time_module = types.SimpleNamespace(time=_inert, monotonic=_inert, sleep=_inert)
+    if selectors_module is None:
+        selectors_module = types.SimpleNamespace(DefaultSelector=_inert, EVENT_READ=1, EVENT_WRITE=2)
+    try:
+        return proxy.qualify_native_bindings(os_module, socket_module, selectors_module, time_module,
+                                             platform_name='linux', machine='aarch64', runner=_inert)
+    except proxy.ProxyError as error:
+        return str(error)
+
+
+# A member of each family class in the replica, for the wrong-family cases.
+FAMILY_MEMBER = {'AddressFamily': 'AF_INET', 'SocketKind': 'SOCK_STREAM', 'MsgFlag': 'MSG_CTRUNC'}
+
+
+class NativeBindingTypesTests(unittest.TestCase):
+    """Task 22d (S2-R99, part A): qualify_native_bindings admits each of the nine socket constants only as exactly int,
+    or as exactly its family's class, read from the same socket module and itself an IntEnum or IntFlag subclass
+    (AF_* AddressFamily, SOCK_* SocketKind, MSG_CTRUNC MsgFlag; SOL_SOCKET, SO_ERROR and SHUT_WR exactly int only), and
+    EVENT_READ and EVENT_WRITE only as exactly int. Boot 4: the real module's AF_INET is an AddressFamily member."""
+
+    def assertAccepted(self, module, selectors_module=None, note=''):
+        result = qualified(module, selectors_module)
+        if type(result) is not proxy.NativeBindings:
+            self.fail('refused with %s: %s' % (result, note))
+        self.assertIs(result.socket, module)
+
+    def test_the_replica_has_the_stdlib_types(self):
+        for name, family in NATIVE_SOCKET_FAMILY.items():
+            with self.subTest(constant=name):
+                self.assertIs(type(SOCKET_CONSTANTS[name]), int if family is None else SOCKET_CONSTANTS[family])
+                self.assertEqual(SOCKET_CONSTANTS[name], NATIVE_SOCKET_INTEGERS[name])
+        bases = {'AddressFamily': enum.IntEnum, 'SocketKind': enum.IntEnum, 'MsgFlag': enum.IntFlag}
+        for family, base in bases.items():
+            with self.subTest(family=family):
+                self.assertTrue(issubclass(SOCKET_CONSTANTS[family], base))
+                # The host's own socket module (CPython 3.12.2, the shipped socket.py) builds the same class kinds.
+                self.assertTrue(issubclass(getattr(socket, family), base))
+        self.assertEqual((type(selectors.EVENT_READ), type(selectors.EVENT_WRITE)), (int, int))
+
+    def test_accepts_enum_typed_and_plain_int_constants(self):
+        """RED at a3e7081: the enum-typed module, which has the real stdlib's types, was refused."""
+        for case, values in [('enum-typed, as socket.py builds them', SOCKET_CONSTANTS),
+                             ('plain ints, no family classes', NATIVE_SOCKET_INTEGERS),
+                             ('plain ints beside the family classes', {**SOCKET_CONSTANTS, **NATIVE_SOCKET_INTEGERS})]:
+            with self.subTest(case=case):
+                self.assertAccepted(socket_double(**values), note=case)
+        for name, family in NATIVE_SOCKET_FAMILY.items():
+            if family is not None:
+                with self.subTest(only_enum=name):
+                    values = {**SOCKET_CONSTANTS, **NATIVE_SOCKET_INTEGERS, name: SOCKET_CONSTANTS[name]}
+                    self.assertAccepted(socket_double(**values), note=name)
+
+    def test_accepts_the_hosts_real_socket_constants(self):
+        """The per-constant check over the host's real socket module (CPython 3.12.2; its socket.py is byte-identical to
+        the shipped one) for the six constants darwin has, with the real family classes; AF_VSOCK, SOCK_NONBLOCK and
+        SOCK_CLOEXEC are Linux-only and stay replica ints here. The real selectors module gives EVENT_READ and
+        EVENT_WRITE. RED at a3e7081, which refused the real AF_INET, SOCK_STREAM and MSG_CTRUNC."""
+        darwin = ('AF_INET', 'SOCK_STREAM', 'MSG_CTRUNC', 'SOL_SOCKET', 'SO_ERROR', 'SHUT_WR')
+        classes = {family: getattr(socket, family) for family in SOCKET_FAMILIES}
+        real = {name: getattr(socket, name) for name in darwin}
+        for name in darwin:
+            with self.subTest(constant=name):
+                family = NATIVE_SOCKET_FAMILY[name]
+                self.assertIs(type(real[name]), int if family is None else classes[family])
+                self.assertAccepted(socket_double(**{**NATIVE_SOCKET_INTEGERS, **classes, name: real[name]}),
+                                    selectors, note='the real ' + name)
+        self.assertAccepted(socket_double(**{**NATIVE_SOCKET_INTEGERS, **classes, **real}), selectors, note='all six')
+
+    def refusals(self, name):
+        """(case, values) pairs for NAME: the replica module with NAME, and for some cases a family class, replaced."""
+        value, family = NATIVE_SOCKET_INTEGERS[name], NATIVE_SOCKET_FAMILY[name]
+        own = family or 'AddressFamily'  # the class name a case may replace: NAME's family, or any for an int-only name
+        base = enum.IntFlag if own == 'MsgFlag' else enum.IntEnum
+        class Int(int): pass
+        class Base(base): pass  # an IntEnum/IntFlag subclass with no members, so it can be subclassed
+        derived = Base(own, {name: value})
+        lookalike = type(own, (int,), {})
+        int_valued = enum.Enum(own, {name: value}, type=int)  # an int Enum, neither IntEnum nor IntFlag
+        cases = [('absent', None), ('None', {name: None}), ('bool True', {name: True}), ('bool False', {name: False}),
+                 ('int subclass', {name: Int(value)}), ('float', {name: float(value)}),
+                 ('non-enum lookalike class', {own: lookalike, name: lookalike(value)}),
+                 ('int Enum, not IntEnum or IntFlag', {own: int_valued, name: int_valued[name]}),
+                 ('member of a subclass of the family class', {own: Base, name: derived[name]}),
+                 ('family class absent', {own: None, name: SOCKET_CONSTANTS[FAMILY_MEMBER[own]]}),
+                 ('family attribute not a class', {own: SOCKET_CONSTANTS[FAMILY_MEMBER[own]],
+                                                   name: SOCKET_CONSTANTS[FAMILY_MEMBER[own]]})]
+        for other in SOCKET_FAMILIES:
+            if other == family:
+                continue
+            cases.append(('member of another family: ' + other, {name: SOCKET_CONSTANTS[FAMILY_MEMBER[other]]}))
+            wrong = (enum.IntFlag if other == 'MsgFlag' else enum.IntEnum)(other, {name: value})
+            cases.append(('the right name in the wrong family: ' + other, {other: wrong, name: wrong[name]}))
+        return cases
+
+    def test_refuses_every_other_constant_type(self):
+        for name in NATIVE_SOCKET_FAMILY:
+            for case, change in self.refusals(name):
+                with self.subTest(constant=name, case=case):
+                    values = dict(SOCKET_CONSTANTS)
+                    if change is None:
+                        del values[name]
+                    else:
+                        values.update(change)
+                    self.assertEqual(qualified(socket_double(**values)), 'NATIVE_DENIED')
+
+    def test_selector_events_stay_exactly_int(self):
+        class Int(int): pass
+        flags = enum.IntFlag('EventFlag', {'EVENT_READ': 1, 'EVENT_WRITE': 2})
+        self.assertAccepted(socket_double(**SOCKET_CONSTANTS), selectors, note='the real selectors module')
+        for name, value in (('EVENT_READ', 1), ('EVENT_WRITE', 2)):
+            for case, changed in (('absent', None), ('None', None), ('bool', True), ('int subclass', Int(value)),
+                                  ('IntFlag member', flags[name])):
+                with self.subTest(event=name, case=case):
+                    events = dict(EVENT_READ=1, EVENT_WRITE=2)
+                    if case == 'absent':
+                        del events[name]
+                    else:
+                        events[name] = changed
+                    module = types.SimpleNamespace(DefaultSelector=_inert, **events)
+                    self.assertEqual(qualified(socket_double(**SOCKET_CONSTANTS), module), 'NATIVE_DENIED')
+
+
+def stepped(code, step):
+    """A ProxyError CODE carrying STEP as the audit's refusal does."""
+    error = proxy.ProxyError(code)
+    error.step = step
+    return error
+
+
+class ProxyStartExitCodeTests(unittest.TestCase):
+    """Task 22d (S2-R99, part B): each PROXY refusal before WAITING exits with its own code, having written nothing to
+    FD4 and read nothing from FD3. The codes carry no data. Only MEASURE reads them (the helper's exit pipe exists only
+    under a measuring port); GATE's verdict for a role that ends before WAITING is unchanged."""
+
+    def test_the_codes_are_distinct_and_clear_of_every_other_meaning(self):
+        codes = list(START_EXIT.values())
+        self.assertEqual(len(set(codes)), len(codes))
+        # Never 0 or 1 (the codes after WAITING; 1 is also CPython's own), 2 or 120 (CPython's usage and flush
+        # failures), 25 (the helper's) or 78 (the probe family's).
+        self.assertEqual(set(codes) & {0, 1, 2, 25, 78, 120}, set())
+        self.assertTrue(all(type(code) is int and 2 < code < 126 for code in codes))
+
+    def test_main_maps_the_bindings_refusal_and_every_other_bindings_failure(self):
+        def started():
+            # main returns a code for every failure of the selection; an escaping exception would be CPython's 1.
+            try:
+                return proxy.main(('--inherited',))
+            except Exception as error:
+                return 'raised ' + type(error).__name__
+        self.assertEqual((proxy.main(()), proxy.main(('--inherited', 'x'))), (START_EXIT['argv'],) * 2)
+        for raised, code in [(proxy.ProxyError('NATIVE_DENIED'), 'bindings_refused'),
+                             (proxy.ProxyError('INVALID_CONFIG'), 'bindings_raised'),
+                             (ImportError('platform'), 'bindings_raised'), (RuntimeError('raised'), 'bindings_raised'),
+                             (TypeError('raised'), 'bindings_raised')]:
+            with self.subTest(raised=repr(raised)), patch.object(proxy, '_system_bindings', side_effect=raised):
+                self.assertEqual(started(), START_EXIT[code])
+        # main passes the native entry's own codes through: a refused audit step, with nothing written.
+        h = NativeChild(self, proc=broken('Seccomp 0'))
+        bindings = proxy.qualify_native_bindings(h.os, h.socket, h.selector_module, h.time,
+                                                 platform_name='linux', machine='aarch64')
+        with patch.object(proxy, '_system_bindings', return_value=bindings):
+            self.assertEqual(proxy.main(('--inherited',)), START_EXIT['STATUS'])
+        self.assertEqual(bytes(h.output), b''); self.assertNotIn(('read', 3), h.log)
+
+    @unittest.skipIf((sys.platform, __import__('platform').machine()) == ('linux', 'aarch64'),
+                     'only off the pinned worker platform is the real path refused before any effect')
+    def test_main_on_the_host_refuses_its_real_bindings_with_69(self):
+        # The real modules, on a platform the check refuses first (NATIVE_DENIED): no socket, file or descriptor use.
+        self.assertEqual(proxy.main(('--inherited',)), START_EXIT['bindings_refused'])
+
+    def test_each_audit_step_exits_with_its_own_code(self):
+        cases = [('status unreadable', lambda h: h.unreadable.add('/proc/self/status'), 'STATUS'),
+                 ('Seccomp 0', broken('Seccomp 0'), 'STATUS'),
+                 ('fdinfo 4 unreadable', lambda h: h.unreadable.add('/proc/self/fdinfo/4'), 'CHANNEL'),
+                 ('fd4 read-only', broken('fd4 read-only'), 'CHANNEL'),
+                 ('fd3 link not a pipe', lambda h: h.links.__setitem__(3, '/dev/null'), 'LINKS'),
+                 ('fd3 is fd4', broken('fd3 is fd4'), 'LINKS'),
+                 ('program unreadable', broken('program unreadable'), 'PROGRAM'),
+                 ('fd listing unreadable', lambda h: h.unreadable.add('/proc/self/fd'), 'LISTING'),
+                 ('extra fd 5', broken('extra fd 5'), 'LISTING')]
+        for name, proc, step in cases:
+            with self.subTest(case=name):
+                h = NativeChild(self, proc=proc).run()
+                self.assertEqual((h.exit, bytes(h.output)), (START_EXIT[step], b''))
+                self.assertNotIn(('read', 3), h.log)
+                with self.assertRaisesRegex(proxy.ProxyError, '^PROVENANCE_DENIED$') as refused:
+                    proxy.audit_inherited_provenance(NativeChild(self, proc=proc).os)
+                self.assertEqual(getattr(refused.exception, 'step', None), step)
+
+    def test_an_audit_failure_not_attributed_to_a_step_exits_85(self):
+        for raised in (RuntimeError('raised'), proxy.ProxyError('PROVENANCE_DENIED'),
+                       stepped('PROVENANCE_DENIED', 'OTHER'), stepped('PROVENANCE_DENIED', ['STATUS']),
+                       stepped('PROVENANCE_DENIED', None), stepped('NATIVE_DENIED', 'STATUS')):
+            with self.subTest(raised=repr(raised)):
+                h = NativeChild(self)
+                with patch.object(proxy, 'audit_inherited_provenance', side_effect=raised):
+                    h.run()
+                self.assertEqual((h.exit, bytes(h.output)), (START_EXIT['audit_raised'], b''))
+                self.assertNotIn(('read', 3), h.log)
+        # The real audit, failing after its last step, where no step is named: its record's registration raises.
+        h = NativeChild(self)
+        with patch.object(proxy, '_PROVENANCES', types.SimpleNamespace(add=lambda record: 1 / 0)):
+            h.run()
+        self.assertEqual((h.exit, bytes(h.output)), (START_EXIT['audit_raised'], b''))
+        self.assertNotIn(('read', 3), h.log)
+
+    def test_unsealed_bindings_exit_86_from_the_native_entry_and_87_from_the_injected_one(self):
+        h = NativeChild(self)
+        forged = proxy.NativeBindings(h.os, h.socket, h.selector_module, h.time, proxy.serve_proxy, object())
+        for name, bindings in (('object', object()), ('None', None), ('forged seal', forged)):
+            with self.subTest(bindings=name):
+                self.assertEqual(proxy.inherited_main(('--inherited',), bindings), START_EXIT['entry_bindings'])
+                self.assertEqual(proxy.admitted_inherited_main(('--inherited',), bindings, None),
+                                 START_EXIT['admitted_bindings'])
+        self.assertEqual((bytes(h.output), h.log), (b'', []))
+
+    def test_a_failed_waiting_write_exits_88_from_either_entry(self):
+        def raises(fd, data):
+            raise OSError(errno.EPIPE, 'inert pipe')
+        for entry in ('inherited_main', 'admitted_inherited_main'):
+            for failure, write in (('raises', raises), ('writes nothing', lambda fd, data: 0)):
+                with self.subTest(entry=entry, failure=failure):
+                    h = NativeChild(self)
+                    h.os.write = write
+                    bindings = proxy.qualify_native_bindings(h.os, h.socket, h.selector_module, h.time,
+                                                             platform_name='linux', machine='aarch64')
+                    code = (proxy.inherited_main(('--inherited',), bindings) if entry == 'inherited_main'
+                            else proxy.admitted_inherited_main(('--inherited',), bindings, None))
+                    self.assertEqual(code, START_EXIT['waiting_write'])
+                    self.assertNotIn(('read', 3), h.log)
+                    # The tail still closes the two inherited pipe ends, as before.
+                    self.assertEqual([e for e in h.log if e in (('close', 3), ('close', 4))], [('close', 3), ('close', 4)])
 
 if __name__ == '__main__': unittest.main()

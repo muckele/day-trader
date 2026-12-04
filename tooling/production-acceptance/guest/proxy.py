@@ -1,5 +1,6 @@
 """Finite guest CONNECT-to-vsock proxy with injected, offline-testable effects."""
 from dataclasses import dataclass, field
+import enum
 import errno
 import hashlib
 import hmac
@@ -2362,6 +2363,31 @@ class NativeBindings:
     _seal: object = field(repr=False)
 
 
+# Task 22d (ruling S2-R99): the class each native socket constant may carry besides exactly int. CPython 3.12's
+# socket.py (lines 76-89) replaces _socket's integer AF_*, SOCK_* and MSG_* constants with members of its own
+# IntEnum/IntFlag classes AddressFamily, SocketKind and MsgFlag; SOL_SOCKET, SO_ERROR and SHUT_WR stay plain int
+# (None: exactly int only). Boot 4's PROXY child refused the real module because only exactly int was admitted.
+_NATIVE_SOCKET_CONSTANTS = (('AF_INET', 'AddressFamily'), ('AF_VSOCK', 'AddressFamily'),
+                            ('SOCK_STREAM', 'SocketKind'), ('SOCK_NONBLOCK', 'SocketKind'),
+                            ('SOCK_CLOEXEC', 'SocketKind'), ('SOL_SOCKET', None), ('SO_ERROR', None),
+                            ('SHUT_WR', None), ('MSG_CTRUNC', 'MsgFlag'))
+
+
+def _native_socket_constant(socket_module, name, family):
+    """True only if SOCKET_MODULE's NAME is exactly int, or exactly the class FAMILY read from the same module when that
+    class is an IntEnum or IntFlag subclass. None, bool, any other int subclass, a member of another family's class, a
+    member of a subclass, and a class that is not an IntEnum or IntFlag are all refused. Never raises for a missing or
+    non-class FAMILY."""
+    value = getattr(socket_module, name, None)
+    if type(value) is int:
+        return True
+    if family is None:
+        return False
+    kind = getattr(socket_module, family, None)
+    return (isinstance(kind, type) and issubclass(kind, (enum.IntEnum, enum.IntFlag))
+            and type(value) is kind)
+
+
 def qualify_native_bindings(os_module, socket_module, selectors_module, time_module,
                             *, platform_name, machine, runner=serve_proxy):
     """Select native effects only for the pinned Linux AArch64 worker."""
@@ -2375,11 +2401,10 @@ def qualify_native_bindings(os_module, socket_module, selectors_module, time_mod
                        for name in ('time', 'monotonic', 'sleep'))
             or not callable(runner)):
         raise ProxyError('NATIVE_DENIED')
-    for name in ('AF_INET', 'AF_VSOCK', 'SOCK_STREAM', 'SOCK_NONBLOCK',
-                 'SOCK_CLOEXEC', 'SOL_SOCKET', 'SO_ERROR', 'SHUT_WR',
-                 'MSG_CTRUNC'):
-        if type(getattr(socket_module, name, None)) is not int:
+    for name, family in _NATIVE_SOCKET_CONSTANTS:
+        if not _native_socket_constant(socket_module, name, family):
             raise ProxyError('NATIVE_DENIED')
+    # selectors.EVENT_READ and EVENT_WRITE are plain int in CPython 3.12's selectors.py: exactly int only.
     for name in ('EVENT_READ', 'EVENT_WRITE'):
         if type(getattr(selectors_module, name, None)) is not int:
             raise ProxyError('NATIVE_DENIED')
@@ -2517,9 +2542,16 @@ def audit_inherited_provenance(os_module):
     every descriptor it opened is closed again and the table is exactly FD0-4 when it returns. These are the facts
     the bootstrap enforces on this same process from outside (confinement._check, _native_observe). Any failure is
     PROVENANCE_DENIED. Returns the sealed record; qualify_inherited_composition accepts nothing else.
+
+    Task 22d (ruling S2-R99): the refusal carries `step`, the step it failed in, from the closed set STATUS (the status
+    facts), CHANNEL (the FD3 and FD4 fdinfo flags and fstat identities), LINKS (the FD0-4 links, with the
+    distinct-identity check that shares their condition), PROGRAM (the program read and hash) and LISTING (the P43
+    listing). inherited_main maps it to the step's exit code. Every check and its order are unchanged.
     """
+    step = 'STATUS'
     try:
         uid = _provenance_status(os_module)
+        step = 'CHANNEL'
         ledger = _RuntimeDescriptors(os_module)
         identities = []
         for fd, mode in _PROVENANCE_PIPE_MODES:
@@ -2527,19 +2559,24 @@ def audit_inherited_provenance(os_module):
             if flags & _O_ACCMODE != mode:
                 raise ProxyError('PROVENANCE_DENIED')
             identities.append(_fd_identity(os_module, fd))
+        step = 'LINKS'
         links = [os_module.readlink('/proc/self/fd/' + name) for name in _PROVENANCE_FDS]
         if (links[:3] != ['/dev/null'] * 3
                 or any(type(link) is not str or _PIPE_LINK_RE.fullmatch(link) is None for link in links[3:])
                 or links[3] == links[4] or identities[0] == identities[1]):
             raise ProxyError('PROVENANCE_DENIED')
+        step = 'PROGRAM'
         program = hashlib.sha256(_read_own(
             os_module, _ARGV['PROXY'][1], _PROVENANCE_PROGRAM_LIMIT,
             os_module.O_RDONLY | os_module.O_CLOEXEC | os_module.O_NOFOLLOW)).hexdigest()
+        step = 'LISTING'
         listed = ledger._listing()
         if sorted(listed) != _PROVENANCE_FDS or ledger.unresolved_reads:
             raise ProxyError('PROVENANCE_DENIED')
     except Exception:
-        raise ProxyError('PROVENANCE_DENIED') from None
+        refusal = ProxyError('PROVENANCE_DENIED')
+        refusal.step = step
+        raise refusal from None
     record = InheritedProvenance(uid, identities[0], identities[1], program, os_module, _PROVENANCE_SEAL)
     _PROVENANCES.add(record)
     return record
@@ -2697,19 +2734,46 @@ def qualify_inherited_composition(frame, provenance, clock):
     return admission, composition
 
 
+# --- Task 22d (ruling S2-R99): the PROXY child's own exit code for each refusal before WAITING ------------------------
+# Contract S7. Each is a fixed small integer that carries no data. Only MEASURE reads a role's exit code (the helper's
+# exit pipe exists only under a measuring port); GATE's verdict for a child that ends before WAITING is unchanged. 64 is
+# the argv refusal, as before; 1 is left to CPython itself (an uncaught exception or a startup failure). After WAITING
+# the codes are unchanged: 0 for a complete run, else 1. None is 0, 1, 2, 120 (CPython), 25 (the helper) or 78 (the
+# probe families).
+_EXIT_BINDINGS_REFUSED = 69  # _system_bindings refused (ProxyError NATIVE_DENIED)
+_EXIT_BINDINGS_RAISED = 70  # _system_bindings raised anything else
+_EXIT_AUDIT_STEPS = {'STATUS': 80, 'CHANNEL': 81, 'LINKS': 82, 'PROGRAM': 83, 'LISTING': 84}  # the refused step
+_EXIT_AUDIT_RAISED = 85  # the audit failed where no step is named
+_EXIT_ENTRY_BINDINGS = 86  # inherited_main: bindings not this module's sealed NativeBindings
+_EXIT_ADMITTED_BINDINGS = 87  # _inherited_entry (admitted_inherited_main): bindings not sealed
+_EXIT_WAITING_UNWRITTEN = 88  # _inherited_entry: the WAITING write failed
+
+
+def _audit_exit(error):
+    """The exit code for the provenance audit's failure ERROR: its step's code for PROVENANCE_DENIED with a step from
+    the closed set, else _EXIT_AUDIT_RAISED."""
+    step = getattr(error, 'step', None)
+    if (type(error) is ProxyError and error.args == ('PROVENANCE_DENIED',) and type(step) is str
+            and step in _EXIT_AUDIT_STEPS):
+        return _EXIT_AUDIT_STEPS[step]
+    return _EXIT_AUDIT_RAISED
+
+
 def _inherited_entry(arguments, bindings, policy, composition_policy=None, *, provenance=None):
     if tuple(arguments) != ('--inherited',):
         return 64
     if type(bindings) is not NativeBindings or bindings._seal is not _NATIVE_BINDINGS_SEAL:
-        return 1
+        return _EXIT_ADMITTED_BINDINGS
     sockets = transport = None
     config = outcome = None
     composition = None
     result_ok = False
+    waiting = False
     try:
         # Task8 does not publish FD3 until it has consumed this exact worker
         # readiness frame from audited FD4.
         _write_all_fd(bindings.os, 4, b'WAITING\n')
+        waiting = True
         clock = NativeClock(bindings.time)
         frame = None
         if provenance is not None:
@@ -2788,7 +2852,9 @@ def _inherited_entry(arguments, bindings, policy, composition_policy=None, *, pr
             bindings.os.close(fd)
         except Exception:
             exit_code = 1
-    return exit_code
+    # Task 22d (S2-R99): a WAITING write that failed is a refusal before WAITING, with its own code; the tail above
+    # (cleanup, no result, both pipe ends closed) runs as before.
+    return exit_code if waiting else _EXIT_WAITING_UNWRITTEN
 
 
 def inherited_main(arguments, bindings):
@@ -2796,18 +2862,19 @@ def inherited_main(arguments, bindings):
     ruling S2-R39; contract S7, "Proxy child admission"). Until Task 12b it denied after WAITING (AMEND:128).
 
     Order (R-12b-2): the provenance audit and the program hash finish before WAITING and close every descriptor
-    they open; a failed audit returns 1 having written nothing and read nothing. Then WAITING, one FD3 read, the
-    one sealed adoption (qualify_inherited_composition), the entry's existing checks, and the unchanged decode,
-    admission, serving loop, cleanup and result tail.
+    they open; a failed audit returns its step's exit code (Task 22d, S2-R99: 80-84, or 85 where no step is named)
+    having written nothing and read nothing. Then WAITING, one FD3 read, the one sealed adoption
+    (qualify_inherited_composition), the entry's existing checks, and the unchanged decode, admission, serving loop,
+    cleanup and result tail.
     """
     if tuple(arguments) != ('--inherited',):
         return 64
     if type(bindings) is not NativeBindings or bindings._seal is not _NATIVE_BINDINGS_SEAL:
-        return 1
+        return _EXIT_ENTRY_BINDINGS
     try:
         provenance = audit_inherited_provenance(bindings.os)
-    except Exception:
-        return 1
+    except Exception as error:
+        return _audit_exit(error)
     return _inherited_entry(arguments, bindings, None, provenance=provenance)
 
 
@@ -2836,8 +2903,10 @@ def main(arguments=None):
         return 64
     try:
         bindings = _system_bindings()
-    except ProxyError:
-        return 1
+    except Exception as error:
+        # Task 22d (S2-R99): the bindings refusal (69) and any other failure of the selection (70) each have a code.
+        return (_EXIT_BINDINGS_REFUSED if type(error) is ProxyError and error.args == ('NATIVE_DENIED',)
+                else _EXIT_BINDINGS_RAISED)
     return inherited_main(args, bindings)
 
 
