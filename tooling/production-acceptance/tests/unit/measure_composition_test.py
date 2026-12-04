@@ -382,6 +382,112 @@ class ProbeHookTests(unittest.TestCase):
         self.assertEqual(epoch.rows[k + 1]['status'], 'OBSERVED')
 
 
+    # --- Task 22c (ruling S2-R97 B): a family that fails after WAITING is held until the parent releases it ---------
+    def family_events(self, op, inject, *, measuring):
+        """OPERATION OP's confined family's own effects, in order, as INJECT(family, active) makes it fail: each FD4 write
+        ('WAITING' or 'frame'), each FD3 read, each _exit code. Gate or measure-mode epoch."""
+        setup = epoch_setup()
+        binding, channel, clock, budget, family = setup
+        active = during(family, op)
+        events = []
+        write, read, end = family.b.os.write, family.b.os.read, family.b.os._exit
+        def recording_write(fd, data):
+            if active() and fd == 4: events.append('WAITING' if data == b'WAITING\n' else 'frame')
+            return write(fd, data)
+        def recording_read(fd, size):
+            if active() and fd == 3: events.append(('read', fd, size))
+            return read(fd, size)
+        def recording_exit(code):
+            if active(): events.append(('exit', code))
+            return end(code)
+        family.b.os.write, family.b.os.read, family.b.os._exit = recording_write, recording_read, recording_exit
+        inject(family, active)
+        try:
+            measured_epoch(setup) if measuring else p.qualify_probe_epoch(binding, family.fixtures, budget)
+        except Exception:
+            pass
+        return events
+
+    def test_a_family_that_fails_after_waiting_writes_its_result_then_waits_for_release(self):
+        """S2-R97 B, both modes: after WAITING, every failure handler of a probe family writes its result frame (none for
+        an unclassified exception) and then reads FD3 for EXIT or its stop (read(3, 4)), exactly as the success path,
+        before _exit(78). A failure before the ready frame still exits at once, with no FD3 read."""
+        op = 'BROWSER.socketpair-AF_VSOCK'
+        def raising(error):
+            def inject(family, active):
+                inert = family.b.syscall
+                def syscall(number, *args):
+                    if active() and number == 199: raise error
+                    return inert(number, *args)
+                family.b.syscall = syscall
+            return inject
+        def before_ready(family, active):
+            def place(port, operation):
+                if active(): raise FileNotFoundError(2, 'inert fixture')
+            family.authority.place_foreign_fixture = place
+        hold = [('read', 3, 4), ('exit', 78)]
+        cases = [('ProbeFailure', raising(p.ProbeFailure('INJECTED_FAILURE')), ['WAITING', 'frame'] + hold),
+                 ('RuntimeGateUnavailable', raising(p.RuntimeGateUnavailable('INJECTED_UNAVAILABLE')),
+                  ['WAITING', 'frame'] + hold),
+                 ('an unclassified exception', raising(KeyError('inert')), ['WAITING'] + hold),
+                 ('before the ready frame', before_ready, [('exit', 78)])]
+        for measuring in (False, True):
+            for name, inject, expected in cases:
+                with self.subTest(measuring=measuring, failure=name):
+                    self.assertEqual(self.family_events(op, inject, measuring=measuring), expected)
+
+    def test_an_ip_family_that_fails_at_once_after_waiting_is_read_not_raced(self):
+        """S2-R97 B, Task 21 boot 3: a direct IP attempt meets ENETUNREACH (test errno 101) right after WAITING. The race
+        model: a family that _exits after WAITING without first reading FD3 is gone when the parent makes its
+        post-WAITING /proc/<child>/root and fd reads, which then raise FileNotFoundError (RoleStartFailure). Held, the
+        family is read: the row is FAILED UNEXPECTED_KERNEL_ERROR with errno 101, and the next operation runs."""
+        setup = epoch_setup()
+        binding, channel, clock, budget, family = setup
+        op = 'BROWSER.parent.socket-IPV4-TCP'; k = CATALOGUE.index(op)
+        active = during(family, op)
+        inert = family.b.syscall
+        def syscall(number, *args):
+            if active() and number == 198 and args[0] in (2, 10): return 23        # socket(AF_INET/AF_INET6) succeeds
+            if active() and number in (203, 206): raise OSError(101, 'inert ENETUNREACH')
+            return inert(number, *args)
+        family.b.syscall = syscall
+        state = {}
+        write, read, end = family.b.os.write, family.b.os.read, family.b.os._exit
+        def tracking_write(fd, data):
+            if fd == 4 and data == b'WAITING\n': state['waiting'] = True
+            return write(fd, data)
+        def tracking_read(fd, size):
+            if fd == 3 and state.get('waiting'): state['held'] = True
+            return read(fd, size)
+        def tracking_exit(code):
+            if state.get('waiting') and not state.get('held'): state['gone'] = True
+            return end(code)
+        family.b.os.write, family.b.os.read, family.b.os._exit = tracking_write, tracking_read, tracking_exit
+        kernel = family.fixtures.kernel; spawn = kernel.spawn_waiting
+        def racing(launch, entry):
+            state.clear()
+            owned = spawn(launch, entry)
+            if state.get('gone'):   # the parent's post-WAITING /proc/<child>/root read: FileNotFoundError
+                raise c.RoleStartFailure(owned)
+            return owned
+        kernel.spawn_waiting = racing
+        epoch = measured_epoch(setup)
+        row = epoch.rows[k]
+        self.assertEqual((row['status'], row['kind'], row['errno']), ('FAILED', 'UNEXPECTED_KERNEL_ERROR', 101))
+        self.assertEqual(epoch.rows[k + 1]['status'], 'OBSERVED')
+
+    def test_a_child_that_ended_before_the_stop_keeps_its_exit_code(self):
+        """S2-R97 C, measure only: the inner child ended by itself while the helper waited, and STOP arrives before the
+        helper's next poll. Measuring, one WNOHANG wait in the STOP branch reaps it and the EXIT frame carries its own
+        status (no SIGKILL). A gate helper sends SIGKILL as before and writes nothing."""
+        self.enterContext(mock.patch.object(cf, 'c', c))   # as RoleHookTests.setUp: confinement_test's fixtures
+        events = RoleHookTests.helper_world(True, natural=False, ended_at_stop=True)
+        self.assertEqual([event for event in events if event[0] in ('write', 'kill')],
+                         [('write', 29, b'EXIT' + (0x0100).to_bytes(4, 'big'))])
+        events = RoleHookTests.helper_world(False, natural=False, ended_at_stop=True)
+        self.assertEqual([event for event in events if event[0] in ('write', 'kill')], [('kill', 701)])
+
+
 class RowDecisionTests(unittest.TestCase):
     """Fix round 1, review I1 (S2-R69): the gate's one row decision (_row_refusal), which both the gate's epoch and the
     measure-mode epoch call; M14's `accepted` and `refusal` are its answer."""
@@ -612,7 +718,7 @@ class RoleHookTests(unittest.TestCase):
         kernel.spawn_waiting(launch, lambda port: None)
         self.assertEqual([{key: value for key, value in row.items() if key != 'threads'} for row in record.spawns],
                          [dict(phase='ROLES', role='BROWSER', rehashMs=750, readyMs=125, waitingMs=250, outcome='WAITING',
-                               exitCode=None, failure=None, frameRefusal=None)])
+                               exitCode=None, failure=None, frameRefusal=None, readRefusal='NONE', failMs=None)])
         self.assertGreaterEqual(record.spawns[0]['threads'], 1)
         self.assertEqual(len(made), 5)
         kernel, launch, record, made = self.spawn_world(True, waiting=b'')
@@ -624,10 +730,11 @@ class RoleHookTests(unittest.TestCase):
         self.assertEqual((record, kernel._measure, len(made)), (None, None, 4))
 
     @staticmethod
-    def helper_world(measuring, *, natural):
+    def helper_world(measuring, *, natural, ended_at_stop=False):
         """spawn_waiting's outer-helper branch over inert effects (confinement_test.helper_branch's pattern): the helper
         (fork 0) forks the inner child 701, which ends by itself with wait status 0x0100 (NATURAL), or the parent sends
-        STOP. Returns the effects in order."""
+        STOP. ENDED_AT_STOP (Task 22c): the child is still running at the helper's first poll and has ended with status
+        0x0100 by any later one, so STOP finds it already ended. Returns the effects in order."""
         b, events = cf.InertBindings(), []
         b.check_appliance, b.pin_programs = (lambda: None), (lambda pins: {c.NODE: 19})
         pairs, forks = iter([(20, 21), (22, 23), (24, 25), (26, 27), (28, 29)]), iter((0, 701))
@@ -639,7 +746,10 @@ class RoleHookTests(unittest.TestCase):
         b.os.read = lambda fd, size: b'STOP'
         b.select = lambda reads, writes, errors, timeout: (list(reads), [], [])
         b.os.kill = lambda pid, sig: events.append(('kill', pid))
+        polls = []
         def wait(pid, flags):
+            polls.append(pid)
+            if ended_at_stop: return (0, 0) if len(polls) == 1 else (701, 0x0100)
             if natural or any(event[0] == 'kill' for event in events): return (701, 0x0100 if natural else 9)
             return (0, 0)
         b.os.waitpid = wait
@@ -961,13 +1071,14 @@ class MeasurementCompositionTests(unittest.TestCase):
         self.assertEqual(run.value_of('M12'), {'roles': {'CONTROLLER': [[5, 'NODE_EPOLL', 524290, None]], 'BROWSER': [],
                                                          'VERIFIER': [], 'PROXY': []}})
         # Task 22 (S2-R95): each spawn's failure frame and refusal, and the probe phase's spawns too.
-        spawn = dict(readyMs=150, waitingMs=180, outcome='WAITING', failure=None, frameRefusal=None)
+        spawn = dict(readyMs=150, waitingMs=180, outcome='WAITING', failure=None, frameRefusal=None, readRefusal='NONE',
+                     failMs=None)
         self.assertEqual(run.value_of('M13'), {
             'spawns': [dict(spawn, role=role, exitCode=0 if role == 'PROXY' else None)
                        for role in ('CONTROLLER', 'BROWSER', 'VERIFIER', 'PROXY')],
             'probeSpawns': [dict(spawn, role='BROWSER', exitCode=None),
                             dict(spawn, role='CONTROLLER', readyMs=None, waitingMs=None, outcome='ROLE_START_FAILED',
-                                 exitCode=78, failure=dict(
+                                 exitCode=78, readRefusal='EOF', failMs=4, failure=dict(
                                      {'errno': None, 'kind': 'FD_DENIED', 'step': 'ATTESTATION', 'site': 'STDIO_LINK'},
                                      **{key: value for key, value in mt.CANNED_SITE.items() if key != 'check'}))]})
         m14 = run.value_of('M14')

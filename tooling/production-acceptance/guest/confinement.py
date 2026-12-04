@@ -2216,12 +2216,13 @@ _FAMILY_CLOSED=object()
 class _PortMeasure:
     """A kernel port's measurement record (Task 16b-1): PHASE ('PROBE' or 'ROLES', set by the measurement composition);
     SPAWNS, one dict per spawn_waiting call in order {phase, role, threads, rehashMs, readyMs, waitingMs, outcome,
-    exitCode, failure, frameRefusal} (Task 22: failure the child's failure frame {kind, errno, step}, frameRefusal
-    FAILURE_FRAME_DENIED for a malformed one); WAITING, role -> the (fd, link class, flags, errno) rows above FD4 its last unbound WAITING inspection
+    exitCode, failure, frameRefusal, readRefusal, failMs} (Task 22: failure the child's failure frame {kind, errno,
+    step}, frameRefusal FAILURE_FRAME_DENIED for a malformed one; Task 22c: readRefusal and failMs,
+    _measure_start_refusal); READS (Task 22c), descriptor -> the EOF or TIMEOUT _read_exact refused it with; WAITING, role -> the (fd, link class, flags, errno) rows above FD4 its last unbound WAITING inspection
     saw. It holds integers, fixed literals and role names only, never a pid, path, key or frame."""
-    __slots__=('phase','spawns','waiting')
+    __slots__=('phase','spawns','waiting','reads')
 
-    def __init__(self): self.phase,self.spawns,self.waiting=None,[],{}
+    def __init__(self): self.phase,self.spawns,self.waiting,self.reads=None,[],{},{}
 
 
 # Task 16b-1 (Task 12b C1): the outer helper's one record to a measuring parent when its inner child ended by itself:
@@ -2695,7 +2696,7 @@ class _KernelPortCore:
         # Task 16b-1: under observe_measurement each spawn is recorded (M13, M15's re-hash of the seven programs, M21),
         # and its helper reports the inner child's own exit on a fifth, measurement-only pipe (Task 12b C1).
         b=self.b; record=self._spawn_record(launch)
-        if record is not None: started=_monotonic_seconds(b)
+        if record is not None: started,forked=_monotonic_seconds(b),None
         try: b.check_appliance(); pins=b.pin_programs(launch.programs)
         except BaseException as error:
             if record is not None: record['outcome']=failure_kind(error)
@@ -2774,6 +2775,17 @@ class _KernelPortCore:
                         if readable:
                             frame=b.os.read(stop[0],5)
                             if frame!=b'STOP': _fail('STOP_FRAME_DENIED')
+                            if exits is not None:
+                                # Task 22c (S2-R97 C), measure only: an inner child that already ended by itself is
+                                # reaped here, so its EXIT frame keeps its own exit code; a living one is stopped below.
+                                try: pid,status=b.os.waitpid(inner,b.os.WNOHANG)
+                                except ChildProcessError:
+                                    inner=None # cannot safely signal a possibly recycled PID
+                                    raise
+                                if pid==inner:
+                                    reaped=True; outcome=0; natural=status; break
+                                if pid!=0:
+                                    inner=None; _fail('REAP_UNCERTAIN')
                             # PID namespace init death kills its descendants;
                             # don't reap/reuse its PID before the signal.
                             outcome=0 if reap_inner() else 78
@@ -2831,6 +2843,7 @@ class _KernelPortCore:
             return replacement
         except BaseException as error:
             if record is not None: record['outcome']=failure_kind(error)
+            if record is not None and owned is not None: self._measure_start_refusal(record,ready[0],result[0],forked)
             if record is not None and owned is not None: self._measure_late_failure(record,ready[0],limit_ms)
             if owned is not None: raise RoleStartFailure(owned) from None
             # No child exists before fork returns. A failed fork closes every
@@ -2857,9 +2870,13 @@ class _KernelPortCore:
             ready,_,_=self.b.select([fd],[],[],min(0.01,max(0,until-self.b.monotonic())))
             if ready:
                 part=self.b.os.read(fd,count-len(data))
-                if not part: _fail(eof_code)
+                if not part:
+                    if self._measure is not None: self._measure.reads[fd]='EOF'   # Task 22c (S2-R97 C)
+                    _fail(eof_code)
                 data.extend(part)
-        if len(data)!=count: _fail('ROLE_START_FAILED')
+        if len(data)!=count:
+            if self._measure is not None: self._measure.reads[fd]='TIMEOUT'
+            _fail('ROLE_START_FAILED')
         return bytes(data)
 
     def inspect(self,pid):
@@ -2967,6 +2984,22 @@ class _KernelPortCore:
         self._measure_frame(record,head+rest,fd,limit_ms)
         _fail('ROLE_START_FAILED')
 
+    def _measure_start_refusal(self,record,ready,result,forked):
+        """Task 22c (S2-R97 C), measure only: a start that failed after its fork records how its read was refused and
+        when. readRefusal: EOF or TIMEOUT when the ready or the WAITING read ended so (_read_exact keeps it per
+        descriptor); WRONG_BYTES when bytes came and were not the frame (a ready frame that failed its digest, or a
+        WAITING read of other bytes: the ready frame read, no WAITING, no read refused, no failure frame); else NONE
+        (a failure frame, or a later check). failMs: fork to the failure, on the port's clock. Never raises."""
+        try:
+            refusal=self._measure.reads.pop(ready,None)
+            refusal=self._measure.reads.pop(result,None) or refusal
+            if refusal is None:
+                refusal=('WRONG_BYTES' if record['readyMs'] is not None and record['waitingMs'] is None
+                         and record['failure'] is None and record['frameRefusal'] is None else 'NONE')
+            record['readRefusal']=refusal
+            record['failMs']=None if forked is None else _elapsed_ms(self.b,forked)
+        except Exception: pass
+
     def _measure_late_failure(self,record,fd,limit_ms):
         """Task 22 (S2-R95): a measured start that failed after its ready frame arrived (an exec that failed): a failure
         frame already waiting behind the ready frame is recorded (_measure_frame). Nothing waiting, or EOF, records
@@ -2994,7 +3027,7 @@ class _KernelPortCore:
         measure=self._measure
         if measure is None: return None
         record=dict(phase=measure.phase,role=launch.role,threads=None,rehashMs=None,readyMs=None,waitingMs=None,
-                    outcome=None,exitCode=None,failure=None,frameRefusal=None)
+                    outcome=None,exitCode=None,failure=None,frameRefusal=None,readRefusal='NONE',failMs=None)
         measure.spawns.append(record)
         return record
 

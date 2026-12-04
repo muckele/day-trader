@@ -1,5 +1,12 @@
 'use strict';
 
+// Task 22c (ruling S2-R97 A; Task 21 boot 3): the role is exec'd with an empty environment and its uid has no passwd
+// entry, so no home directory exists. Requiring playwright computes its browser registry's directory at load
+// (playwright-core registry/index.js:470-492), and with nothing pinned that asks Node for the home directory, which
+// throws before WAITING. '0' is playwright's own setting for the package's .local-browsers: a path join only, never a
+// home-directory or file-system call. The worker never uses the registry (launchOptions passes the pinned executablePath
+// and an explicit env to Chromium), and the exec environment itself stays empty.
+process.env.PLAYWRIGHT_BROWSERS_PATH = '0';
 const { createHash, createHmac, randomBytes, timingSafeEqual } = require('node:crypto');
 const { chromium } = require('playwright');
 const { validateAssetResponse, importBrowserAssetBundle } = require('./receipts.cjs');

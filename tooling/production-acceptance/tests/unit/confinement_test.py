@@ -2475,7 +2475,8 @@ def spawn_reading(ready, *, measuring, result=b'WAITING\n', view=None):
     pairs = iter(((20, 21), (22, 23), (24, 25), (26, 27), (28, 29))); b.os.pipe2 = lambda flags: next(pairs)
     b.os.fork = lambda: 501; b.os.close = lambda fd: None; b.os.set_blocking = lambda fd, flag: None
     b.os.fstat = lambda fd: types.SimpleNamespace(st_dev=254, st_ino=999)
-    streams = {26: bytearray(ready), 22: bytearray(result)}; reads = []
+    # Task 22c: a None stream is never readable (no bytes, no EOF), so its read times out.
+    streams = {fd: bytearray(data) for fd, data in ((26, ready), (22, result)) if data is not None}; reads = []
     def select(readers, writers, errors, timeout):
         found = [fd for fd in readers if fd in streams]
         if not found: b.advance(0.01)
@@ -2714,6 +2715,34 @@ class PreExecFailureFrameTests(unittest.TestCase):
         with self.assertRaises(c.RoleStartFailure): kernel.spawn_waiting(launch, lambda port: None)
         self.assertEqual(reads, [(26, failure_bytes(good)[:96])])
         self.assertIsNone(kernel._measure)
+
+    def test_a_failed_start_records_how_its_read_was_refused_and_when(self):
+        """Task 22c (S2-R97 C), measure only: a failed start records its read refusal (EOF: the pipe ended; TIMEOUT: the
+        start step elapsed; WRONG_BYTES: bytes came that are not the frame; NONE: no read was refused, as for a failure
+        frame or a later check) and failMs, fork to failure on the port's clock. A start that succeeds is NONE and null.
+        No path, pid or text. A gate spawn records nothing."""
+        view = StorageView('BROWSER', [])
+        ready = b'd' * 64 + view.digest()
+        good = {'errno': 2, 'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB', 'site': None}
+        cases = [('ready pipe ended', b'', b'WAITING\n', 'EOF'),
+                 ('ready frame never came', None, b'WAITING\n', 'TIMEOUT'),
+                 ('ready frame not hex', b'X' * 96, b'WAITING\n', 'WRONG_BYTES'),
+                 ('WAITING pipe ended', ready, b'', 'EOF'),
+                 ('WAITING never came', ready, None, 'TIMEOUT'),
+                 ('not WAITING', ready, b'WAITING!', 'WRONG_BYTES'),
+                 ('a failure frame', failure_bytes(good), b'', 'NONE')]
+        for name, ready_bytes, result, refusal in cases:
+            with self.subTest(case=name):
+                kernel, launch, _ = spawn_reading(ready_bytes, measuring=True, result=result, view=view)
+                with self.assertRaises(c.RoleStartFailure): kernel.spawn_waiting(launch, lambda port: None)
+                record = kernel._measure.spawns[-1]
+                self.assertEqual(record.get('readRefusal'), refusal)
+                self.assertIs(type(record.get('failMs')), int)
+                self.assertGreaterEqual(record['failMs'], 0)
+        kernel, launch, _ = spawn_reading(ready, measuring=True, view=view)
+        kernel.spawn_waiting(launch, lambda port: None)
+        self.assertEqual((kernel._measure.spawns[-1].get('readRefusal'), kernel._measure.spawns[-1].get('failMs', 'absent')),
+                         ('NONE', None))
 
     def test_the_probe_epoch_row_takes_the_spawn_failure(self):
         """(3) M14: a measured kernel port gives a failed spawn's failure-frame step and errno and the child's own exit

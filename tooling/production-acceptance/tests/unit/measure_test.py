@@ -216,7 +216,7 @@ CANNED_SITE = {'check': 'STDIO_LINK', 'fd0Link': False, 'fd0Device': True, 'fd1L
 
 def canned_spawn(phase, role, threads=1, exit_code=None, outcome='WAITING', **changes):
     spawn = dict(phase=phase, role=role, threads=threads, rehashMs=40, readyMs=150, waitingMs=180, outcome=outcome,
-                 exitCode=exit_code, failure=None, frameRefusal=None)
+                 exitCode=exit_code, failure=None, frameRefusal=None, readRefusal='NONE', failMs=None)
     spawn.update(changes)
     return spawn
 
@@ -277,7 +277,7 @@ def canned_record(**changes):
         # Task 22 (S2-R95): the second probe spawn failed before its ready frame and reported it (test values).
         'spawns': [canned_spawn('PROBE', 'BROWSER'),
                    canned_spawn('PROBE', 'CONTROLLER', threads=3, exit_code=78, outcome='ROLE_START_FAILED',
-                                readyMs=None, waitingMs=None,
+                                readyMs=None, waitingMs=None, readRefusal='EOF', failMs=4,
                                 failure={'errno': None, 'kind': 'FD_DENIED', 'step': 'ATTESTATION',
                                          'site': dict(CANNED_SITE)})]
                   + [canned_spawn('ROLES', role, threads=2) for role in ('CONTROLLER', 'BROWSER', 'VERIFIER')]

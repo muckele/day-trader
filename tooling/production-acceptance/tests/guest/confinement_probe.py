@@ -1475,6 +1475,15 @@ class NativeProbeContext:
         raise ProbeFailure('BOOTSTRAP_CONTRACT_ACCEPTED')
 
 
+def _hold_until_released(port):
+    """Task 22c (ruling S2-R97 B; Task 21 boot 3): a family that has written WAITING and then failed waits on FD3 for
+    the parent's EXIT, or its stop, exactly as the success path does (read(3, 4)), before it exits. So it is alive
+    while the parent finishes its post-WAITING checks (/proc/<child>/root, the FD3/FD4 links) and reads the result
+    frame; a family gone first made those reads fail and lost the result. Never raises."""
+    try: port.b.os.read(3,4)
+    except BaseException: pass
+
+
 class _ProbeFamilyOwner:
     """Retained before spawn; a timed-out cleanup call is never overlapped."""
     def __init__(self, fixtures, operation, role, root, state, cleanup_budget):
@@ -1643,6 +1652,7 @@ class _ProbeFixturesCore:
             # Task 16b-1 (S2-R67 R1): a measure-mode epoch's child keeps its attempt's facts here and reports a failure's
             # fixed kind with them; a gate child reports exactly as before.
             measured={} if measuring else None
+            waiting=False   # Task 22c (S2-R97 B): WAITING written; a failure after it is held until the parent releases it
             try:
                 port.establish_views(launch.views); port.close_unaudited_fds(launch.fds)
                 # C10-55: still privileged and the init of the family's own PID namespace; nothing here is the attempt.
@@ -1660,6 +1670,7 @@ class _ProbeFixturesCore:
                 for fd in set(port.pins.values())|{port.ready_fd}: port.b.os.close(fd)
                 port.pins={}; port.ready_fd=None
                 port.b.os.write(4,b'WAITING\n')
+                waiting=True
                 context=NativeProbeContext(port,self.authority,operation,c)
                 context.cleanup_budget=self.cleanup_budget
                 context.unix_targets=targets
@@ -1676,15 +1687,18 @@ class _ProbeFixturesCore:
                 data=(_measured_failure_frame('unavailable',error,measured) if measuring
                       else b'{"unavailable":"HELPER_SAMPLE_UNAVAILABLE"}')
                 port.b.os.write(4,struct.pack(_FRAME_LENGTH,len(data))+data)
+                if waiting: _hold_until_released(port)
                 port.b.os._exit(78)
             except ProbeFailure as error:
                 if measuring: c.report_failure(port)
                 data=(_measured_failure_frame('failed',error,measured) if measuring
                       else b'{"failed":"PROBE_OPERATION_FAILED"}')
                 port.b.os.write(4,struct.pack(_FRAME_LENGTH,len(data))+data)
+                if waiting: _hold_until_released(port)
                 port.b.os._exit(78)
             except BaseException:
                 if measuring: c.report_failure(port)
+                if waiting: _hold_until_released(port)
                 port.b.os._exit(78)
         owned=None
         try:

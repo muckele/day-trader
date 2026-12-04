@@ -71,9 +71,11 @@ function worker(playwright, receiptAPI, bindBrowserWorkerChannel, globals = {}) 
     if (name === '../package.json') return JSON.parse(fs.readFileSync(PACKAGE));
     return require(name);
   }
+  // Task 22c (S2-R97 A): the worker pins PLAYWRIGHT_BROWSERS_PATH on process.env at load, so the context always has a
+  // process; a test that needs the real one passes it in GLOBALS.
   vm.runInNewContext(source, {
     module, exports: module.exports, require: localRequire, Buffer, TextDecoder,
-    URL, setTimeout, clearTimeout, queueMicrotask, ...globals,
+    URL, setTimeout, clearTimeout, queueMicrotask, process: { env: {} }, ...globals,
   }, { filename: WORKER });
   return module.exports;
 }

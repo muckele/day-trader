@@ -438,12 +438,14 @@ def _spawn_row(row):
     """One spawn of M13: its role, ready-frame and WAITING times from the fork, outcome (WAITING or the failure's kind),
     the child's own exit code when it ended by itself (negative for a signal), and (Task 22, S2-R95) the failure frame
     it sent before exec ({kind, errno, step, site}; Task 22b's site) or the parent's refusal of a malformed one
-    (frameRefusal)."""
+    (frameRefusal), and (Task 22c, S2-R97) how a failed start's read was refused (readRefusal: EOF, TIMEOUT, WRONG_BYTES
+    or NONE) and when (failMs, fork to failure)."""
     failure = row['failure']
     return {'role': _token(row['role']), 'readyMs': row['readyMs'], 'waitingMs': row['waitingMs'],
             'outcome': _optional_token(row['outcome']), 'exitCode': row['exitCode'],
             'failure': None if failure is None else _frame_failure(failure),
-            'frameRefusal': _optional_token(row['frameRefusal'])}
+            'frameRefusal': _optional_token(row['frameRefusal']),
+            'readRefusal': _optional_token(row['readRefusal']), 'failMs': row['failMs']}
 
 
 def _frame_failure(failure):
