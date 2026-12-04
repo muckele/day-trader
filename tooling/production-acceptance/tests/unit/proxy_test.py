@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import importlib.util
 import json
+import os
 import pathlib
 import selectors
 import socket
@@ -2035,12 +2036,23 @@ class CompositionHarness:
                 harness.live.pop(self.fd, None); self.fd = -1
 
         class Selector:
+            """selectors.DefaultSelector as the pinned CPython 3.12.2 behaves (Task 22e, S2-R101): open, fileno() is
+            its descriptor and get_map() a mapping; once closed, fileno() raises exactly ValueError (selectors.py:
+            448-449 -> selectmodule.c:1418-1423, epfd < 0) and get_map() is None (selectors.py:268-273), never a
+            socket's -1. A close that raises (fail_close) leaves it open, as a raising close leaves the real one's
+            map. SelectorDoubleBindingTests binds this to the host's real DefaultSelector."""
             def __init__(self):
                 self.fd = harness.allocate(); self.target = None; self.closes = 0
+                self.keys = {}
                 harness.selectors.append(self)
-            def fileno(self): return self.fd
+            def fileno(self):
+                if self.fd == -1: raise ValueError('I/O operation on closed epoll object')
+                return self.fd
+            def get_map(self):
+                return None if self.fd == -1 else types.MappingProxyType(self.keys)
             def register(self, target, event):
                 self.target = target
+                self.keys[target] = event
                 harness.targets.setdefault(self.fd, set()).add(
                     target if type(target) is int else target.fileno())
             def select(self, timeout):
@@ -3122,7 +3134,9 @@ class ProxyCompositionTests(unittest.TestCase):
                     with self.assertRaises(proxy.ProxyError):owner.observe_current(h.nominal_binding)
                 h=CompositionHarness(self,sink=sink).run();self.ready(h)
                 self.assertEqual(substitutes,[])
-                self.assertTrue(all(e.closes==1 and e.fileno()==-1 for e in originals))
+                # Each original double is closed (fd -1): a socket's fileno() then returns -1, and a selector's raises
+                # ValueError, as the real one's does (Task 22e, S2-R101).
+                self.assertTrue(all(e.closes==1 and e.fd==-1 for e in originals))
                 self.assertEqual(h.frames[-1]['payload']['cleanupStatus'],'PROVEN')
 
     def test_v1_r1_proven_cleanup_requires_retired_original_obligations(self):
@@ -3520,5 +3534,299 @@ class ProxyStartExitCodeTests(unittest.TestCase):
                     self.assertNotIn(('read', 3), h.log)
                     # The tail still closes the two inherited pipe ends, as before.
                     self.assertEqual([e for e in h.log if e in (('close', 3), ('close', 4))], [('close', 3), ('close', 4)])
+
+
+# --- Task 22e (S2-R101): a selector's close is proven by the selector's own closed contract -----------------------------
+# Boot 5's PROXY child reported CLEANUP_UNCERTAIN on every stop: retire proved each close by fileno() == -1, a socket's
+# closed contract, but its stop selector is selectors.DefaultSelector() (EpollSelector on the guest), whose closed
+# fileno() raises ValueError. The two kinds registered from DefaultSelector() (_ensure_selector, attach_connector), an
+# independent oracle of the code's set; the other three registered kinds are sockets.
+SELECTOR_KINDS = ('PROXY_STOP_SELECTOR', 'PROXY_CONNECT_SELECTOR')
+SOCKET_KINDS = ('PROXY_LISTENER', 'PROXY_ACCEPTED_STREAM', 'PROXY_VSOCK_STREAM')
+
+
+def closed_contract(selector):
+    """What retire may rely on, open and then closed: (the open fileno() is a non-negative int, the open get_map() is not
+    None, the closed fileno()'s raised type or ('returned', value), the closed get_map())."""
+    fd = selector.fileno()
+    opened = (type(fd) is int and fd >= 0, selector.get_map() is not None)
+    selector.close()
+    try:
+        value = selector.fileno()
+    except Exception as error:
+        closed = type(error)
+    else:
+        closed = ('returned', value)
+    return opened + (closed, selector.get_map())
+
+
+class RealDescriptorOS:
+    """The inventory's os calls over this process's real descriptor table: fstat, dup, close and listdir are the real
+    os's, and /proc/self/fd is opened as /dev/fd (this host's per-process descriptor directory; on Linux a link to
+    /proc/self/fd), so the P43 listing reads the real kernel table. Only fdinfo is synthetic (darwin has no /proc): a
+    fixed text, read through a handle that is never a real descriptor."""
+    O_RDONLY, O_DIRECTORY, O_CLOEXEC = os.O_RDONLY, os.O_DIRECTORY, os.O_CLOEXEC
+    FDINFO = b'pos:\t0\nflags:\t02000002\nmnt_id:\t15\nino:\t1\n'
+    dup, listdir = staticmethod(os.dup), staticmethod(os.listdir)
+
+    @staticmethod
+    def fstat(fd):
+        """The real fstat (it raises on a closed number). darwin's dev_t is a signed 32-bit int and a socket's is
+        NODEV (-1), so its unsigned value is given, as Linux gives a socket's sockfs device."""
+        stat = os.fstat(fd)
+        return types.SimpleNamespace(st_dev=stat.st_dev & 0xffffffff, st_ino=stat.st_ino)
+
+    def __init__(self):
+        self.files, self.handle = {}, 1 << 30
+
+    def open(self, path, flags):
+        if path == '/proc/self/fd':
+            return os.open('/dev/fd', flags)
+        if not path.startswith('/proc/self/fdinfo/'):
+            raise AssertionError('unexpected open')
+        self.handle += 1
+        self.files[self.handle] = bytearray(self.FDINFO)
+        return self.handle
+
+    def read(self, fd, size):
+        part = bytes(self.files[fd][:size]); del self.files[fd][:len(part)]
+        return part
+
+    def close(self, fd):
+        if fd in self.files: del self.files[fd]
+        else: os.close(fd)
+
+
+class SelectorDoubleBindingTests(unittest.TestCase):
+    """Task 22e (S2-R101): the CompositionHarness selector double is bound to the host's real selectors.DefaultSelector(),
+    and retire runs on real objects over the real descriptor table."""
+
+    def test_the_harness_double_closes_as_the_hosts_real_default_selector(self):
+        # The host's DefaultSelector delegates fileno() to its C object (kqueue on darwin, epoll on Linux), as the
+        # guest's EpollSelector does.
+        self.assertIn(selectors.DefaultSelector.__name__, ('KqueueSelector', 'EpollSelector'))
+        real = closed_contract(selectors.DefaultSelector())
+        self.assertEqual(real, (True, True, ValueError, None))
+        self.assertEqual(closed_contract(CompositionHarness(self).selector_module.DefaultSelector()), real)
+
+    def retire_real(self, endpoint, kind):
+        """ENDPOINT registered as KIND in an inventory over the real descriptor table, closed, then retired: None once
+        retired (the ledger then holds nothing), else the refusal's exception type (the ledger still holds it)."""
+        inventory = proxy._RuntimeDescriptors(RealDescriptorOS())
+        inventory.acquire(endpoint, kind, types.SimpleNamespace(endpoint=endpoint), 'endpoint')
+        fd = endpoint.fileno()
+        endpoint.close()
+        try:
+            inventory.retire(endpoint)
+        except Exception as error:
+            self.assertEqual((inventory.endpoints[id(endpoint)][0] is endpoint, fd in inventory.rows), (True, True))
+            return type(error)
+        self.assertEqual((inventory.endpoints, inventory.rows, getattr(inventory, 'kinds', {})), ({}, {}, {}))
+        return None
+
+    def test_retire_proves_the_hosts_real_closed_default_selector(self):
+        for kind in SELECTOR_KINDS:
+            with self.subTest(kind=kind):
+                refused = self.retire_real(selectors.DefaultSelector(), kind)
+                self.assertIsNone(refused, 'a real closed selector was refused (%s)' % getattr(refused, '__name__', ''))
+
+    def test_retire_keeps_the_socket_rule_on_real_objects_and_never_crosses_the_two(self):
+        for kind in SOCKET_KINDS:
+            with self.subTest(kind=kind, endpoint='a real closed socket'):
+                ours, theirs = socket.socketpair(); theirs.close()
+                self.assertIsNone(self.retire_real(ours, kind))
+            with self.subTest(kind=kind, endpoint='a real closed selector registered as a socket'):
+                # The socket rule is unchanged: the selector's raising fileno() escapes and nothing is retired.
+                self.assertIs(self.retire_real(selectors.DefaultSelector(), kind), ValueError)
+        for kind in SELECTOR_KINDS:
+            with self.subTest(kind=kind, endpoint='a real closed socket registered as a selector'):
+                ours, theirs = socket.socketpair(); theirs.close()
+                self.assertIs(self.retire_real(ours, kind), proxy.ProxyError)
+
+
+class RetireDescriptor:
+    """One descriptor double on a CompositionHarness H, closed under a chosen contract. Open, fileno() is its number and
+    get_map() a mapping. close() releases the number from H's /proc table unless KEEP. Closed, fileno() raises CLOSED
+    (an exception class), returns it (an int), or returns its own number (None); get_map() raises MAP (an exception
+    class; AttributeError is a missing get_map) or returns it."""
+
+    def __init__(self, h, closed, closed_map=None, keep=False):
+        self.h, self.fd, self.open = h, h.allocate(), True
+        self.closed, self.closed_map, self.keep = closed, closed_map, keep
+
+    def fileno(self):
+        if self.open or self.closed is None: return self.fd
+        if isinstance(self.closed, type): raise self.closed('closed descriptor double')
+        return self.closed
+
+    def get_map(self):
+        if self.open: return types.MappingProxyType({})
+        if isinstance(self.closed_map, type): raise self.closed_map('closed map double')
+        return self.closed_map
+
+    def close(self):
+        self.open = False
+        if not self.keep: self.h.live.pop(self.fd, None)
+
+
+class SubValueError(ValueError):
+    pass
+
+
+# Each refusal of the ruling for a selector kind: (case, closed, closed map, number kept listed, closed at all).
+SELECTOR_REFUSALS = (
+    ('fileno returns -1 (a socket contract)', -1, None, False, True),
+    ('fileno returns another int', 0, None, False, True),
+    ('fileno still returns its number', None, None, False, True),
+    ('never closed', ValueError, None, False, False),
+    ('fileno raises OSError', OSError, None, False, True),
+    ('fileno raises TypeError', TypeError, None, False, True),
+    ('fileno raises RuntimeError', RuntimeError, None, False, True),
+    ('fileno raises AttributeError', AttributeError, None, False, True),
+    ('fileno raises a ValueError subclass (ProxyError)', proxy.ProxyError, None, False, True),
+    ('fileno raises a ValueError subclass (UnicodeError)', UnicodeError, None, False, True),
+    ('fileno raises a ValueError subclass (local)', SubValueError, None, False, True),
+    ('ValueError with get_map an empty map', ValueError, {}, False, True),
+    ('ValueError with get_map a map', ValueError, {3: 1}, False, True),
+    ('ValueError with get_map False', ValueError, False, False, True),
+    ('ValueError with get_map raising', ValueError, RuntimeError, False, True),
+    ('ValueError with no get_map', ValueError, AttributeError, False, True),
+    ('ValueError and get_map None, its number still listed', ValueError, None, True, True),
+)
+
+
+class SelectorRetireTests(unittest.TestCase):
+    """Task 22e (S2-R101): _RuntimeDescriptors.retire proves an endpoint registered as a selector closed only when
+    fileno() raises an exception whose type is exactly ValueError, get_map() is None and its number is absent from the
+    /proc/self/fd listing; every other registered kind keeps the socket rule (fileno() == -1 and absent). The kind is the
+    one the endpoint was registered as. Anything else is refused: the ledger keeps the endpoint, its kind and its row."""
+
+    def registered(self, kind, closed, closed_map=None, keep=False):
+        h = CompositionHarness(self)
+        inventory = proxy._RuntimeDescriptors(h.os)
+        endpoint = RetireDescriptor(h, closed, closed_map, keep)
+        inventory.acquire(endpoint, kind, types.SimpleNamespace(endpoint=endpoint), 'endpoint')
+        return inventory, endpoint
+
+    def assert_retired(self, inventory, endpoint):
+        fd = endpoint.fd
+        try:
+            inventory.retire(endpoint)
+        except Exception as error:
+            self.fail('refused with %s' % type(error).__name__)
+        self.assertNotIn(id(endpoint), inventory.endpoints)
+        self.assertNotIn(fd, inventory.rows)
+        self.assertNotIn(id(endpoint), getattr(inventory, 'kinds', {}))
+
+    def assert_refused(self, inventory, endpoint, kind, expected):
+        fd, row = endpoint.fd, dict(inventory.rows.get(endpoint.fd, {}))
+        with self.assertRaises(Exception, msg='accepted') as raised:
+            inventory.retire(endpoint)
+        self.assertIs(type(raised.exception), expected)
+        if expected is proxy.ProxyError:
+            self.assertEqual(str(raised.exception), 'CLEANUP_UNCERTAIN')
+        self.assertIs(inventory.endpoints[id(endpoint)][0], endpoint)
+        self.assertEqual(inventory.rows.get(fd), row or None)
+        if hasattr(inventory, 'kinds'):   # the registered kind is kept too (the test below requires it)
+            self.assertEqual(inventory.kinds.get(id(endpoint)), kind)
+
+    def test_a_refused_retire_keeps_the_registered_kind_for_the_next_pass(self):
+        """The cleanup's second pass retires again through the same rule: a selector refused while its number was still
+        listed is proven once the number is gone."""
+        for kind in SELECTOR_KINDS:
+            with self.subTest(kind=kind):
+                inventory, endpoint = self.registered(kind, ValueError, None, keep=True)
+                endpoint.close()
+                with self.assertRaises(Exception) as raised:
+                    inventory.retire(endpoint)
+                self.assertEqual((type(raised.exception), str(raised.exception)), (proxy.ProxyError, 'CLEANUP_UNCERTAIN'))
+                self.assertEqual(getattr(inventory, 'kinds', {}).get(id(endpoint)), kind)
+                del endpoint.h.live[endpoint.fd]
+                self.assert_retired(inventory, endpoint)
+
+    def test_the_selector_kinds_are_the_two_default_selector_sites(self):
+        self.assertEqual(getattr(proxy, '_SELECTOR_KINDS', None), frozenset(SELECTOR_KINDS))
+        # The bootstrap's bracket names the same two (confinement._SELECTOR_KINDS).
+        self.assertEqual(sys.modules[proxy._CONFINEMENT_NAME]._SELECTOR_KINDS, frozenset(SELECTOR_KINDS))
+
+    def test_a_selector_closed_by_its_own_contract_is_retired(self):
+        for kind in SELECTOR_KINDS:
+            with self.subTest(kind=kind):
+                inventory, endpoint = self.registered(kind, ValueError, None)
+                endpoint.close()
+                self.assert_retired(inventory, endpoint)
+
+    def test_every_other_selector_close_is_refused(self):
+        for kind in SELECTOR_KINDS:
+            for case, closed, closed_map, keep, close in SELECTOR_REFUSALS:
+                with self.subTest(kind=kind, case=case):
+                    inventory, endpoint = self.registered(kind, closed, closed_map, keep)
+                    if close: endpoint.close()
+                    self.assert_refused(inventory, endpoint, kind, proxy.ProxyError)
+
+    def test_sockets_keep_the_socket_rule(self):
+        for kind in SOCKET_KINDS:
+            with self.subTest(kind=kind, case='fileno returns -1'):
+                inventory, endpoint = self.registered(kind, -1)
+                endpoint.close()
+                self.assert_retired(inventory, endpoint)
+            # A socket that closes as a selector does (ValueError, get_map None) is still refused: the selector rule is
+            # the registered kind's, never the object's shape. Its exception escapes as before.
+            for case, closed, closed_map, keep, expected in (
+                    ('fileno raises ValueError, get_map None', ValueError, None, False, ValueError),
+                    ('fileno raises OSError', OSError, None, False, OSError),
+                    ('fileno still returns its number', None, None, False, proxy.ProxyError),
+                    ('fileno returns -1, its number still listed', -1, None, True, proxy.ProxyError)):
+                with self.subTest(kind=kind, case=case):
+                    inventory, endpoint = self.registered(kind, closed, closed_map, keep)
+                    endpoint.close()
+                    self.assert_refused(inventory, endpoint, kind, expected)
+
+    def test_the_kind_is_the_one_registered_even_without_a_row(self):
+        """acquire retains the original before its fallible facts: a second stop selector is refused by the per-kind
+        limit after it was retained, so it has no row. Its close is still proven by the kind it was registered as."""
+        for kind in SELECTOR_KINDS:
+            with self.subTest(kind=kind):
+                h = CompositionHarness(self)
+                inventory = proxy._RuntimeDescriptors(h.os)
+                endpoints = [RetireDescriptor(h, ValueError) for _ in range(proxy._FD_LIMITS[kind] + 1)]
+                for endpoint in endpoints[:-1]:
+                    inventory.acquire(endpoint, kind, types.SimpleNamespace(endpoint=endpoint), 'endpoint')
+                with self.assertRaisesRegex(proxy.ProxyError, '^CHANNEL_DENIED$'):
+                    inventory.acquire(endpoints[-1], kind, types.SimpleNamespace(endpoint=endpoints[-1]), 'endpoint')
+                self.assertNotIn(endpoints[-1].fd, inventory.rows)
+                endpoints[-1].close()
+                self.assert_retired(inventory, endpoints[-1])
+                self.assertEqual(len(inventory.rows), len(endpoints) - 1)
+
+    def test_a_listener_closing_as_a_selector_leaves_the_child_cleanup_uncertain(self):
+        """End to end: a socket endpoint whose closed fileno() raises ValueError (get_map None) is never retired, so
+        the child's TERMINAL is CLEANUP_UNCERTAIN / UNCERTAIN and it exits 1."""
+        h = CompositionHarness(self)
+        def fileno(endpoint):
+            if endpoint.fd == -1: raise ValueError('closed')
+            return endpoint.fd
+        h.Endpoint.fileno = fileno
+        h.Endpoint.get_map = lambda endpoint: None if endpoint.fd == -1 else {}
+        h.run()
+        payload = h.frames[-1]['payload']
+        self.assertEqual((h.exit, payload['code'], payload['cleanupStatus']), (1, 'CLEANUP_UNCERTAIN', 'UNCERTAIN'))
+
+    def test_the_stop_selector_and_the_connector_are_proven_on_a_clean_run(self):
+        """The two DefaultSelector sites on the composition path: the stop selector at cleanup, and a tunnel's connector
+        when its connect completes (NativeStream._connected) and when the stream closes. Every selector the run made is
+        closed once and its number released; the run ends COMPLETE / PROVEN with exit 0."""
+        def sink(h, owner):
+            stream = owner._transport.open(2, 4050, owner._config.binding)
+            self.assertEqual(stream.write(b'x'), 1)   # the connect completes: the connector is retired
+            self.assertIsNone(stream.connector)
+            second = owner._transport.open(2, 4050, owner._config.binding)
+            self.assertIsNotNone(second.connector)    # still pending at the stop: retired by the stream's close
+        h = CompositionHarness(self, sink=sink).run()
+        payload = h.frames[-1]['payload']
+        self.assertEqual((h.exit, payload['code'], payload['cleanupStatus']), (0, 'COMPLETE', 'PROVEN'))
+        self.assertEqual(len(h.selectors), 3)
+        self.assertTrue(all(s.closes == 1 and s.get_map() is None and s.fd == -1 for s in h.selectors))
+        self.assertEqual(sorted(fd for fd in h.live if fd >= 5), [])
 
 if __name__ == '__main__': unittest.main()

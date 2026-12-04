@@ -283,7 +283,11 @@ def canned_record(**changes):
                   + [canned_spawn('ROLES', role, threads=2) for role in ('CONTROLLER', 'BROWSER', 'VERIFIER')]
                   + [canned_spawn('ROLES', 'PROXY', threads=2, exit_code=0)],
         'waiting': {'CONTROLLER': [(5, 'NODE_EPOLL', 524290, None)], 'BROWSER': [], 'VERIFIER': [], 'PROXY': []},
-        'proxy': {'ready': True, 'readyMs': 12, 'readyKind': None, 'stop': 'STOPPED', 'terminalMs': 20},
+        # Task 22e (S2-R101): a clean stop as the faithful child makes it. Its TERMINAL is accepted with COMPLETE and
+        # PROVEN, so STOPPED, and the PROXY spawn's exit 0 above is the code that child exits with when it ended by itself
+        # and was reaped (exit 0 only if cleaned, sent and COMPLETE); stopped first while alive, it would be null.
+        'proxy': {'ready': True, 'readyMs': 12, 'readyKind': None, 'stop': 'STOPPED', 'terminalMs': 20,
+                  'stopPath': 'TERMINAL_ACCEPTED', 'terminalCode': 'COMPLETE', 'cleanupStatus': 'PROVEN'},
         'events': canned_events(), 'barriers': [['OBSERVED', 6, None], ['OBSERVED', 5, None], ['OBSERVED', 7, None]],
         'holdMs': 2000, 'eventStop': 'STOPPED', 'stop': 'STOPPED', 'ended': None}
     record.update(changes)

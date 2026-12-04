@@ -840,8 +840,11 @@ class MeasurementCompositionTests(unittest.TestCase):
                           ['event', 'OBSERVED'], ['current-source', 'OBSERVED']])
         self.assertTrue(all(type(row[2]) is int for row in record['acquisitions']))
         self.assertEqual(record['acquisitions'][0][2], 50)
+        # Task 22e (S2-R101): the stand-in child's selector closes as the real one does, its cleanup is proven, and M18's
+        # measure-only facts name the branch that decided and the accepted TERMINAL's code and cleanupStatus.
         self.assertEqual(record['proxy'], {'ready': True, 'readyMs': 7, 'readyKind': None, 'stop': 'STOPPED',
-                                           'terminalMs': 9})
+                                           'terminalMs': 9, 'stopPath': 'TERMINAL_ACCEPTED', 'terminalCode': 'COMPLETE',
+                                           'cleanupStatus': 'PROVEN'})
         self.assertEqual(record['barriers'], [['OBSERVED', 3, None]] * 3)
         self.assertEqual((record['eventStop'], record['events']['latched'], record['stop'], record['ended']),
                          ('STOPPED', 'STOPPED', 'STOPPED', None))
@@ -856,6 +859,40 @@ class MeasurementCompositionTests(unittest.TestCase):
                                                                for handoff in h.roles._handoffs.values()))
         with self.assertRaisesRegex(HT.TopologyError, DENIED):
             composition.run()
+
+    def test_measurement_composition_names_an_uncertain_proxy_cleanup(self):
+        """Task 22e (S2-R101): boot 5's shape. The PROXY child's own cleanup cannot prove a close (here every retire is
+        refused), so it sends TERMINAL CLEANUP_UNCERTAIN / UNCERTAIN. The authenticated stop stays TIMEOUT, and the
+        measure-only facts name the branch that decided (TERMINAL_ACCEPTED) and that TERMINAL's code and status."""
+        h, seal = ct.BootstrapOwnedCompositionTests.Harness(self), c.measure_seal()
+        def refused(inventory, endpoint):
+            raise HT._PROXY.ProxyError('CLEANUP_UNCERTAIN')
+        with mock.patch.object(HT._PROXY._RuntimeDescriptors, 'retire', refused):
+            composition, stack = h.measurement(seal)
+            with stack:
+                record = composition.run()
+        self.assertEqual(record['ended'], None)
+        self.assertEqual({key: record['proxy'].get(key) for key in ('ready', 'stop', 'stopPath', 'terminalCode',
+                                                                     'cleanupStatus')},
+                         {'ready': True, 'stop': 'TIMEOUT', 'stopPath': 'TERMINAL_ACCEPTED',
+                          'terminalCode': 'CLEANUP_UNCERTAIN', 'cleanupStatus': 'UNCERTAIN'})
+
+    def test_only_the_measurement_composition_reads_the_stop_facts(self):
+        """Task 22e (S2-R101): the sealed accessor ProxyChildAuthority.observe_stop is called in one place in the guest
+        code, the measurement composition's stop; no gate path names it."""
+        callers = []
+        for path in sorted((ROOT / 'guest').glob('*.py')):
+            tree = ast.parse(path.read_text())
+            for top in tree.body:
+                scopes = [(top.name + '.' + node.name, node) for node in getattr(top, 'body', ())
+                          if isinstance(top, ast.ClassDef) and isinstance(node, ast.FunctionDef)] or [(
+                              getattr(top, 'name', None), top)]
+                for name, scope in scopes:
+                    for node in ast.walk(scope):
+                        if ((isinstance(node, ast.Attribute) and node.attr == 'observe_stop')
+                                or (isinstance(node, ast.Constant) and node.value == 'observe_stop')):
+                            callers.append((path.name, name))
+        self.assertEqual(callers, [('topology.py', 'MeasurementComposition._stop')])
 
     def test_no_fork_after_install_until_the_event_owner_records_stopped(self):
         """Global constraint (S2-R60 Q1): every fork of the run (the probe families and the role spawns, through both
@@ -1091,7 +1128,23 @@ class MeasurementCompositionTests(unittest.TestCase):
                              ['event', 'OBSERVED', 25, None], ['current-source', 'OBSERVED', 1, None]],
             'epochMs': 900, 'operationMs': list(range(1, len(CATALOGUE) + 1)), 'rehashMs': [40] * 6})
         self.assertEqual(run.value_of('M18'), {'ready': True, 'readyMs': 12, 'readyKind': None, 'stop': 'STOPPED',
-                                               'terminalMs': 20, 'exitCode': 0})
+                                               'terminalMs': 20, 'exitCode': 0, 'stopPath': 'TERMINAL_ACCEPTED',
+                                               'terminalCode': 'COMPLETE', 'cleanupStatus': 'PROVEN'})
+        # Task 22e (S2-R101): the stop's measure-only facts pass through as their literals, or null: boot 5's stop (the
+        # TERMINAL accepted, cleanup uncertain; the PROXY child stopped while alive, so no exit code), and a read failure.
+        proxy_spawns = lambda code: [dict(row, exitCode=code) if row['phase'] == 'ROLES' and row['role'] == 'PROXY'
+                                     else row for row in mt.canned_record()['spawns']]
+        for proxy_record, code, expected in (
+                (dict(ready=True, readyMs=1, readyKind=None, stop='TIMEOUT', terminalMs=7, stopPath='TERMINAL_ACCEPTED',
+                      terminalCode='CLEANUP_UNCERTAIN', cleanupStatus='UNCERTAIN'), None, None),
+                (dict(ready=True, readyMs=1, readyKind=None, stop='TIMEOUT', terminalMs=1000, stopPath='READ_FAILED',
+                      terminalCode=None, cleanupStatus=None), None, None)):
+            with self.subTest(stopPath=proxy_record['stopPath']):
+                run = mt.measure(composition=mt.CannedComposition(mt.canned_record(proxy=proxy_record,
+                                                                                   spawns=proxy_spawns(code))),
+                                 devices=mt.CannedDevices())
+                self.assertEqual(run.value_of('M18'), dict(proxy_record, exitCode=expected))
+        run = mt.measure(composition=mt.CannedComposition(mt.canned_record()), devices=mt.CannedDevices())
         self.assertEqual(run.value_of('M21'), {'forks': 6, 'threaded': 5, 'maxThreads': 3, 'threads': [1, 3, 2, 2, 2, 2]})
         self.assertEqual(run.value_of('M22'), {'steps': 2, 'clocks': [[5, 4], [7, 7]], 'maxDeltaMs': 1})
         failed = mt.canned_record(acquisitions=[['probe', 'OBSERVED', 900, None], ['roles', 'FAILED', 3, 'BOOTSTRAP_FAILED']],

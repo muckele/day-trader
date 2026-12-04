@@ -500,13 +500,16 @@ def _m15(composed):
 def _m18(composed):
     """M18 (C10-59; S2-R60 Q2): the PROXY child's READY latency (or the READY failure's kind), its authenticated stop and
     TERMINAL latency, and its own exit code when it ended by itself and was reaped. Measured under the measurement-only
-    key: never evidence of the gate's key path."""
+    key: never evidence of the gate's key path. Task 22e (S2-R101): stopPath (the stop branch that decided), terminalCode
+    and cleanupStatus (the accepted TERMINAL's), fixed literals from the authority's sealed accessor, or null."""
     record = _composed(composed, 'proxy')
     proxy = record['proxy']
     codes = [row['exitCode'] for row in record['spawns'] if row['phase'] == 'ROLES' and row['role'] == 'PROXY']
     return {'ready': proxy['ready'], 'readyMs': proxy['readyMs'], 'readyKind': _optional_token(proxy['readyKind']),
             'stop': _optional_token(proxy['stop']), 'terminalMs': proxy['terminalMs'],
-            'exitCode': codes[-1] if codes else None}
+            'exitCode': codes[-1] if codes else None, 'stopPath': _optional_token(proxy['stopPath']),
+            'terminalCode': _optional_token(proxy['terminalCode']),
+            'cleanupStatus': _optional_token(proxy['cleanupStatus'])}
 
 
 # --- the event owner's items (Task 16b-2; S2-R67 R5, R6) ------------------------------------------------------------

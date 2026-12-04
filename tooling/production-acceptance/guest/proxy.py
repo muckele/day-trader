@@ -860,6 +860,31 @@ _COMPOSITION_DOMAIN = b'acceptance:bootstrap-composition:v1\0PROXY:'
 _FD_LIMITS = {'PROXY_LISTENER': 1, 'PROXY_STOP_SELECTOR': 1,
               'PROXY_ACCEPTED_STREAM': 16, 'PROXY_VSOCK_STREAM': 16,
               'PROXY_CONNECT_SELECTOR': 16}
+# Task 22e (S2-R101): the two kinds registered from selectors.DefaultSelector() (the stop selector and a stream's
+# connector; confinement's _SELECTOR_KINDS). retire proves their close by the selector's own closed contract and every
+# other kind's by a socket's.
+_SELECTOR_KINDS = frozenset(('PROXY_STOP_SELECTOR', 'PROXY_CONNECT_SELECTOR'))
+
+
+def _closed_selector(selector):
+    """S2-R101: a closed selectors.DefaultSelector's own claim, as the pinned CPython 3.12.2 makes it. fileno() raises
+    an exception whose type is exactly ValueError (EpollSelector.fileno, selectors.py:448-449, is select.epoll.fileno,
+    which raises once epfd < 0, selectmodule.c:1418-1423; close sets epfd = -1 first, :1278-1289), and get_map() is
+    None (_BaseSelectorImpl.close, selectors.py:268-273). A fileno() that returns (an int, -1 included), any other
+    exception type (a ValueError subclass included), and a map still present or unreadable are no proof. The claim alone
+    never proves the kernel descriptor closed (epoll's close never reports close(2)'s errors, :1390-1397): retire also
+    requires its number absent from /proc/self/fd."""
+    try:
+        selector.fileno()
+    except Exception as failure:
+        if type(failure) is not ValueError:
+            return False
+    else:
+        return False
+    try:
+        return selector.get_map() is None
+    except Exception:
+        return False
 
 
 def _canonical(value):
@@ -951,6 +976,8 @@ class _RuntimeDescriptors:
     """Finite original acquisition ledger; never accepts caller-supplied FD rows."""
     def __init__(self, os_module):
         self.os, self.rows, self.endpoints = os_module, {}, {}
+        # S2-R101: each retained original's registered kind, keyed as endpoints is.
+        self.kinds = {}
         self.unresolved_reads = []
         self.pending_nonblocking = set()
 
@@ -1012,6 +1039,8 @@ class _RuntimeDescriptors:
         fd = endpoint.fileno()
         # Retain the original before reading any fallible descriptor facts.
         self.endpoints[ id(endpoint) ] = (endpoint, owner, attribute, fd)
+        # S2-R101: the kind it is registered as decides how retire proves its close; never its type at retire.
+        self.kinds[ id(endpoint) ] = kind
         self._add(fd, kind)
         if kind == 'PROXY_ACCEPTED_STREAM':
             self.pending_nonblocking.add(id(endpoint))
@@ -1066,9 +1095,13 @@ class _RuntimeDescriptors:
         if original is None or original[0] is not endpoint:
             raise ProxyError('CLEANUP_UNCERTAIN')
         fd = original[3]
-        if endpoint.fileno() != -1 or str(fd) in self._listing():
+        if self.kinds.get(id(endpoint)) in _SELECTOR_KINDS:
+            # S2-R101: a selector proves its close by its own closed contract, never a socket's.
+            if not _closed_selector(endpoint) or str(fd) in self._listing():
+                raise ProxyError('CLEANUP_UNCERTAIN')
+        elif endpoint.fileno() != -1 or str(fd) in self._listing():
             raise ProxyError('CLEANUP_UNCERTAIN')
-        self.endpoints.pop(id(endpoint)); self.rows.pop(fd, None)
+        self.endpoints.pop(id(endpoint)); self.kinds.pop(id(endpoint), None); self.rows.pop(fd, None)
         self.pending_nonblocking.discard(id(endpoint))
 
     def current(self):

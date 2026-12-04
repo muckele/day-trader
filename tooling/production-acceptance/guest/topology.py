@@ -2297,6 +2297,24 @@ def _bracketed(rows, table):
     return True
 
 
+# Task 22e (S2-R101; measurement M18): the fixed literals ProxyChildAuthority.observe_stop may return. The stop_owned
+# branch that decided: the remaining-time argument refused, the authority unregistered or its lock busy, a stored
+# receipt, the shared cleanup end refused to start, the role's terminal receipt (or its refusal), the client's STOP
+# request refused, its frame write refused, the TERMINAL read failed, the frame read refused, or the TERMINAL accepted.
+_PROXY_STOP_PATHS = ('ARGUMENT_DENIED', 'BUSY', 'STORED', 'START_FAILED', 'RECEIPT', 'RECEIPT_DENIED',
+                     'REQUEST_DENIED', 'WRITE_DENIED', 'READ_FAILED', 'FRAME_REFUSED', 'TERMINAL_ACCEPTED')
+_PROXY_TERMINAL_CODES = tuple(sorted(_PROXY._OUTCOME_CODES))
+_PROXY_CLEANUP_STATUSES = ('PROVEN', 'UNCERTAIN')
+
+
+def _fixed_literal(value, literals):
+    """The member of LITERALS equal to VALUE (a str), so a measured value is always this module's own literal; else
+    None."""
+    if type(value) is not str:
+        return None
+    return next((literal for literal in literals if literal == value), None)
+
+
 class ProxyChildAuthority:
     """Bootstrap-side PROXY runtime authority across the process boundary (E4, C5).
 
@@ -2306,8 +2324,10 @@ class ProxyChildAuthority:
     exactly and B must be A's next observation; anything else is terminal
     PROXY_RUNTIME_DRIFT. Built only by the composition's trusted embedding.
     """
+    # Task 22e (S2-R101): _stop_facts is stop_owned's measure-only record (the branch that decided, and the accepted
+    # TERMINAL's code and cleanupStatus). No decision reads it; only observe_stop, under a MeasureSeal, returns it.
     __slots__ = ('_handoff', '_client', '_kernel', '_binding', '_lock',
-                 '_runtime_id', '_terminal', '_stopped', '__weakref__')
+                 '_runtime_id', '_terminal', '_stopped', '_stop_facts', '__weakref__')
 
     def __init__(self, handoff, client, kernel, binding, *, seal=None):
         originals = (_PROXY._CLIENT_ORIGINALS.get(client)
@@ -2420,36 +2440,53 @@ class ProxyChildAuthority:
         child has a proven terminal receipt its runtime ended with it. Without the
         authenticated channel it sends the bare STOP, which permits nonblocking
         cleanup only, and reports uncertainty; the child stays with the role owner.
+
+        Task 22e (S2-R101): each branch that decides also writes _stop_facts, (the branch's _PROXY_STOP_PATHS literal,
+        the accepted TERMINAL's code, its cleanupStatus), for measurement M18 only. The writes and the branch marks
+        (path) are the only additions; no decision reads them.
         """
         if type(remaining_ms) is not int or not 0 <= remaining_ms <= 60000:
+            self._stop_facts = ('ARGUMENT_DENIED', None, None)
             _fail('CLEANUP_UNCERTAIN')
         run_id = self._binding.runId
         if self not in _PROXY_CHILD_AUTHORITIES or not self._lock.acquire(blocking=False):
+            self._stop_facts = ('BUSY', None, None)
             return {'status': 'TIMEOUT', 'runId': run_id}
         try:
             if self._stopped is not None:
+                self._stop_facts = ('STORED', None, None)
                 return dict(self._stopped)
             if self._terminal is None:
                 self._terminal = 'STOPPED'
             status = 'TIMEOUT'
             budget = _PROXY._CLIENT_ORIGINALS[self._client][0].cleanup_budget
+            path = 'START_FAILED'
             try:
                 budget.start_terminal()
+                path = 'RECEIPT_DENIED'
                 ended = self._kernel.terminal_receipt(self._handoff._owned)
                 if ended is not None:
                     if ended.get('status') not in ('STOPPED', 'EXITED'):
                         _fail('CLEANUP_UNCERTAIN')
                     self._stopped = {'status': 'STOPPED', 'runId': run_id}
+                    self._stop_facts = ('RECEIPT', None, None)
                     return dict(self._stopped)
+                path = 'REQUEST_DENIED'
                 frame = self._client.stop(secrets.token_hex(16), budget.deadline)
+                path = 'WRITE_DENIED'
                 self._kernel.write_proxy_frame(self._handoff._owned, frame)
-                value = self._client.accept_frame(
-                    self._read(min(remaining_ms, budget.remaining())))
+                path = 'READ_FAILED'
+                wire = self._read(min(remaining_ms, budget.remaining()))
+                path = 'FRAME_REFUSED'
+                value = self._client.accept_frame(wire)
+                self._stop_facts = ('TERMINAL_ACCEPTED', value.get('code') if type(value) is dict else None,
+                                    value.get('cleanupStatus') if type(value) is dict else None)
                 if (self._runtime_id is not None and type(value) is dict
                         and value.get('runtimeId') == self._runtime_id
                         and value.get('cleanupStatus') == 'PROVEN'):
                     status = 'STOPPED'
             except Exception:
+                self._stop_facts = (path, None, None)
                 try: self._kernel.write_proxy_frame(self._handoff._owned, b'STOP')
                 except Exception: pass
             receipt = {'status': status, 'runId': run_id}
@@ -2458,6 +2495,19 @@ class ProxyChildAuthority:
             return dict(receipt)
         finally:
             self._lock.release()
+
+    def observe_stop(self, seal):
+        """Task 22e (S2-R101; M18): the last stop_owned's facts, {stopPath, terminalCode, cleanupStatus}, each this
+        module's own fixed literal (_PROXY_STOP_PATHS, the PROXY outcome codes, PROVEN or UNCERTAIN) or None (no stop
+        yet, or no TERMINAL accepted). Only under a MeasureSeal (MEASURE_DENIED otherwise): the measurement composition's
+        stop reads it, the gate never does. It returns no runtime or request id, key, pid or frame text."""
+        if not _measure_sealed(seal):
+            _fail('MEASURE_DENIED')
+        facts = getattr(self, '_stop_facts', None)
+        path, code, status = facts if type(facts) is tuple and len(facts) == 3 else (None, None, None)
+        return {'stopPath': _fixed_literal(path, _PROXY_STOP_PATHS),
+                'terminalCode': _fixed_literal(code, _PROXY_TERMINAL_CODES),
+                'cleanupStatus': _fixed_literal(status, _PROXY_CLEANUP_STATUSES)}
 
 
 def observe_current_roles(handoffs, runtime_owners, proxy_authority, binding):
@@ -5216,7 +5266,8 @@ class MeasurementComposition:
             _fail('MEASURE_DENIED')
         self._used = True
         record = {'acquisitions': [], 'epoch': None, 'spawns': [], 'waiting': None,
-                  'proxy': {'ready': False, 'readyMs': None, 'readyKind': None, 'stop': None, 'terminalMs': None},
+                  'proxy': {'ready': False, 'readyMs': None, 'readyKind': None, 'stop': None, 'terminalMs': None,
+                            'stopPath': None, 'terminalCode': None, 'cleanupStatus': None},
                   'events': None, 'barriers': [], 'holdMs': None, 'eventStop': None, 'stop': None, 'ended': None}
         owner = None
         measures = []
@@ -5314,9 +5365,10 @@ class MeasurementComposition:
     def _stop(self, roles, authority, proxy, started=None, events=None, record=None):
         """The stop (a terminal event: the one shared cleanup end starts), in reverse acquisition order: the event
         owner's stop (its final fence, then STOPPED; its receipt status and its measurement record into RECORD), the
-        PROXY child authority's authenticated stop, timed to its TERMINAL (M18), or else STARTED's own stop (what a
-        failed proxy acquisition's embedding returned), recorded the same way; then the roles. Returns the roles' stop
-        status, or None without roles."""
+        PROXY child authority's authenticated stop, timed to its TERMINAL (M18), with its sealed stop facts (stopPath,
+        terminalCode, cleanupStatus; Task 22e, S2-R101), or else STARTED's own stop (what a failed proxy acquisition's
+        embedding returned), recorded the same way; then the roles. Returns the roles' stop status, or None without
+        roles."""
         try:
             self._budget.clamp(_MEASUREMENT_STOP_MS)
         except Exception:
@@ -5338,6 +5390,13 @@ class MeasurementComposition:
             except Exception as error:
                 proxy['stop'] = _CONFINEMENT.failure_kind(error)
             proxy['terminalMs'] = self._since(began)
+            if type(owner) is ProxyChildAuthority:
+                # Task 22e (S2-R101; M18): the branch that decided and the TERMINAL's code and cleanupStatus, through the
+                # sealed accessor the gate never calls. A failure leaves them null; the roles are still stopped.
+                try:
+                    proxy.update(owner.observe_stop(self._seal))
+                except Exception:
+                    pass
         if roles is None:
             return None
         try:

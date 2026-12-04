@@ -1775,6 +1775,21 @@ class BootstrapOwnedCompositionTests(unittest.TestCase):
                 composition.host_current(OTHER_HOST_CHALLENGE)
             self.assertEqual(composition.event_state(), {'generation': 2, 'lostCount': 3})
 
+    def test_the_gate_stop_proves_the_proxy_cleanup_and_never_reads_the_stop_facts(self):
+        """Task 22e (S2-R101): the stand-in PROXY child's selector closes as the real one does; the gate composition's
+        stop reaches the PROXY child authority's stop_owned, which accepts a PROVEN TERMINAL (STOPPED), and never calls
+        the measure-only observe_stop accessor."""
+        h = self.Harness(self); composition, stack = h.build()
+        stops, reads = [], []
+        original = t.ProxyChildAuthority.stop_owned
+        def stop(authority, remaining):
+            receipt = original(authority, remaining); stops.append(receipt['status']); return receipt
+        with stack, mock.patch.object(t.ProxyChildAuthority, 'stop_owned', stop), \
+                mock.patch.object(t.ProxyChildAuthority, 'observe_stop', lambda *args: reads.append(args), create=True):
+            composition.begin(TEST_HOST_CHALLENGE)
+            self.assertEqual(composition.stop_owned(60000), {'status': 'STOPPED', 'runId': h.binding.runId})
+        self.assertEqual((stops, reads), (['STOPPED'], []))
+
     def test_no_fork_between_install_and_stopped(self):
         """Review Focus 5, scan X21: from the event install until the owner records STOPPED, no fork is made through
         the injected bindings (fork, syscall(220|435), spawn_waiting, run_confined) or the real os.fork, across

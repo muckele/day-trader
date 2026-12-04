@@ -5234,5 +5234,108 @@ class InertGuestDriverTests(unittest.TestCase):
         with self.assertRaises(topology.TopologyError): monitor.beginOwned('wire', lambda: None)
 
 
+class ProxyStopFactsTests(unittest.TestCase):
+    """Task 22e (S2-R101): ProxyChildAuthority.stop_owned keeps which of its branches decided, with the accepted
+    TERMINAL's code and cleanupStatus. Only observe_stop(seal), under a MeasureSeal, reads them (measurement M18), each
+    as a fixed literal or None; no decision reads them, and the gate never calls the accessor."""
+    # An independent oracle of the branch names.
+    PATHS = ('ARGUMENT_DENIED', 'BUSY', 'STORED', 'START_FAILED', 'RECEIPT', 'RECEIPT_DENIED', 'REQUEST_DENIED',
+             'WRITE_DENIED', 'READ_FAILED', 'FRAME_REFUSED', 'TERMINAL_ACCEPTED')
+    NONE = {'stopPath': None, 'terminalCode': None, 'cleanupStatus': None}
+
+    def authority(self, clock=None):
+        authority, child, _, kernel, _, _ = literal_proxy_authority(
+            shared_confinement_fixture(), binding=event_binding(), clock=clock or Clock())
+        self.assertTrue(callable(getattr(authority, 'observe_stop', None)), 'no sealed stop accessor (S2-R101)')
+        return authority, child, kernel
+
+    def facts(self, authority):
+        value = authority.observe_stop(confinement.measure_seal())
+        self.assertEqual(sorted(value), ['cleanupStatus', 'stopPath', 'terminalCode'])
+        self.assertIn(value['stopPath'], self.PATHS + (None,))
+        return value
+
+    def terminal(self, child, **changes):
+        """The literal child's TERMINAL with CHANGES (drop=True: never sent), MAC'd as the child sends it."""
+        send = child.send
+        def changed(kind, payload):
+            if kind != 'PROXY_TERMINAL': return send(kind, payload)
+            if changes.get('drop'): return None
+            return send(kind, dict(payload, **changes))
+        child.send = changed
+
+    def test_a_clean_stop_names_the_accepted_terminal_in_fixed_literals(self):
+        authority, _, _ = self.authority()
+        self.assertEqual(self.facts(authority), self.NONE)
+        self.assertEqual(authority.stop_owned(60000)['status'], 'STOPPED')
+        facts = self.facts(authority)
+        self.assertEqual(facts, {'stopPath': 'TERMINAL_ACCEPTED', 'terminalCode': 'COMPLETE', 'cleanupStatus': 'PROVEN'})
+        # The module's own literals, never the frame's decoded text.
+        self.assertIs(facts['terminalCode'], next(code for code in proxy._OUTCOME_CODES if code == 'COMPLETE'))
+        # A second stop returns the stored receipt; that is the branch that decided it.
+        self.assertEqual(authority.stop_owned(60000)['status'], 'STOPPED')
+        self.assertEqual(self.facts(authority), dict(self.NONE, stopPath='STORED'))
+
+    def test_an_uncertain_cleanup_keeps_timeout_and_is_named(self):
+        """Boot 5's stop, as the accessor now records it."""
+        authority, child, _ = self.authority()
+        self.terminal(child, code='CLEANUP_UNCERTAIN', cleanupStatus='UNCERTAIN')
+        self.assertEqual(authority.stop_owned(60000)['status'], 'TIMEOUT')
+        self.assertEqual(self.facts(authority), {'stopPath': 'TERMINAL_ACCEPTED', 'terminalCode': 'CLEANUP_UNCERTAIN',
+                                                 'cleanupStatus': 'UNCERTAIN'})
+
+    def test_each_branch_that_decides_is_named(self):
+        def write_denied(authority, child, kernel):
+            def write(owned, data):
+                if data != b'STOP': raise OSError('inert write')
+                return child.write(owned, data)
+            kernel.write_proxy_frame = write
+        def expired(authority, child, kernel):
+            # The binding's expiry (190) reached: the client refuses its STOP request.
+            clock.samples, clock.last = [], (190, 10)
+        cases = (
+            ('RECEIPT', lambda a, c, k: setattr(k, 'terminal_receipt', lambda owned: {'status': 'EXITED'}), 'STOPPED'),
+            ('RECEIPT_DENIED', lambda a, c, k: setattr(k, 'terminal_receipt', lambda owned: {'status': 'KILLED'}),
+             'TIMEOUT'),
+            ('REQUEST_DENIED', expired, 'TIMEOUT'),
+            ('WRITE_DENIED', write_denied, 'TIMEOUT'),
+            ('READ_FAILED', lambda a, c, k: self.terminal(c, drop=True), 'TIMEOUT'),
+            ('FRAME_REFUSED', lambda a, c, k: self.terminal(c, code='NOT_AN_OUTCOME'), 'TIMEOUT'),
+        )
+        for path, setup, status in cases:
+            with self.subTest(path=path):
+                clock = Clock()
+                authority, child, kernel = self.authority(clock)
+                setup(authority, child, kernel)
+                self.assertEqual(authority.stop_owned(60000)['status'], status)
+                self.assertEqual(self.facts(authority), dict(self.NONE, stopPath=path))
+        with self.subTest(path='START_FAILED'):
+            authority, _, _ = self.authority()
+            with mock.patch.object(topology.CleanupBudget, 'start_terminal', side_effect=RuntimeError('inert')):
+                self.assertEqual(authority.stop_owned(60000)['status'], 'TIMEOUT')
+            self.assertEqual(self.facts(authority), dict(self.NONE, stopPath='START_FAILED'))
+        with self.subTest(path='BUSY'):
+            authority, _, _ = self.authority()
+            authority._lock.acquire()
+            try:
+                self.assertEqual(authority.stop_owned(60000)['status'], 'TIMEOUT')
+            finally:
+                authority._lock.release()
+            self.assertEqual(self.facts(authority), dict(self.NONE, stopPath='BUSY'))
+        for remaining in (-1, 60001, True, '1'):
+            with self.subTest(path='ARGUMENT_DENIED', remaining=remaining):
+                authority, _, _ = self.authority()
+                with self.assertRaisesRegex(topology.TopologyError, '^CLEANUP_UNCERTAIN$'):
+                    authority.stop_owned(remaining)
+                self.assertEqual(self.facts(authority), dict(self.NONE, stopPath='ARGUMENT_DENIED'))
+
+    def test_only_a_measure_seal_reads_them(self):
+        authority, _, _ = self.authority()
+        authority.stop_owned(60000)
+        for seal in (None, object(), 'seal', confinement.MeasureSeal):
+            with self.subTest(seal=seal), self.assertRaisesRegex(topology.TopologyError, '^MEASURE_DENIED$'):
+                authority.observe_stop(seal)
+
+
 if __name__ == '__main__':
     unittest.main()
