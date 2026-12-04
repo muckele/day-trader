@@ -353,7 +353,7 @@ class ProbeHookTests(unittest.TestCase):
                 if measuring:
                     self.assertEqual(len(frames), 1)
                     self.assertEqual(cf.failure_frame_value(self, frames[0]),
-                                     {'errno': 2, 'kind': 'FileNotFoundError', 'step': 'PROBE_FIXTURE'})
+                                     {'errno': 2, 'kind': 'FileNotFoundError', 'site': None, 'step': 'PROBE_FIXTURE'})
                     self.assertNotIn(b'secret', frames[0])
                     self.assertEqual((epoch.rows[k]['status'], epoch.rows[k + 1]['status']), ('FAILED', 'OBSERVED'))
                 else:
@@ -967,7 +967,9 @@ class MeasurementCompositionTests(unittest.TestCase):
                        for role in ('CONTROLLER', 'BROWSER', 'VERIFIER', 'PROXY')],
             'probeSpawns': [dict(spawn, role='BROWSER', exitCode=None),
                             dict(spawn, role='CONTROLLER', readyMs=None, waitingMs=None, outcome='ROLE_START_FAILED',
-                                 exitCode=78, failure={'errno': 2, 'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB'})]})
+                                 exitCode=78, failure=dict(
+                                     {'errno': None, 'kind': 'FD_DENIED', 'step': 'ATTESTATION', 'site': 'STDIO_LINK'},
+                                     **{key: value for key, value in mt.CANNED_SITE.items() if key != 'check'}))]})
         m14 = run.value_of('M14')
         self.assertEqual((m14['ended'], len(m14['rows']), m14['rows'][1]['status'], m14['rows'][1]['errno']),
                          (None, len(CATALOGUE), 'FAILED', 38))

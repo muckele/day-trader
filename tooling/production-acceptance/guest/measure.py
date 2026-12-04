@@ -437,13 +437,25 @@ def _m12(composed):
 def _spawn_row(row):
     """One spawn of M13: its role, ready-frame and WAITING times from the fork, outcome (WAITING or the failure's kind),
     the child's own exit code when it ended by itself (negative for a signal), and (Task 22, S2-R95) the failure frame
-    it sent before exec ({kind, errno, step}) or the parent's refusal of a malformed one (frameRefusal)."""
+    it sent before exec ({kind, errno, step, site}; Task 22b's site) or the parent's refusal of a malformed one
+    (frameRefusal)."""
     failure = row['failure']
     return {'role': _token(row['role']), 'readyMs': row['readyMs'], 'waitingMs': row['waitingMs'],
             'outcome': _optional_token(row['outcome']), 'exitCode': row['exitCode'],
-            'failure': None if failure is None else {'kind': _token(failure['kind']), 'errno': failure['errno'],
-                                                     'step': _token(failure['step'])},
+            'failure': None if failure is None else _frame_failure(failure),
             'frameRefusal': _optional_token(row['frameRefusal'])}
+
+
+def _frame_failure(failure):
+    """A failure frame's {kind, errno, step, site}: Task 22b (S2-R96) flattens its site into it, so the record stays
+    within its depth: `site` is the site's check (null without one), and the site's own counts, fixed classes and
+    booleans sit beside it under their own names (none of which is kind, errno, step or site)."""
+    site = failure['site']
+    value = {'kind': _token(failure['kind']), 'errno': failure['errno'], 'step': _token(failure['step']),
+             'site': None if site is None else _token(site['check'])}
+    if site is not None:
+        value.update((key, _token(item) if type(item) is str else item) for key, item in site.items() if key != 'check')
+    return value
 
 
 def _m13(composed):

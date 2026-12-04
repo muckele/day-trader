@@ -1254,10 +1254,11 @@ VIEW_BIND_SOURCES=('opt','usr','lib','etc')
 # frame names. CHILD_STDIO is spawn_waiting's inner child before its port exists; CHILD_ENTRY the entry's own checks
 # before its first port step (exec_role's launch re-preparation); VIEW_* establish_views (VIEW_BIND_<SOURCE> each
 # VIEW_BIND_SOURCES bind and its read-only remount); then the port's later methods; PROBE_FIXTURE and READY are the
-# probe family's own placement and ready frame (a role's READY is write_ready); EXEC is execve itself.
+# probe family's own placement and ready frame (a role's READY is write_ready); EXEC is execve itself. VIEW_STDIO
+# (Task 22b, S2-R96) is the view's own stdio, after the detach.
 PRE_EXEC_STEPS=('CHILD_STDIO','CHILD_ENTRY','VIEW_SETSID','VIEW_PRIVATE','VIEW_ROOT','VIEW_ROOT_BIND',
                 *('VIEW_BIND_'+directory.upper() for directory in VIEW_BIND_SOURCES),'VIEW_STATE','VIEW_SHM',
-                'VIEW_CRASH','VIEW_NULL','VIEW_PIVOT','VIEW_DETACH','VIEW_PROC','VIEW_RLIMIT','CLOSE_FDS',
+                'VIEW_CRASH','VIEW_NULL','VIEW_PIVOT','VIEW_DETACH','VIEW_STDIO','VIEW_PROC','VIEW_RLIMIT','CLOSE_FDS',
                 'DROP_CREDENTIALS','CLEAR_CAPABILITIES','NO_NEW_PRIVS','SECCOMP','INSPECT_PROGRAMS','ATTESTATION',
                 'STORAGE','PROBE_FIXTURE','READY','EXEC')
 
@@ -1333,6 +1334,18 @@ class NativeChildPort:
         except OSError: _fail('VIEW_OLD_ROOT_DETACH_FAILED')
         try: b.os.chdir('/')
         except OSError: _fail('VIEW_PIVOT_FAILED')
+        # Task 22b (ruling S2-R96): stdio is the view's own /dev/null. spawn_waiting's inner child opened FD0..2 before
+        # the view, on this namespace's copy of the devtmpfs mount, which the detach above disconnected: linux-6.8's
+        # d_path of such a descriptor stops at that mount's root and reads "/null" (fs/d_path.c:104-138; Task 21 boot 2),
+        # which the attestation's FD0..2 check refuses. Reopened here through the view's /dev/null bind, with the inner
+        # child's own flags (the spare close-on-exec), dup2'd onto FD0..2 (inheritable), the spare closed. FD0..4 are
+        # open, so the spare is at least FD5; anything below is FD_DENIED, never dup2'd onto itself.
+        self.step='VIEW_STDIO'
+        null=b.os.open('/dev/null',2|524288|32768)
+        try:
+            if null<5: _fail('FD_DENIED')
+            for fd in (0,1,2): b.os.dup2(null,fd,inheritable=True)
+        finally: b.os.close(null)
         self.step='VIEW_PROC'
         b.syscall(40,b'proc',b'/proc',b'proc',2|4|8,None)
         self.step='VIEW_RLIMIT'
@@ -1462,12 +1475,13 @@ def _view_mount_points(role):
 # digest, then the fixed 32-byte storage digest.
 _READY_FRAME_BYTES=64+32
 # Task 22 (ruling S2-R95): a measured child's failure frame, written on the ready pipe when it fails between fork and
-# exec: FAIL, then the canonical JSON object {errno, kind, step} padded with spaces to a fixed length, the ready frame's
-# 96 bytes plus 64 (a ready frame's first 64 bytes are lower-case hex, so FAIL never begins one). kind is the failure's
-# fixed kind (failure_kind), step one of PRE_EXEC_STEPS, errno the original OSError's integer or null. It holds no pid,
-# path text or message. Only a measured spawn's child writes one (_FailureReporter); a gate spawn's child never does.
+# exec: FAIL, then the canonical JSON object {errno, kind, site, step} padded with spaces to a fixed length, the ready
+# frame's 96 bytes plus 160 (a ready frame's first 64 bytes are lower-case hex, so FAIL never begins one). kind is the
+# failure's fixed kind (failure_kind), step one of PRE_EXEC_STEPS, errno the original OSError's integer or null, site
+# (Task 22b, S2-R96) the measure-only detail of an FD_DENIED at ATTESTATION (_attestation_site) or null. It holds no
+# pid, path text or message. Only a measured spawn's child writes one (_FailureReporter); a gate spawn's never does.
 _FAILURE_FRAME=b'FAIL'
-_FAILURE_FRAME_BYTES=_READY_FRAME_BYTES+64
+_FAILURE_FRAME_BYTES=_READY_FRAME_BYTES+160
 # The frame's integer bound (the measurement record's: JSON safe integer, 2**53 - 1), a policy bound, not a Linux value.
 _FAILURE_ERRNO_LIMIT=9007199254740991
 
@@ -1493,27 +1507,29 @@ def _failure_errno(error):
     return None
 
 
-def failure_frame(step,error):
-    """Task 22 (S2-R95): the one failure frame of a child that failed at STEP with ERROR (_FAILURE_FRAME_BYTES)."""
+def failure_frame(step,error,site=None):
+    """Task 22 (S2-R95): the one failure frame of a child that failed at STEP with ERROR (_FAILURE_FRAME_BYTES), with
+    (Task 22b, S2-R96) SITE, an _attestation_site or null."""
     origin=_failure_origin(error)
-    body=json.dumps({'errno':_failure_errno(origin),'kind':failure_kind(origin),'step':step},
+    body=json.dumps({'errno':_failure_errno(origin),'kind':failure_kind(origin),'site':site,'step':step},
                     separators=(',',':'),sort_keys=True).encode('ascii')
     if len(_FAILURE_FRAME)+len(body)>_FAILURE_FRAME_BYTES:
-        body=json.dumps({'errno':None,'kind':'FAILURE_FRAME_LIMIT','step':None},separators=(',',':'),
+        body=json.dumps({'errno':None,'kind':'FAILURE_FRAME_LIMIT','site':None,'step':None},separators=(',',':'),
                         sort_keys=True).encode('ascii')
     return _FAILURE_FRAME+body.ljust(_FAILURE_FRAME_BYTES-len(_FAILURE_FRAME),b' ')
 
 
 def _failure_facts(frame):
-    """The parent's strict reading of one failure frame: {errno, kind, step} when FRAME is exactly one (its length, its
-    prefix, canonical JSON of exactly those keys, space padding, a step of PRE_EXEC_STEPS, a kind by the one code rule
-    or a class name, errno a non-negative integer within the bound or null); else None."""
+    """The parent's strict reading of one failure frame: {errno, kind, site, step} when FRAME is exactly one (its length,
+    its prefix, canonical JSON of exactly those keys, space padding, a step of PRE_EXEC_STEPS, a kind by the one code
+    rule or a class name, errno a non-negative integer within the bound or null, a site of one exact shape or null,
+    _site_valid); else None."""
     if type(frame) is not bytes or len(frame)!=_FAILURE_FRAME_BYTES or frame[:len(_FAILURE_FRAME)]!=_FAILURE_FRAME:
         return None
     body=frame[len(_FAILURE_FRAME):].rstrip(b' ')
     try: value=json.loads(body.decode('ascii'))
     except (ValueError,UnicodeError,RecursionError): return None
-    if (type(value) is not dict or set(value)!={'errno','kind','step'}
+    if (type(value) is not dict or set(value)!={'errno','kind','site','step'} or not _site_valid(value['site'])
             or json.dumps(value,separators=(',',':'),sort_keys=True).encode('ascii')!=body
             or value['step'] not in PRE_EXEC_STEPS or type(value['kind']) is not str
             or not (failure_code(value['kind']) or FAILURE_NAME.fullmatch(value['kind']))
@@ -1538,14 +1554,18 @@ class _FailureReporter:
         except Exception: pass
         try: return self.entry(port)
         except Exception as error:
-            if getattr(port,'ready_fd',None) is not None: self.report(getattr(port,'step',None),error)
+            if getattr(port,'ready_fd',None) is not None: self.report(getattr(port,'step',None),error,port)
             raise
 
-    def report(self,step,error):
-        """One frame, once; a failed write changes nothing."""
+    def report(self,step,error,port=None):
+        """One frame, once; a failed write changes nothing. Task 22b (S2-R96): an FD_DENIED at ATTESTATION carries the
+        site the child's own /proc shows now (_attestation_site, PORT's)."""
         if self.written: return
         self.written=True
-        try: self.b.os.write(self.ready,failure_frame(step,error))
+        try:
+            site=(_attestation_site(port) if port is not None and step=='ATTESTATION'
+                  and failure_kind(_failure_origin(error))=='FD_DENIED' else None)
+            self.b.os.write(self.ready,failure_frame(step,error,site))
         except BaseException: pass
 
     def report_unstarted(self,error):
@@ -1560,7 +1580,7 @@ def report_failure(port):
     try:
         reporter=getattr(port,'failure_reporter',None)
         if type(reporter) is _FailureReporter and getattr(port,'ready_fd',None) is not None:
-            reporter.report(getattr(port,'step',None),sys.exc_info()[1])
+            reporter.report(getattr(port,'step',None),sys.exc_info()[1],port)
     except Exception: pass
 
 
@@ -1770,6 +1790,69 @@ _RUNTIME_FD_KINDS={
 # Above FD4 PROXY holds only its own kinds (compB M-2), and a Node role only its S10 profile's.
 _PROXY_RUNTIME_KINDS=frozenset(kind for kind in _RUNTIME_FD_KINDS if kind.startswith('PROXY_'))
 _SELECTOR_KINDS=frozenset(('PROXY_STOP_SELECTOR','PROXY_CONNECT_SELECTOR'))
+# Task 22b (ruling S2-R96), measure only: the site of a failure frame's FD_DENIED at ATTESTATION (_attestation_site):
+# which local descriptor check of _native_observe refuses, with only counts, fixed link classes (the M12 classes, at most
+# _SITE_CLASS_LIMIT, '+'-joined) and booleans; never a path, pid, inode, device number or link text. Each check's exact
+# keys and their types.
+_SITE_CLASSES=frozenset(NODE_RUNTIME_KINDS)|{'PIPE_OTHER','SOCKET','ANON_INODE_OTHER','PATH','OTHER','UNREADABLE'}
+_SITE_CLASS_LIMIT=4
+_SITE_SHAPES=MappingProxyType({
+    'SET_MISSING':{'missing':int},
+    'SET_EXTRA':{'extra':int,'classes':str},
+    'STDIO_LINK':{'fd%d%s'%(fd,name):bool for fd in (0,1,2) for name in ('Link','Device')},
+    'CHANNEL_LINK':{'fd3Pipe':bool,'fd4Pipe':bool,'distinct':bool},
+    'CHANNEL_FLAGS':{'fd3Read':bool,'fd4Write':bool},
+    'NONE':{},
+    'UNREADABLE':{}})
+
+
+def _site_valid(site):
+    """True when SITE is null or one exact site shape: its check, exactly that check's keys, each of its type; counts
+    within the frame's bound (SET_MISSING at least one missing, SET_EXTRA at least two extra); classes 1 to
+    _SITE_CLASS_LIMIT fixed classes, as many as the extras up to the limit."""
+    if site is None: return True
+    if type(site) is not dict or site.get('check') not in _SITE_SHAPES: return False
+    shape=_SITE_SHAPES[site['check']]
+    if set(site)!={'check',*shape} or any(type(site[key]) is not kind for key,kind in shape.items()): return False
+    if 'missing' in shape and not 1<=site['missing']<=_FAILURE_ERRNO_LIMIT: return False
+    if 'extra' in shape:
+        names=site['classes'].split('+')
+        if (not 2<=site['extra']<=_FAILURE_ERRNO_LIMIT or len(names)!=min(site['extra'],_SITE_CLASS_LIMIT)
+                or any(name not in _SITE_CLASSES for name in names)): return False
+    return True
+
+
+def _attestation_site(port):
+    """Task 22b (S2-R96), measure only: replay _native_observe's local descriptor checks (local=True: the set, FD0..2's
+    link, FD3/FD4's links, their directions) in their order over this child's own /proc, and return the first that
+    refuses as a site: SET_MISSING (how many of FD0..4 and the pins are absent), SET_EXTRA (how many others, the classes
+    of the first _SITE_CLASS_LIMIT), STDIO_LINK (per FD0..2: does its link read /dev/null; is it a character device with
+    the view /dev/null's st_rdev), CHANNEL_LINK, CHANNEL_FLAGS, NONE when all pass, UNREADABLE when the replay itself
+    cannot read. It runs in the failed child right after the refusal, before its exit, with nothing opened between."""
+    try:
+        b=port.b; base='/proc/'+str(b.os.getpid())
+        expected={str(fd) for fd in range(5)}|{str(fd) for fd in port.pins.values()}
+        listed={fd for fd in b.os.listdir(base+'/fd') if _native_fd_exists(b,base,fd)}
+        if not expected<=listed: return {'check':'SET_MISSING','missing':len(expected-listed)}
+        extra=sorted(listed-expected,key=_fd_number)
+        if len(extra)>1:
+            return {'check':'SET_EXTRA','extra':len(extra),
+                    'classes':'+'.join(_waiting_row(b,base,name)[1] for name in extra[:_SITE_CLASS_LIMIT])}
+        null=b.os.stat('/dev/null'); stdio={}
+        for fd in (0,1,2):
+            node=b.os.fstat(fd)
+            stdio['fd%dLink'%fd]=b.os.readlink(base+'/fd/'+str(fd))=='/dev/null'
+            stdio['fd%dDevice'%fd]=bool(_statmod.S_ISCHR(node.st_mode)) and node.st_rdev==null.st_rdev
+        if not all(stdio['fd%dLink'%fd] for fd in (0,1,2)): return {'check':'STDIO_LINK',**stdio}
+        links=[b.os.readlink(base+'/fd/'+str(fd)) for fd in (3,4)]
+        pipes=[re.fullmatch(r'pipe:\[\d+\]',link) is not None for link in links]
+        if not all(pipes) or links[0]==links[1]:
+            return {'check':'CHANNEL_LINK','fd3Pipe':pipes[0],'fd4Pipe':pipes[1],'distinct':links[0]!=links[1]}
+        directions=[fdinfo_facts(b.read_file(base+'/fdinfo/'+str(fd),4096))[0]&3==direction
+                    for fd,direction in ((3,0),(4,1))]
+        if not all(directions): return {'check':'CHANNEL_FLAGS','fd3Read':directions[0],'fd4Write':directions[1]}
+        return {'check':'NONE'}
+    except Exception: return {'check':'UNREADABLE'}
 # Kinds whose device:inode may repeat, each only within its class: distinct epoll selectors may share one anonymous
 # inode; every anonymous-inode Node kind is the one singleton anon inode (linux-6.8 fs/anon_inodes.c:97, :147, :237);
 # a pipe's two ends are one inode (fs/pipe.c:947-958).

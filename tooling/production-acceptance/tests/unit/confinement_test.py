@@ -686,7 +686,7 @@ class InertBindings:
     def __init__(self):
         self.calls=[]; self.clock=0; self.answer=0
         def record(name):
-            def call(*args):
+            def call(*args,**keywords):   # Task 22b: dup2's inheritable keyword (VIEW_STDIO); recorded by position only
                 self.calls.append((name,args))
                 if name=='waitpid': return (0,0)
                 if name=='getpid': return 201
@@ -1632,6 +1632,7 @@ class ConfinementTests(unittest.TestCase):
         b.os.chown=lambda *a:record(('chown',a))
         b.os.chroot=lambda path:record(('chroot',(path,)))
         b.os.open=lambda *a:record(('open',a),99)
+        b.os.dup2=lambda fd,target,inheritable=True:record(('dup2',(fd,target,inheritable)))
         b.syscall=lambda nr,*args:record((nr,args),0)
         return b,launch,c.NativeChildPort(b,launch,{})
     def test_establish_views_pivots_into_self_bound_root_and_detaches_old_root(self):
@@ -1661,8 +1662,12 @@ class ConfinementTests(unittest.TestCase):
                 inside=[i for i,e in enumerate(b.calls) if e[0]==40 and i!=bind and under(e[1][1])]
                 self.assertTrue(inside)
                 self.assertEqual([i for i in inside if not bind<i<enter],[])
+                # Task 22b (S2-R96): VIEW_STDIO, after the detach and chdir('/') and before /proc: the view's own
+                # /dev/null onto FD0..2 (inheritable), the spare closed.
                 self.assertEqual(b.calls[enter:],[
                     ('chdir',(R,)),(41,(b'.',b'.')),(39,(b'.',2)),('chdir',('/',)),
+                    ('open',('/dev/null',2|524288|32768)),('dup2',(99,0,True)),('dup2',(99,1,True)),('dup2',(99,2,True)),
+                    ('close',(99,)),
                     (40,(b'proc',b'/proc',b'proc',14,None)),
                     ('setrlimit',(b.resource.RLIMIT_CORE,(0,0))),('setrlimit',(b.resource.RLIMIT_NOFILE,(4096,4096)))])
                 self.assertEqual([e for e in b.calls if e[0]==41],[(41,(b'.',b'.'))])
@@ -2400,20 +2405,21 @@ class ConfinementTests(unittest.TestCase):
 
 # --- Task 22 (ruling S2-R95): the view's one bind list, and a measured child's pre-exec failure frame ----------------
 # The failure frame as these tests read it, independently of confinement's own parser: b'FAIL', then the canonical
-# JSON object {errno, kind, step}, padded with spaces to FAILURE_FRAME_BYTES (the ready frame's 96 bytes plus 64).
-FAILURE_FRAME_BYTES = 160
+# JSON object {errno, kind, site, step}, padded with spaces to FAILURE_FRAME_BYTES (the ready frame's 96 bytes plus 160;
+# Task 22b, S2-R96: wider for the measure-only site of an FD_DENIED at ATTESTATION, null otherwise).
+FAILURE_FRAME_BYTES = 256
 # The image these tests stand for (Ubuntu 24.04.3 arm64): /opt, /usr and /etc are directories, /lib is a link to usr/lib
 # and there is no /lib64. A bind of /lib follows the link, so the view's /lib mount shows root /usr/lib in mountinfo.
 IMAGE_MOUNT_ROOTS = {'lib': '/usr/lib'}
 
 
 def failure_frame_value(test, data):
-    """The {errno, kind, step} of one failure frame DATA, after checking its exact form."""
+    """The {errno, kind, site, step} of one failure frame DATA, after checking its exact form."""
     test.assertEqual((len(data), data[:4]), (FAILURE_FRAME_BYTES, b'FAIL'))
     body = data[4:].rstrip(b' ')
     value = json.loads(body.decode('ascii'))
     test.assertEqual(json.dumps(value, separators=(',', ':'), sort_keys=True).encode('ascii'), body)
-    test.assertEqual(set(value), {'errno', 'kind', 'step'})
+    test.assertEqual(set(value), {'errno', 'kind', 'site', 'step'})
     return value
 
 
@@ -2430,6 +2436,7 @@ def view_effects(b, fail=None):
     b.os.chown = lambda *a: record(('chown', a))
     b.os.open = lambda *a: record(('open', a), 99)
     b.os.setsid = lambda: record(('setsid', ()))
+    b.os.dup2 = lambda fd, target, inheritable=True: record(('dup2', (fd, target, inheritable)))
     b.resource.setrlimit = lambda *a: record(('setrlimit', a))
     b.syscall = lambda nr, *args: record((nr, args), 0)
 
@@ -2542,7 +2549,7 @@ class PreExecFailureFrameTests(unittest.TestCase):
         writes, exits = inner_child(launch, entry, measuring=True, install=install)
         frames = [data for fd, data in writes if fd == 27]
         self.assertEqual(len(frames), 1, writes)
-        self.assertEqual(failure_frame_value(self, frames[0]), {'errno': 2, 'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB'})
+        self.assertEqual(failure_frame_value(self, frames[0]), {'errno': 2, 'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB', 'site': None})
         for text in (b'/lib', b'secret', b'inert', b'701', b'501'):
             self.assertNotIn(text, frames[0])
         self.assertEqual(exits[:1], [78])
@@ -2556,7 +2563,7 @@ class PreExecFailureFrameTests(unittest.TestCase):
         writes, exits = inner_child(launch, lambda port: None, measuring=True, stdio_fault=OSError(24, 'inert stdio'))
         frames = [data for fd, data in writes if fd == 27]
         self.assertEqual(len(frames), 1, writes)
-        self.assertEqual(failure_frame_value(self, frames[0]), {'errno': 24, 'kind': 'OSError', 'step': 'CHILD_STDIO'})
+        self.assertEqual(failure_frame_value(self, frames[0]), {'errno': 24, 'kind': 'OSError', 'step': 'CHILD_STDIO', 'site': None})
         writes, _ = inner_child(launch, lambda port: None, measuring=False, stdio_fault=OSError(24, 'inert stdio'))
         self.assertEqual([w for w in writes if w[0] == 27], [])
 
@@ -2587,6 +2594,7 @@ class PreExecFailureFrameTests(unittest.TestCase):
             (lambda e: e[0] == 40 and e[1][0] == b'/dev/null', 'VIEW_NULL'),
             (lambda e: e == (41, (b'.', b'.')), 'VIEW_PIVOT'),
             (lambda e: e == (39, (b'.', 2)), 'VIEW_DETACH'),
+            (lambda e: e[0] == 'open' and e[1][0] == '/dev/null', 'VIEW_STDIO'),
             (lambda e: e[0] == 40 and e[1][0] == b'proc', 'VIEW_PROC'),
             (lambda e: e[0] == 'setrlimit', 'VIEW_RLIMIT')]
         for effect, name in view:
@@ -2635,11 +2643,11 @@ class PreExecFailureFrameTests(unittest.TestCase):
         replaced = raised(c.ConfinementError('ROLE_START_FAILED'), FileNotFoundError(2, 'x' * 500))
         coded = raised(c.ConfinementError('VIEW_PIVOT_FAILED'), PermissionError(1, 'inert'))
         caused = raised(c.ConfinementError('TSYNC_FAILED'), OSError(22, 'inert'), cause=True)
-        cases = [(replaced, {'errno': 2, 'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB'}),
-                 (coded, {'errno': 1, 'kind': 'VIEW_PIVOT_FAILED', 'step': 'VIEW_BIND_LIB'}),
-                 (caused, {'errno': 22, 'kind': 'TSYNC_FAILED', 'step': 'VIEW_BIND_LIB'}),
-                 (c.ConfinementError('ROLE_DENIED'), {'errno': None, 'kind': 'ROLE_DENIED', 'step': 'VIEW_BIND_LIB'}),
-                 (ValueError('free text /secret'), {'errno': None, 'kind': 'ValueError', 'step': 'VIEW_BIND_LIB'})]
+        cases = [(replaced, {'errno': 2, 'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB', 'site': None}),
+                 (coded, {'errno': 1, 'kind': 'VIEW_PIVOT_FAILED', 'step': 'VIEW_BIND_LIB', 'site': None}),
+                 (caused, {'errno': 22, 'kind': 'TSYNC_FAILED', 'step': 'VIEW_BIND_LIB', 'site': None}),
+                 (c.ConfinementError('ROLE_DENIED'), {'errno': None, 'kind': 'ROLE_DENIED', 'step': 'VIEW_BIND_LIB', 'site': None}),
+                 (ValueError('free text /secret'), {'errno': None, 'kind': 'ValueError', 'step': 'VIEW_BIND_LIB', 'site': None})]
         for error, expected in cases:
             with self.subTest(expected=expected):
                 data = frame('VIEW_BIND_LIB', error)
@@ -2650,7 +2658,7 @@ class PreExecFailureFrameTests(unittest.TestCase):
         """(3) A measured spawn whose ready pipe holds one failure frame, then EOF: RoleStartFailure, and the spawn record
         keeps {kind, errno, step} (failure), with no ready time. Every malformed frame is the parent's own refusal
         (frameRefusal FAILURE_FRAME_DENIED) and records nothing of it. The outcome is ROLE_START_FAILED either way."""
-        good = {'errno': 2, 'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB'}
+        good = {'errno': 2, 'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB', 'site': None}
         kernel, launch, _ = spawn_reading(failure_bytes(good), measuring=True)
         with self.assertRaises(c.RoleStartFailure): kernel.spawn_waiting(launch, lambda port: None)
         record = kernel._measure.spawns[-1]
@@ -2663,7 +2671,7 @@ class PreExecFailureFrameTests(unittest.TestCase):
             'padding not spaces': failure_bytes(good, padding=b'\0'),
             'not canonical': b'FAIL' + body.replace(b',', b', ', 1) + b' ' * (FAILURE_FRAME_BYTES - 5 - len(body)),
             'another key': failure_bytes(dict(good, pid=701)),
-            'a key missing': failure_bytes({'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB'}),
+            'a key missing': failure_bytes({'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB', 'site': None}),
             'a step outside the set': failure_bytes(dict(good, step='VIEW_BIND_LIB64')),
             'a lower-case step': failure_bytes(dict(good, step='view_bind_lib')),
             'a kind that is no code or name': failure_bytes(dict(good, kind='no such file')),
@@ -2687,7 +2695,7 @@ class PreExecFailureFrameTests(unittest.TestCase):
         behind it records no failure and no refusal."""
         view = StorageView('BROWSER', [])
         ready = b'd' * 64 + view.digest()
-        late = {'errno': 13, 'kind': 'PermissionError', 'step': 'EXEC'}
+        late = {'errno': 13, 'kind': 'PermissionError', 'step': 'EXEC', 'site': None}
         kernel, launch, _ = spawn_reading(ready + failure_bytes(late), measuring=True, result=b'', view=view)
         with self.assertRaises(c.RoleStartFailure): kernel.spawn_waiting(launch, lambda port: None)
         record = kernel._measure.spawns[-1]
@@ -2701,7 +2709,7 @@ class PreExecFailureFrameTests(unittest.TestCase):
     def test_a_gate_parent_reads_a_failure_frame_as_today(self):
         """(3) GATE: a spawn that is not measured reads the ready pipe exactly as before: 96 bytes, refused by the digest
         check (ROLE_START_FAILED, RoleStartFailure); it parses no failure frame, reads nothing more, and records nothing."""
-        good = {'errno': 2, 'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB'}
+        good = {'errno': 2, 'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB', 'site': None}
         kernel, launch, reads = spawn_reading(failure_bytes(good), measuring=False)
         with self.assertRaises(c.RoleStartFailure): kernel.spawn_waiting(launch, lambda port: None)
         self.assertEqual(reads, [(26, failure_bytes(good)[:96])])
@@ -2710,7 +2718,7 @@ class PreExecFailureFrameTests(unittest.TestCase):
     def test_the_probe_epoch_row_takes_the_spawn_failure(self):
         """(3) M14: a measured kernel port gives a failed spawn's failure-frame step and errno and the child's own exit
         code (measured_failure), for the probe epoch's row; an unmeasured port gives none."""
-        good = {'errno': 2, 'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB'}
+        good = {'errno': 2, 'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB', 'site': None}
         kernel, launch, _ = spawn_reading(failure_bytes(good), measuring=True)
         with self.assertRaises(c.RoleStartFailure) as failure: kernel.spawn_waiting(launch, lambda port: None)
         facts = getattr(kernel, 'measured_failure', lambda owned: None)
@@ -2719,6 +2727,180 @@ class PreExecFailureFrameTests(unittest.TestCase):
         kernel, launch, _ = spawn_reading(failure_bytes(good), measuring=False)
         with self.assertRaises(c.RoleStartFailure) as failure: kernel.spawn_waiting(launch, lambda port: None)
         self.assertIsNone(getattr(kernel, 'measured_failure', lambda owned: None)(failure.exception.owned))
+
+# Task 22b (ruling S2-R96): where FD0..2 point once the view is entered. spawn_waiting's inner child opens /dev/null and
+# dups it onto FD0..2 before the view exists, on the bootstrap mount namespace's copy of the devtmpfs mount; the
+# pivot's umount2(".", MNT_DETACH) detaches that copy, and linux-6.8's d_path of a descriptor on a detached mount stops at
+# the mount's root (fs/d_path.c:104-138 as the Task 21 boot 2 diagnosis transcribes it), so /proc/<pid>/fd/N reads
+# "/null", whoever reads it. A descriptor opened through the view's own /dev/null bind reads "/dev/null", inside the
+# view and from the bootstrap alike. These tests' fixtures take the text from what the code does (stdio_origin).
+STDIO_LINK_TEXT = {'VIEW': '/dev/null', 'BEFORE_PIVOT': '/null'}
+NULL_RDEV = 259   # test value for /dev/null's device number (st_rdev); compared, never spelled by the guest code
+VIEW_STDIO_FLAGS = 2 | 524288 | 32768   # the inner child's own /dev/null open flags (spawn_waiting), test literal
+
+
+def stdio_origin(role):
+    """'VIEW' when the code's establish_views, run over recording effects, opens /dev/null after the old root's detach and
+    dup2s it onto FD0, FD1 and FD2 (inheritable); else 'BEFORE_PIVOT': stdio stays what spawn_waiting opened."""
+    b = InertBindings(); view_effects(b)
+    launch = c.prepare_role(role, c.RoleConfig(ConfinementTests().config(), c.role_fds(role, RUN)))
+    c.NativeChildPort(b, launch, {}).establish_views(launch.views)
+    after = b.calls[b.calls.index((39, (b'.', 2))) + 1:]
+    opened = [i for i, e in enumerate(after) if e[0] == 'open' and e[1][0] == '/dev/null']
+    if not opened: return 'BEFORE_PIVOT'
+    dups = {e[1][1] for e in after[opened[0]:] if e[0] == 'dup2' and e[1][2] is True}
+    return 'VIEW' if {0, 1, 2} <= dups else 'BEFORE_PIVOT'
+
+
+class ViewStdioTests(unittest.TestCase):
+    """Task 22b (ruling S2-R96): the view's own stdio (VIEW_STDIO), the literal link text of FD0..2 after the pivot, the
+    ready pipe in the child's own listing, and the measure-only site of an FD_DENIED failure frame."""
+
+    def view(self, role, fail=None):
+        b = InertBindings(); view_effects(b, fail)
+        launch = c.prepare_role(role, c.RoleConfig(ConfinementTests().config(), c.role_fds(role, RUN)))
+        return b, launch, c.NativeChildPort(b, launch, {})
+
+    def test_view_stdio_reopens_dev_null_through_the_view_after_the_detach(self):
+        """(1) After umount2(".", MNT_DETACH) and chdir("/"), and before /proc: open /dev/null (the view's own bind) with
+        the inner child's flags, dup2 it onto FD0, FD1, FD2 (inheritable), close the spare. Nothing before the detach
+        opens /dev/null itself (the VIEW_NULL node is the view root's). A spare below FD5 is FD_DENIED with no dup2 and
+        still closed; an open that fails is named VIEW_STDIO."""
+        for role in c.UIDS:
+            with self.subTest(role=role):
+                b, launch, port = self.view(role)
+                port.establish_views(launch.views)
+                calls = b.calls
+                detach = calls.index((39, (b'.', 2)))
+                self.assertEqual(calls[detach + 1:detach + 7], [
+                    ('chdir', ('/',)), ('open', ('/dev/null', VIEW_STDIO_FLAGS)),
+                    ('dup2', (99, 0, True)), ('dup2', (99, 1, True)), ('dup2', (99, 2, True)), ('close', (99,))])
+                self.assertEqual(calls[detach + 7][0], 40)
+                self.assertEqual(calls[detach + 7][1][:2], (b'proc', b'/proc'))
+                self.assertEqual([e for e in calls[:detach] if e[0] == 'open' and e[1][0] == '/dev/null'], [])
+                self.assertEqual([e for e in calls if e[0] == 'dup2'], [('dup2', (99, fd, True)) for fd in (0, 1, 2)])
+        b, launch, port = self.view('BROWSER')
+        b.os.open = lambda *a: (b.calls.append(('open', a)), 2)[1] if a[0] == '/dev/null' else 99
+        with self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$'): port.establish_views(launch.views)
+        self.assertEqual(([e for e in b.calls if e[0] == 'dup2'], b.calls[-1]), ([], ('close', (2,))))
+        self.assertEqual(getattr(port, 'step', None), 'VIEW_STDIO')
+        b, launch, port = self.view('BROWSER', fail=lambda e: OSError(24, 'inert') if e[0] == 'open' and e[1][0] == '/dev/null' else None)
+        with self.assertRaises(OSError): port.establish_views(launch.views)
+        self.assertEqual(getattr(port, 'step', None), 'VIEW_STDIO')
+
+    def test_the_childs_stdio_reads_the_views_dev_null_after_the_pivot(self):
+        """(3) The literal-kernel fixture takes FD0..2's text from what the code does (stdio_origin): reopened through the
+        view, the child's own attestation and the bootstrap's inspection both admit it; stdio opened before the pivot
+        reads "/null" and both refuse FD_DENIED, unchanged checks (P15)."""
+        self.assertEqual(stdio_origin('BROWSER'), 'VIEW')
+        for role in c.UIDS:
+            for local in (True, False):
+                with self.subTest(role=role, local=local):
+                    proc = LiteralProc(role, local=local)
+                    try:
+                        if local: c._check(c._attestation(proc.child().inspect()), proc.launch, waiting=False)
+                        else:
+                            k, owned = proc.port()
+                            c._check(c._attestation(k.inspect(proc.pid)), proc.launch, waiting=True)
+                    except c.ConfinementError as error:
+                        self.fail('the view-opened stdio was refused: %s' % error)
+                    proc = LiteralProc(role, local=local, stdio='BEFORE_PIVOT')
+                    self.assertEqual(proc.fds[0][0], '/null')
+                    with self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$'):
+                        if local: proc.child().inspect()
+                        else:
+                            k, owned = proc.port(); k.inspect(proc.pid)
+
+    def test_the_childs_own_listing_holds_its_ready_pipe(self):
+        """(3) The real child holds its ready pipe's write end at ATTESTATION (the one other descriptor the local check
+        admits); the fixture lists it, and its port holds it. One more descriptor is FD_DENIED. (Stdio as the view opens
+        it, so this is the listing alone: a fixture guard, unchanged code.)"""
+        proc = LiteralProc(local=True, stdio='VIEW')
+        port = proc.child()
+        self.assertEqual(port.ready_fd, proc.READY_FD)
+        self.assertIn(str(proc.READY_FD), proc.listdir(proc.base + '/fd'))
+        try: c._check(c._attestation(port.inspect()), proc.launch, waiting=False)
+        except c.ConfinementError as error: self.fail('the child holding its ready pipe was refused: %s' % error)
+        proc.fds[10] = ('socket:[100]', 8, 100, 2)
+        with self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$'): proc.child().inspect()
+
+    def site_of(self, change):
+        proc = LiteralProc(local=True)
+        change(proc)
+        port = proc.child()
+        try: port.inspect()
+        except c.ConfinementError as error: refused = str(error)
+        else: refused = None
+        site = getattr(c, '_attestation_site', lambda port: None)(port)
+        return refused, site
+
+    def test_an_fd_denied_frame_names_its_site(self):
+        """(4) Measure only: the site of an FD_DENIED at ATTESTATION is which local descriptor check refuses (replayed in
+        the check's own order over the child's own /proc), with counts, link classes and booleans only. The measured
+        reporter puts it in the frame; any other failure's site is null. No path, pid or link text reaches the frame."""
+        stdio = {'check': 'STDIO_LINK', 'fd0Link': False, 'fd0Device': True, 'fd1Link': False, 'fd1Device': True,
+                 'fd2Link': False, 'fd2Device': True}
+        def before_pivot(proc):
+            for fd in (0, 1, 2): proc.fds[fd] = (STDIO_LINK_TEXT['BEFORE_PIVOT'],) + proc.fds[fd][1:]
+        cases = [('stdio opened before the pivot', before_pivot, stdio),
+                 ('two descriptors beyond the set', lambda p: p.fds.update({10: ('socket:[100]', 8, 100, 2)}),
+                  {'check': 'SET_EXTRA', 'extra': 2, 'classes': 'NODE_PIPE_WRITE+SOCKET'}),
+                 ('FD4 missing', lambda p: p.fds.pop(4), {'check': 'SET_MISSING', 'missing': 1}),
+                 ('FD3 not a pipe', lambda p: p.fds.update({3: ('socket:[30]', 8, 30, 2)}),
+                  {'check': 'CHANNEL_LINK', 'fd3Pipe': False, 'fd4Pipe': True, 'distinct': True}),
+                 ('FD4 opened for reading', lambda p: p.fds.update({4: p.fds[4][:3] + (0,)}),
+                  {'check': 'CHANNEL_FLAGS', 'fd3Read': True, 'fd4Write': False})]
+        for name, change, site in cases:
+            with self.subTest(case=name):
+                self.assertEqual(self.site_of(change), ('FD_DENIED', site))
+        self.assertEqual(self.site_of(lambda p: None), (None, {'check': 'NONE'}))
+        reporter = getattr(c, '_FailureReporter', None)
+        self.assertIsNotNone(reporter)
+        proc = LiteralProc(local=True); before_pivot(proc)
+        port = proc.child()
+        writes = []
+        port.b.os.write = lambda fd, data: (writes.append((fd, bytes(data))), len(data))[1]
+        try: port.inspect()
+        except c.ConfinementError as error: refused = error
+        report = reporter(None, port.b, proc.READY_FD)
+        report.report('ATTESTATION', refused, port)
+        self.assertEqual(len(writes), 1)
+        frame = writes[0][1]
+        self.assertEqual(failure_frame_value(self, frame),
+                         {'errno': None, 'kind': 'FD_DENIED', 'site': stdio, 'step': 'ATTESTATION'})
+        for text in (b'/null', b'/dev', b'pipe:', b'201', b'socket'):
+            self.assertNotIn(text, frame)
+        for step, error in (('CLOSE_FDS', c.ConfinementError('FD_DENIED')), ('ATTESTATION', c.ConfinementError('VIEW_DENIED'))):
+            writes.clear(); report = reporter(None, port.b, proc.READY_FD)
+            report.report(step, error, port)
+            self.assertIsNone(failure_frame_value(self, writes[0][1])['site'])
+
+    def test_a_frame_site_is_read_strictly(self):
+        """(4) The parent's reading admits exactly the site shapes, each with its own keys and types: a check of the closed
+        set, counts as non-negative integers, booleans as booleans, link classes as '+'-joined fixed classes (at most
+        four); anything else is FAILURE_FRAME_DENIED."""
+        facts = getattr(c, '_failure_facts', None)
+        self.assertTrue(callable(facts))
+        base = {'errno': None, 'kind': 'FD_DENIED', 'step': 'ATTESTATION'}
+        good = [{'check': 'STDIO_LINK', 'fd0Link': False, 'fd0Device': True, 'fd1Link': True, 'fd1Device': True,
+                 'fd2Link': True, 'fd2Device': False},
+                {'check': 'SET_EXTRA', 'extra': 3, 'classes': 'PIPE_OTHER+SOCKET+NODE_EPOLL'},
+                {'check': 'SET_MISSING', 'missing': 2},
+                {'check': 'CHANNEL_LINK', 'fd3Pipe': True, 'fd4Pipe': True, 'distinct': False},
+                {'check': 'CHANNEL_FLAGS', 'fd3Read': False, 'fd4Write': True},
+                {'check': 'NONE'}, {'check': 'UNREADABLE'}, None]
+        for site in good:
+            with self.subTest(good=site):
+                self.assertEqual(facts(failure_bytes(dict(base, site=site))), dict(base, site=site))
+        bad = [{'check': 'STDIO'}, {'check': 'NONE', 'extra': 1}, {'check': 'SET_MISSING'},
+               {'check': 'SET_MISSING', 'missing': -1}, {'check': 'SET_MISSING', 'missing': True},
+               {'check': 'CHANNEL_FLAGS', 'fd3Read': 1, 'fd4Write': True},
+               {'check': 'SET_EXTRA', 'extra': 1, 'classes': 'PIPE_OTHER+/dev/null'},
+               {'check': 'SET_EXTRA', 'extra': 5, 'classes': '+'.join(['SOCKET'] * 5)},
+               {'check': 'SET_EXTRA', 'extra': 1, 'classes': ''}, ['STDIO_LINK'], 'STDIO_LINK']
+        for site in bad:
+            with self.subTest(bad=site):
+                self.assertIsNone(facts(failure_bytes(dict(base, site=site))))
 
 
 class LiteralProc:
@@ -2738,8 +2920,13 @@ class LiteralProc:
     RUN_DEV, CRASH_DEV, SHM_DEV = 25, 26, 41
     SOURCES = {'tmpfs': 'tmpfs', 'ext4': '/dev/vda', 'devtmpfs': 'devtmpfs', 'proc': 'proc', 'sysfs': 'sysfs'}
 
-    def __init__(self, role='BROWSER', *, local=False):
+    # Task 22b (S2-R96): the child's ready pipe write end, which it holds until exec (spawn_waiting's ready[1]).
+    READY_FD = 9
+
+    def __init__(self, role='BROWSER', *, local=False, stdio=None):
         self.role, self.local, self.name = role, local, role.lower()
+        # Task 22b (S2-R96): FD0..2's link text follows where the code opens them (stdio_origin, STDIO_LINK_TEXT).
+        self.stdio = stdio_origin(role) if stdio is None else stdio
         self.uid, self.pid = c.UIDS[role], 201 if local else 300
         self.base = '/proc/%d' % self.pid
         self.launch = c.prepare_role(role, c.RoleConfig(ConfinementTests().config(), c.role_fds(role, RUN)))
@@ -2753,7 +2940,8 @@ class LiteralProc:
         self.comm, self.tty_nr = 'node', 0
         self.cmdline = list(self.launch.argv)
         # fd -> (link, st_dev, st_ino, fdinfo flags): /dev/null on devtmpfs, the FD3 read end, the FD4 write end.
-        self.fds = {0: ('/dev/null', 5, 6, 2), 1: ('/dev/null', 5, 6, 2), 2: ('/dev/null', 5, 6, 2),
+        null = STDIO_LINK_TEXT[self.stdio]
+        self.fds = {0: (null, 5, 6, 2), 1: (null, 5, 6, 2), 2: (null, 5, 6, 2),
                     3: ('pipe:[30]', 13, 30, 0), 4: ('pipe:[40]', 13, 40, 1)}
         self.namespaces = dict(self.ROLE)                                   # /proc/<pid>/ns
         self.self_namespaces = dict(self.ROLE if local else self.INITIAL)  # /proc/self/ns of the reader
@@ -2794,6 +2982,7 @@ class LiteralProc:
         for fd, (link, dev, ino, flags) in self.fds.items():
             files[self.base + '/fdinfo/%d' % fd] = (
                 'pos:\t0\nflags:\t0%o\nmnt_id:\t%d\nino:\t%d\n' % (flags, dev, ino)).encode('ascii')
+        if self.local: files[self.base + '/fdinfo/%d' % self.READY_FD] = b'pos:\t0\nflags:\t02000001\nmnt_id:\t13\nino:\t90\n'
         return files
 
     def read_file(self, path, limit=65536):
@@ -2805,7 +2994,8 @@ class LiteralProc:
     def listdir(self, path):
         view = '' if self.local else self.base + '/root'
         # Locally the held node pin is fd 19, and listing opens one transient directory fd (7) that is gone again.
-        listing = {self.base + '/fd': [str(fd) for fd in sorted(self.fds)] + (['19', '7'] if self.local else []),
+        # Task 22b: and the child's own ready pipe end (READY_FD), held until exec.
+        listing = {self.base + '/fd': [str(fd) for fd in sorted(self.fds)] + (['19', str(self.READY_FD), '7'] if self.local else []),
                    view + '/dev': list(self.dev), view + '/run/acceptance': list(self.run)}
         if path not in listing: raise FileNotFoundError(path)
         return listing[path]
@@ -2817,12 +3007,14 @@ class LiteralProc:
             fd = int(path.rsplit('/', 1)[1])
             if fd in self.fds: return self.fds[fd][0]
             if self.local and fd == 19: return c.NODE
+            if self.local and fd == self.READY_FD: return 'pipe:[90]'
         raise FileNotFoundError(path)
 
     def stat(self, path):
-        def node(dev, ino, mode=0o40755, uid=0, gid=0):
-            return types.SimpleNamespace(st_dev=dev, st_ino=ino, st_mode=mode, st_uid=uid, st_gid=gid)
+        def node(dev, ino, mode=0o40755, uid=0, gid=0, rdev=0):
+            return types.SimpleNamespace(st_dev=dev, st_ino=ino, st_mode=mode, st_uid=uid, st_gid=gid, st_rdev=rdev)
         view = '' if self.local else self.base + '/root'
+        if path == view + '/dev/null': return node(5, 6, 0o20666, rdev=NULL_RDEV)
         if path == self.base + '/root': return node(*self.root)
         if path == self.launch.views.root + '/.root': return node(*self.view_root)
         if path == self.base + '/exe': return node(254, 999, 0o100755)
@@ -2833,9 +3025,17 @@ class LiteralProc:
             if path == view + name: return node(fact['dev'], 600, fact['mode'], fact['uid'], fact['gid'])
         raise FileNotFoundError(path)
 
+    def fstat(self, fd):
+        """Task 22b: a descriptor's own stat; FD0..2 are the devtmpfs null node, a character device."""
+        if fd not in self.fds: raise OSError(9, 'inert closed descriptor')
+        link, dev, ino, flags = self.fds[fd]
+        mode, rdev = (0o20666, NULL_RDEV) if fd in (0, 1, 2) else (0o10600, 0)
+        return types.SimpleNamespace(st_dev=dev, st_ino=ino, st_mode=mode, st_rdev=rdev)
+
     def bind(self, b):
         b.read_file, b.run_device, b.crash_device = self.read_file, self.RUN_DEV, self.crash_device
         b.os.listdir, b.os.readlink, b.os.stat = self.listdir, self.readlink, self.stat
+        if self.local: b.os.fstat = self.fstat
         if self.local: b.initial_namespaces = dict(self.initial)
         return b
 
@@ -2854,7 +3054,7 @@ class LiteralProc:
 
     def child(self):
         """The role's own NativeChildPort (local view) after its filter is installed."""
-        port = c.NativeChildPort(self.bind(InertBindings()), self.launch, {c.NODE: 19})
+        port = c.NativeChildPort(self.bind(InertBindings()), self.launch, {c.NODE: 19}, ready_fd=self.READY_FD)
         port.digest = self.digest
         return port
 

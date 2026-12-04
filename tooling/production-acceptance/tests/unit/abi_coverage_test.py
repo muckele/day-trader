@@ -855,6 +855,8 @@ OPEN_FLAG_SITES = {
     ('confinement.py', 'LinuxBindings.pin_programs', 'open', 0): _s('O_CLOEXEC', 'O_NOFOLLOW'),
     ('confinement.py', 'LinuxBindings.pin_sample', 'open', 0): _s('O_CLOEXEC', 'O_NOFOLLOW'),
     ('confinement.py', 'NativeChildPort.establish_views', 'open', 0): _s('O_CREAT', 'O_EXCL', 'O_CLOEXEC', 'O_NOFOLLOW'),
+    # Task 22b (ruling S2-R96): VIEW_STDIO reopens /dev/null through the view with the inner child's own flags.
+    ('confinement.py', 'NativeChildPort.establish_views', 'open', 1): _s('O_RDWR', 'O_CLOEXEC', 'O_NOFOLLOW'),
     ('confinement.py', '_KernelPortCore.spawn_waiting', 'pipe2', 0): _s('O_CLOEXEC'),
     ('confinement.py', '_KernelPortCore.spawn_waiting', 'open', 0): _s('O_RDWR', 'O_CLOEXEC', 'O_NOFOLLOW'),
     ('topology.py', 'NativeTopologyBindings._read', 'open_owned', 0): ('OPTIONAL_CLOEXEC_ABSENT',),

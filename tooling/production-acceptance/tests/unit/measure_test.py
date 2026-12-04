@@ -209,6 +209,11 @@ def canned_rows(failed_at=1):
     return rows
 
 
+# Task 22b (S2-R96): a failure frame's site, as boot 2's stdio would have shown it (test values).
+CANNED_SITE = {'check': 'STDIO_LINK', 'fd0Link': False, 'fd0Device': True, 'fd1Link': False, 'fd1Device': True,
+               'fd2Link': False, 'fd2Device': True}
+
+
 def canned_spawn(phase, role, threads=1, exit_code=None, outcome='WAITING', **changes):
     spawn = dict(phase=phase, role=role, threads=threads, rehashMs=40, readyMs=150, waitingMs=180, outcome=outcome,
                  exitCode=exit_code, failure=None, frameRefusal=None)
@@ -273,7 +278,8 @@ def canned_record(**changes):
         'spawns': [canned_spawn('PROBE', 'BROWSER'),
                    canned_spawn('PROBE', 'CONTROLLER', threads=3, exit_code=78, outcome='ROLE_START_FAILED',
                                 readyMs=None, waitingMs=None,
-                                failure={'errno': 2, 'kind': 'FileNotFoundError', 'step': 'VIEW_BIND_LIB'})]
+                                failure={'errno': None, 'kind': 'FD_DENIED', 'step': 'ATTESTATION',
+                                         'site': dict(CANNED_SITE)})]
                   + [canned_spawn('ROLES', role, threads=2) for role in ('CONTROLLER', 'BROWSER', 'VERIFIER')]
                   + [canned_spawn('ROLES', 'PROXY', threads=2, exit_code=0)],
         'waiting': {'CONTROLLER': [(5, 'NODE_EPOLL', 524290, None)], 'BROWSER': [], 'VERIFIER': [], 'PROXY': []},
