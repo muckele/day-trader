@@ -5475,6 +5475,15 @@ class InstallExecveTests(unittest.TestCase):
             return topology.LinuxBootstrapEventSource.install(
                 event_binding(), topology.qualify_offline_event_native(native), budget, expected_kills=())
 
+    def offline_code(self, groups):
+        """None when the offline install over GROUPS completes and its first barrier publishes, else the code."""
+        try:
+            owner = self.install_events(groups)
+            owner.barrier()
+        except topology.TopologyError as error:
+            return str(error)
+        return None
+
     def shipped_argv(self):
         init = load('task22f_init', 'guest/init.py')
         return list(init._BOOTSTRAP_ARGV)
@@ -5582,8 +5591,8 @@ class InstallExecveTests(unittest.TestCase):
                              ('present', install_group(INSTALL_SET_SERIAL, install_set_bodies(4242), exit_code=60,
                                                        extra=[good]) + rule_rows)):
             with self.subTest(case=name):
-                owner = self.install_events(groups)
-                self.assertEqual(owner.barrier().generation, 1)
+                self.assertEqual(self.offline_code(groups), None)
+                self.assertEqual(self.install_events(groups).barrier().generation, 1)
         for name, groups in (
                 ('in the AUDIT_ADD_RULE group', set_rows + install_group(
                     INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, exit_code=1056,
@@ -5594,8 +5603,30 @@ class InstallExecveTests(unittest.TestCase):
                                                 extra=[stale_execve(INSTALL_SET_SERIAL, ['/bin/sh', '-I', '-B'])])
                  + rule_rows),
                 ('before the claim', [good] + set_rows + rule_rows)):
-            with self.subTest(case=name), self.assertRaisesRegex(topology.TopologyError, '^AUDIT_CONFIG_CHANGED$'):
-                self.install_events(groups)
+            with self.subTest(case=name):
+                self.assertEqual(self.offline_code(groups), 'AUDIT_CONFIG_CHANGED')
+
+    def test_each_arrival_refusal_latches_on_arrival(self):
+        """The AUDIT_EXECVE's own checks run when it arrives, not only at the group's close: with the group's EOE
+        withheld, a refused record still ends the install AUDIT_CONFIG_CHANGED, while an admitted one leaves the group
+        open until the drain's close (EVENT_INSTALL_INCOMPLETE)."""
+        good = stale_execve(INSTALL_SET_SERIAL, TEST_ARGV[:3])
+        def open_set(rows):   # the AUDIT_SET group without its EOE (its last row)
+            return rows[:-1]
+        set_rows = self.set_group(extra=[good])
+        self.assertEqual(self.native_code(open_set(set_rows) + self.rule_group()), 'EVENT_INSTALL_INCOMPLETE')
+        cases = {
+            'a second one': open_set(self.set_group(extra=[good, good])),
+            'before the SYSCALL': open_set(set_rows[:5] + [good] + set_rows[5:6] + set_rows[7:]),
+            'after the PROCTITLE': open_set(set_rows[:6] + set_rows[7:8] + [good] + set_rows[8:]),
+            'an argv mismatch': open_set(self.set_group(extra=[stale_execve(INSTALL_SET_SERIAL,
+                                                                            TEST_ARGV[:2] + ['-S'])])),
+        }
+        for name, rows in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(self.native_code(rows + self.rule_group()), 'AUDIT_CONFIG_CHANGED')
+        rule = self.rule_group(extra=[stale_execve(INSTALL_RULE_SERIAL, TEST_ARGV[:3])])
+        self.assertEqual(self.native_code(set_rows + rule[:-1]), 'AUDIT_CONFIG_CHANGED')
 
     # --- the expected text and its encoding --------------------------------------------------------------------
     def test_expected_text_is_the_kernels_short_form(self):

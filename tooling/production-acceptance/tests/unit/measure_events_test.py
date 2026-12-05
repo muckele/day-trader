@@ -707,6 +707,25 @@ class InstallExecveMeasureTests(unittest.TestCase):
         # The latch came while marker 1's own record (AUDIT_FIRST_USER_MSG, order 16) closed the drain.
         self.assertEqual(value['latchedAt'], {'method': '_close_install_drain', 'kind': 1100, 'order': 16})
 
+    def test_a_pending_install_group_is_read_as_it_stands(self):
+        """Offline, an install group may still be open when install returns (P87: it completes later in the drain), and
+        nothing has latched. Reading the measurement then shows its claimed row as it stands at the read, not as it was
+        when it claimed index 0."""
+        good = tf.stale_execve(tf.INSTALL_SET_SERIAL, MARKED_ARGV[:3])
+        groups = (tf.install_group(tf.INSTALL_SET_SERIAL, tf.install_set_bodies(4242), exit_code=60, extra=[good])[:-1]
+                  + tf.install_group(tf.INSTALL_RULE_SERIAL, tf.INSTALL_RULE_BODIES, exit_code=1056))
+        budget = T.CleanupBudget(clock=tf.Clock((100, 10), (100, 10), (100, 10)))
+        with mock.patch.object(T.sys, 'orig_argv', list(MARKED_ARGV)):
+            owner = T.LinuxBootstrapEventSource.install(
+                tf.event_binding(), T.qualify_offline_event_native(tf.InstallRecords(groups=groups)), budget,
+                expected_kills=(), measure=T.measure_seal())
+        value = owner.observe_measurement()
+        self.assertEqual((value['latched'], value['latchedAt']), (None, None))
+        self.assertEqual(sorted((row['install'], row['closed'], row['configs'], row['kinds'], row['counts'],
+                                 row['execveArgc'], row['argvMatch']) for row in value['installGroups']),
+                         [(0, False, 5, [1300, 1305, 1309, 1327], [1, 5, 1, 1], 3, True),
+                          (1, True, 1, [1300, 1305, 1320, 1327], [1, 1, 1, 1], None, None)])
+
     def test_argv_match_is_computed_in_memory_and_no_argv_text_is_kept(self):
         """A mismatching AUDIT_EXECVE is refused, and M09 says only argvMatch false; neither argv's text, the record
         text nor a pid reaches the owner's record or the measurement items."""
