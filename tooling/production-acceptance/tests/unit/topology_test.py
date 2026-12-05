@@ -758,7 +758,8 @@ INSTALL_RULE_BODIES = (AUDIT_UNSET_SESSION + ' op=add_rule key=(null) list=4 res
 
 
 def install_group(serial, bodies, *, pid=4242, syscall=206, success='yes', exit_code=60,
-                  proctitle=True, extra=(), fd=None, a0=None, a1='0', a2=None, a3='0', per=None, items=0, argv=None):
+                  proctitle=True, extra=(), fd=None, a0=None, a1='0', a2=None, a3='0', per=None, items=0, argv=None,
+                  proctitle_first=False):
     """One install group as Linux 6.8 delivers it for the owner's pre-rule sendto(2)
     (P88): the CONFIG_CHANGE records logged in the syscall, then audit_log_exit's
     SYSCALL, PROCTITLE and EOE with the same serial. Logging the first record
@@ -772,7 +773,8 @@ def install_group(serial, bodies, *, pid=4242, syscall=206, success='yes', exit_
     double's), a2 the length sent (the exit), a3 the flags 0; a1, the message address, is any value. No per=, items=0.
     The PROCTITLE (True) is the owner's own command line, ARGV (default this process's sys.orig_argv, constructed when
     the test runs, never committed), in the kernel's form (audit_proctitle_body); a str replaces its body, False drops
-    it. Every value here is a test value: constructed, never a boot's."""
+    it. PROCTITLE_FIRST puts the PROCTITLE before the SYSCALL, an order the kernel never writes (audit_log_exit logs
+    the SYSCALL first). Every value here is a test value: constructed, never a boot's."""
     if fd is None:
         fd = NATIVE_AUDIT_FD if pid == RECEIVER_PID else OFFLINE_AUDIT_FD
     rows = [audit_config_change(serial, body) for body in bodies]
@@ -784,7 +786,9 @@ def install_group(serial, bodies, *, pid=4242, syscall=206, success='yes', exit_
     if proctitle is not False:
         body = (audit_proctitle_body(sys.orig_argv if argv is None else argv) if proctitle is True
                 else proctitle)
-        rows.append(audit_nlmsg(1327, ('audit(1.000:%d): %s' % (serial, body)).encode('ascii')))
+        row = audit_nlmsg(1327, ('audit(1.000:%d): %s' % (serial, body)).encode('ascii'))
+        if proctitle_first: rows.insert(len(bodies), row)
+        else: rows.append(row)
     rows.append(audit_eoe(serial))
     return rows
 
@@ -890,7 +894,8 @@ def p90_mutations(index, fd):
             ('proctitle (null)', dict(proctitle='proctitle="(null)"')),
             ('proctitle in lowercase hex', dict(proctitle=body.lower())),
             ('proctitle one byte short', dict(proctitle=body[:-2])),
-            ('proctitle with its NUL', dict(proctitle=body + '00')))
+            ('proctitle with its NUL', dict(proctitle=body + '00')),
+            ('proctitle before its syscall', dict(proctitle_first=True)))
 
 
 def p90_records(index, pid, *, execve, **change):
@@ -4294,6 +4299,9 @@ class NativeEventOwnerTests(unittest.TestCase):
         self.assertEqual(topology._install_proctitle_text(long_argv), audit_proctitle_body(long_argv))
         self.assertEqual(topology._install_proctitle_text(['bootstrap']), 'proctitle="bootstrap"')
         self.assertEqual(topology._install_proctitle_text(['a', '']), audit_proctitle_body(['a', '']))
+        # isprint includes the space (0x20): a trailing space stays, and the value is then hex.
+        self.assertEqual(topology._install_proctitle_text(['a', 'b ']), audit_proctitle_body(['a', 'b ']))
+        self.assertEqual(topology._install_proctitle_text(['a', 'b ']), 'proctitle=' + b'a\0b '.hex().upper())
         # A byte above 0x7f is modelled where the trim never examines it (logged as hex); where the trim reaches it,
         # the kernel's isprint is not ASCII's, so nothing is admitted.
         self.assertEqual(topology._install_proctitle_text(['caf\xe9', 'x']), audit_proctitle_body(['caf\xe9', 'x']))

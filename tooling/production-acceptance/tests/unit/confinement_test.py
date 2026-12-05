@@ -3544,7 +3544,8 @@ class NodeRuntimeProfileTests(unittest.TestCase):
             proc.fds = {fd: row for fd, row in proc.fds.items() if fd < 5}
             k, owned = proc.port()
             with self.subTest(role=role, family='FD0..4'):
-                facts = c._native_observe(k.b, proc.pid, proc.launch, proc.digest, {}, None, node_profile=False)
+                try: facts = c._native_observe(k.b, proc.pid, proc.launch, proc.digest, {}, None, node_profile=False)
+                except c.ConfinementError as error: self.fail('a probe family at FD0..4 must be admitted, got %s' % error)
                 self.assertEqual(tuple(d.fd for d in facts['fds']), (0, 1, 2, 3, 4))
             for name, extra in (('measured rows', m12_proc()), ('one epoll', NODE_FD5_EVENTPOLL)):
                 proc.fds = {**{fd: row for fd, row in proc.fds.items() if fd < 5}, **extra}
