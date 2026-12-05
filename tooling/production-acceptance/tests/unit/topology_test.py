@@ -5253,6 +5253,13 @@ class ProxyStopFactsTests(unittest.TestCase):
         value = authority.observe_stop(confinement.measure_seal())
         self.assertEqual(sorted(value), ['cleanupStatus', 'stopPath', 'terminalCode'])
         self.assertIn(value['stopPath'], self.PATHS + (None,))
+        # Fixed literals only: each value is the module's own literal object (the PROXY outcome codes for the code),
+        # never the frame's decoded text.
+        for key, literals in (('stopPath', topology._PROXY_STOP_PATHS), ('terminalCode', tuple(proxy._OUTCOME_CODES)),
+                              ('cleanupStatus', topology._PROXY_CLEANUP_STATUSES)):
+            if value[key] is not None:
+                self.assertTrue(any(value[key] is literal for literal in literals),
+                                '%s %r is not the module literal' % (key, value[key]))
         return value
 
     def terminal(self, child, **changes):
