@@ -460,12 +460,29 @@ def _frame_failure(failure):
     return value
 
 
+# Task 23 (ruling S2-R107 D12 B; classification v2 anomaly A1): the closed vocabulary of the two cleanup outcomes M13
+# reports: a stop receipt's status (STOPPED, TIMEOUT) or the failure kind its stop can raise (CLEANUP_UNCERTAIN from the
+# event owner's bound check, FRAME_DENIED from the roles' remaining-time check). Anything else is _STOP_UNCLASSIFIED.
+_STOP_OUTCOMES = ('STOPPED', 'TIMEOUT', 'CLEANUP_UNCERTAIN', 'FRAME_DENIED')
+_STOP_UNCLASSIFIED = 'STOP_UNCLASSIFIED'
+
+
+def _stop_outcome(value):
+    """One cleanup outcome as M13 exports it: None when that stop was not reached, else its _STOP_OUTCOMES token, else
+    _STOP_UNCLASSIFIED (never a class name, a code outside the vocabulary or any other text)."""
+    if value is None:
+        return None
+    return value if type(value) is str and value in _STOP_OUTCOMES else _STOP_UNCLASSIFIED
+
+
 def _m13(composed):
     """M13 (C10-45; Task 12b C1): each role spawn (spawns) and, Task 22 (S2-R95), each probe family's spawn
-    (probeSpawns), in order (_spawn_row)."""
+    (probeSpawns), in order (_spawn_row). Task 23 (S2-R107 D12 B), measure only: the composition's event-owner stop
+    (eventStop, its stop receipt's status) and the roles' stop (rolesStop, their stop status), each _stop_outcome."""
     record = _composed(composed, 'roles')
     return {'spawns': [_spawn_row(row) for row in record['spawns'] if row['phase'] == 'ROLES'],
-            'probeSpawns': [_spawn_row(row) for row in record['spawns'] if row['phase'] == 'PROBE']}
+            'probeSpawns': [_spawn_row(row) for row in record['spawns'] if row['phase'] == 'PROBE'],
+            'eventStop': _stop_outcome(record['eventStop']), 'rolesStop': _stop_outcome(record['stop'])}
 
 
 def _epoch_of(composed):

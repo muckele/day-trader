@@ -254,6 +254,32 @@ class GateReceiptTests(unittest.TestCase):
             with self.subTest(claim=name):
                 self.assertRaisesRegex(ReceiptError, 'VERDICT', self.verify, claim)
 
+    def test_no_route_basis_accepted_only_for_the_measured_operations(self):
+        # Task 23 (S2-R107 D2): a receipt reports NO_ROUTE as its own basis, apart from the kernel-filter bases. The
+        # verifier accepts it on exactly the 22 IP-family operations M14 measured, and on no other operation.
+        operations = [row['operation'] for row in R['probes']['operations']]
+        measured = [operations[index] for index in NO_ROUTE_INDEXES]
+        self.assertEqual(len(measured), 22)
+        self.assertEqual(sorted(measured), sorted(op for op in operations if re.search('IPV[46]|DNS-', op)))
+        qualified = receipt_of('no_route_measured')
+        self.assertEqual(qualified['verdict'], QUALIFIED)
+        self.assertEqual([row['operation'] for row in qualified['probes']['operations'] if row['basis'] == 'NO_ROUTE'],
+                         measured)
+        self.assertEqual(self.verify(qualified), QUALIFIED)
+        self.assertEqual(receipt_of('no_route_unmeasured')['verdict'], QUALIFIED)
+        self.assertRaisesRegex(ReceiptError, 'VERDICT', self.verify, receipt_of('no_route_unmeasured'))
+        base = qualified_input()
+        for index, operation in enumerate(operations):
+            inp = changed(base)
+            inp['outcome']['probeResults'][index]['basis'] = 'NO_ROUTE'
+            claim = build_receipt(inp)
+            self.assertEqual(claim['verdict'], QUALIFIED)
+            with self.subTest(operation=operation):
+                if index in NO_ROUTE_INDEXES:
+                    self.assertEqual(self.verify(claim), QUALIFIED)
+                else:
+                    self.assertRaisesRegex(ReceiptError, 'VERDICT', self.verify, claim)
+
     def test_schema_refusals(self):
         def edit(path, value, base=None):
             result = copy.deepcopy(base or R)
@@ -283,7 +309,7 @@ class GateReceiptTests(unittest.TestCase):
             'projection_reordered': edit('probes.projection', expected_projection()[::-1]),
             'operations_93': edit('probes.operations', R['probes']['operations'][:93]),
             'operation_duplicate': edit('probes.operations.1.operation', R['probes']['operations'][0]['operation']),
-            'operation_basis_unknown': edit('probes.operations.0.basis', 'NO_ROUTE'),
+            'operation_basis_unknown': edit('probes.operations.0.basis', 'NOT_A_BASIS'),
             'operation_denied_int': edit('probes.operations.0.denied', 1),
             'counted_null_delta': edit('probes.operations.0.receiverDelta', None),
             'counted_delta_256': edit('probes.operations.0.receiverDelta', 256),

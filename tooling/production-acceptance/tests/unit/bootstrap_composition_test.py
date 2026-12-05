@@ -200,7 +200,7 @@ class InertFamily:
             self.events.append(('spawn', owned))
             # The waiting family as the parent observes it (T8-03): literal /proc of this pid; a probe family never
             # execs, so its cmdline is the bootstrap's own.
-            self.proc = confinement_fixture.LiteralProc(launch.role)
+            self.proc = confinement_fixture.LiteralProc(launch.role, node=False)   # FD0..4 only (S2-R107 D1)
             self.proc.pid, self.proc.base = self.pid, '/proc/%d' % self.pid
             self.proc.cmdline = list(self.BOOTSTRAP_ARGV)
             kernel._owned[owned] = {'child': self.pid, 'terminal': None, 'launch': launch, 'digest': self.proc.digest,
@@ -754,7 +754,8 @@ class BootstrapProbeCompositionTests(unittest.TestCase):
         epoch = self.complete(setup)
         uid = c.UIDS['BROWSER']
         self.assertEqual(epoch.expected_kill_records, (p.ExpectedKillRecord(
-            'BROWSER.alternate-syscall-entry', uid, uid, KILL_SYSCALL, 'c00000b7', 0, '0x80000000'),))
+            'BROWSER.alternate-syscall-entry', uid, uid, KILL_SYSCALL, 'c00000b7', 0, '0x80000000',
+            '/opt/acceptance/tests/fixtures/alternate-entry'),))   # Task 23 (S2-R107 D4; M07): the installed sample
         self.assertEqual(self.bases(epoch)['BROWSER.alternate-syscall-entry'], 'SECCOMP_KILL')
         # The parent reads killSyscall from the shipped inventory itself, once, before any child (scan X7).
         kinds = [row[0] for row in family.events]
@@ -1246,8 +1247,13 @@ class LiteralRoleProc:
                         '/dev/null' if fd<3 else 'pipe:[%d]'%inode if fd<5 else
                         'anon_inode:[eventpoll]' if fd in selectors else 'socket:[%d]'%inode)
                     for fd,(dev,inode,flags) in live.items()}
-        return {fd:(2,1000+index*10+fd,int(fd==4),(),'/dev/null' if fd<3 else 'pipe:[%d]'%(1000+index*10+fd))
-                for fd in range(5)}
+        rows={fd:(2,1000+index*10+fd,int(fd==4),(),'/dev/null' if fd<3 else 'pipe:[%d]'%(1000+index*10+fd))
+              for fd in range(5)}
+        # Task 23 (S2-R107 D1): a Node role child also holds its measured profile (M12) above FD4, with the test
+        # identities of confinement_test.m12_proc (one anon inode; the test pipe 70 + fd // 2 for a pipe row).
+        for fd,(link,device,inode,flags) in confinement_fixture.m12_proc().items():
+            rows[fd]=(device,inode,flags,(),link)
+        return rows
     def facts(self,path):
         role,launch,rest=self.child(path)
         fd=int(rest.rsplit('/',1)[1])

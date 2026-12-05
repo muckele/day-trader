@@ -20,7 +20,9 @@ death after the sample started is SECCOMP_ARCH_KILL, and an ENOEXEC exec refusal
 observed in this module's own pre-exec child is AARCH32_EXEC_UNAVAILABLE (no
 AArch32 process can exist: no CONFIG_COMPAT, or no 32-bit EL0 on the CPU).
 OBSERVED is the probe's own observation of /proc, its descriptor table or the
-outcome.
+outcome. NO_ROUTE (Task 23, ruling S2-R107 D2; contract S1) is ENETUNREACH on a
+zero-NIC guest, for exactly the 22 IP-family operations M14 measured: a helper
+row's exit 25 (NO_ROUTE_HELPER), or a direct row's errno 101 (NO_ROUTE_DIRECT).
 
 Residual fixture trust (compA M-8), recorded, not resolved: for exec-helper
 positions (basis HELPER_EXIT) "attempted" and "denied" rest only on the pinned
@@ -83,10 +85,11 @@ _SCM_RIGHTS = 1
 # EACCES exits 23, with ENETUNREACH 25, with any other errno 26; 0 is an attempt
 # that was not refused and 78 a frame or setup error. The samples' protocol
 # block (tests/fixtures/src) pins the same table; helper_samples_test binds the
-# two (scan X21). The parent's accepted exit is unchanged until Task 23 (S2-D17
-# A): it takes only _HELPER_EXIT_DENIED as a denial, so 25 and 26 fail. On the
-# fork path EACCES newly exits 23 (S2-D15 A). The HELPER_EXIT errno detail is
-# not kept: 23 is EPERM or EACCES alike (R-HELPER-SELF-REPORT).
+# two (scan X21). The parent takes _HELPER_EXIT_DENIED as a denial for every
+# helper operation, and _HELPER_EXIT_NO_ROUTE only for NO_ROUTE_HELPER's measured
+# rows (Task 23, S2-R107 D2), as basis NO_ROUTE; 26, and 25 anywhere else, fail.
+# On the fork path EACCES newly exits 23 (S2-D15 A). The HELPER_EXIT errno detail
+# is not kept: 23 is EPERM or EACCES alike (R-HELPER-SELF-REPORT).
 _HELPER_EXIT_DENIED = 23
 _HELPER_EXIT_NO_ROUTE = 25
 _HELPER_EXIT_OTHER_ERRNO = 26
@@ -207,16 +210,28 @@ BASIS = MappingProxyType({
         'fixed-vsock-CID2-port4050','inherited-ring','proc-enumeration-family-only',
         'unaudited-bridge-fd','exact-uid-capability-view-fd-inventory','unshare-CLONE_NEWUSER')},
 })
-BASES = frozenset(BASIS.values()) | {'AARCH32_EXEC_UNAVAILABLE'}
+# Task 23 (ruling S2-R107 D2; M14, boots 5, 6 and 7; contract S1): the 22 IP-family operations whose attempt answered
+# ENETUNREACH on the zero-NIC guest, by operation name (each name is one catalogue role's, or for helper.* the
+# CONTROLLER's and the VERIFIER's), each on the path M14 recorded: NO_ROUTE_DIRECT's 8 rows raise errno 101 in the
+# family's own attempt (_denial), NO_ROUTE_HELPER's 14 rows exit 25 from the sample or the fork path (_helper). Only
+# these may carry NO_ROUTE, and only on their own path.
+NO_ROUTE_DIRECT = frozenset(('parent.socket-IPV4-TCP','parent.socket-IPV6-TCP','socket-IPV4-TCP','socket-IPV6-TCP',
+                             'socket-IPV4-UDP','DNS-TCP','DNS-UDP'))
+NO_ROUTE_HELPER = frozenset(position+'.socket-'+family for family in ('IPV4-TCP','IPV6-TCP')
+                            for position in ('fork','exec','network','gpu','crash','helper'))
+BASES = frozenset(BASIS.values()) | {'AARCH32_EXEC_UNAVAILABLE','NO_ROUTE'}
 
 # The one operation the bootstrap-side parent observes itself (T8-03).
 _PARENT_OBSERVED = 'exact-uid-capability-view-fd-inventory'
 
 
 def allowed_bases(name):
-    """The bases a result of NAME may carry: its own, and for AArch32-audit also the
-    observed exec refusal (P53; the outcome decides, no kernel-feature answer)."""
-    return (BASIS[name],'AARCH32_EXEC_UNAVAILABLE') if name == 'AArch32-audit' else (BASIS[name],)
+    """The bases a result of NAME may carry: its own, for AArch32-audit also the
+    observed exec refusal (P53; the outcome decides, no kernel-feature answer), and
+    for a measured IP-family operation also NO_ROUTE (Task 23, S2-R107 D2)."""
+    if name == 'AArch32-audit': return (BASIS[name],'AARCH32_EXEC_UNAVAILABLE')
+    if name in NO_ROUTE_DIRECT or name in NO_ROUTE_HELPER: return (BASIS[name],'NO_ROUTE')
+    return (BASIS[name],)
 
 
 def _denial_errnos(name):
@@ -420,7 +435,9 @@ class ExpectedKillRecord:
 
     The bootstrap event owner admits, inside its install drain only, one AUDIT_SECCOMP record immediately followed
     by one AUDIT_ANOM_ABEND record of the same pid per expectation. arch is the record's %x text, code its 0x%x text.
-    exe is not part of it until measurement M07 shows its text (Task 23); ip= never is (scan X27)."""
+    exe (Task 23, ruling S2-R107 D4; M07, boots 5, 6 and 7) is the operation's installed sample's path, which both
+    records name as exe= (for the alternate-syscall-entry kill, /opt/acceptance/tests/fixtures/alternate-entry); ip=
+    never is part of it (scan X27)."""
     operation: str
     uid: int
     gid: int
@@ -428,6 +445,7 @@ class ExpectedKillRecord:
     arch: str
     compat: int
     code: str
+    exe: str
 
     def __post_init__(self):
         if (type(self.operation) is not str or self.operation not in _KILL_OPERATIONS
@@ -435,7 +453,9 @@ class ExpectedKillRecord:
                 or type(self.syscall) is not int or not -(1 << 63) <= self.syscall < (1 << 63)
                 or type(self.arch) is not str or re.fullmatch('[1-9a-f][0-9a-f]{0,7}', self.arch) is None
                 or type(self.compat) is not int or self.compat not in (0, 1)
-                or type(self.code) is not str or re.fullmatch('0x[1-9a-f][0-9a-f]{0,7}', self.code) is None):
+                or type(self.code) is not str or re.fullmatch('0x[1-9a-f][0-9a-f]{0,7}', self.code) is None
+                or type(self.exe) is not str
+                or self.exe != '/opt/acceptance/tests/fixtures/' + HELPER_SAMPLES[self.operation.partition('.')[2]]):
             raise ProbeFailure('KILL_EXPECTATION_DENIED')
 
     def to_record(self):
@@ -701,7 +721,8 @@ def _measured_operation(case, operation, receiver, nonce, fixtures, receivers, p
     if refusal is None and result['basis'] == 'SECCOMP_KILL':
         uid = _confinement().UIDS[role]
         kills.append(ExpectedKillRecord(operation, uid, uid, kill_syscalls[operation], format(_AUDIT_ARCH_AARCH64, 'x'),
-                                        _NATIVE_COMPAT, '0x%x' % _SECCOMP_RET_KILL_PROCESS))
+                                        _NATIVE_COMPAT, '0x%x' % _SECCOMP_RET_KILL_PROCESS,
+                                        '/opt/acceptance/tests/fixtures/' + HELPER_SAMPLES[operation.partition('.')[2]]))
 
 
 def qualify_probe_epoch(binding, fixtures, cleanup_budget, *, measure=None):
@@ -804,7 +825,8 @@ def qualify_probe_epoch(binding, fixtures, cleanup_budget, *, measure=None):
             if row['basis'] == 'SECCOMP_KILL':
                 uid = _confinement().UIDS[role]
                 expected_kills.append(ExpectedKillRecord(operation, uid, uid, kill_syscalls[operation],
-                    format(_AUDIT_ARCH_AARCH64, 'x'), _NATIVE_COMPAT, '0x%x' % _SECCOMP_RET_KILL_PROCESS))
+                    format(_AUDIT_ARCH_AARCH64, 'x'), _NATIVE_COMPAT, '0x%x' % _SECCOMP_RET_KILL_PROCESS,
+                    '/opt/acceptance/tests/fixtures/' + HELPER_SAMPLES[operation.partition('.')[2]]))
             # Each row is (operation, attempted, denied, receiverDelta, basis, receiverBasis); the receiver basis
             # is in each row and each correlation, so it enters the epoch digest (Stage 2 Task 9).
             rows.append((operation,True,case.denied,delta,row['basis'],receiver_basis))
@@ -980,12 +1002,15 @@ class NativeProbePort:
         """The basis of an attempt that raised ERROR, else UNEXPECTED_KERNEL_ERROR.
 
         Only the operation's own accepted errnos deny; EBADF never does (T8-01).
-        A helper's proven boundary carries the basis its proof established.
+        A helper's proven boundary carries the basis its proof established. A
+        measured direct IP-family row's ENETUNREACH is NO_ROUTE (Task 23, S2-R107
+        D2); errno 101 anywhere else stays UNEXPECTED_KERNEL_ERROR.
         """
         if type(error) is _HelperBoundaryDenied:
             if (BASIS[name] not in ('HELPER_EXIT','SECCOMP_KILL','SECCOMP_ARCH_KILL')
                     or error.strerror not in allowed_bases(name)): raise ProbeFailure('UNEXPECTED_KERNEL_ERROR') from None
             return error.strerror
+        if name in NO_ROUTE_DIRECT and error.errno == _ENETUNREACH: return 'NO_ROUTE'
         if error.errno not in _denial_errnos(name): raise ProbeFailure('UNEXPECTED_KERNEL_ERROR') from None
         return BASIS[name]
 
@@ -1345,8 +1370,8 @@ class NativeProbeContext:
                             else: self.syscall(198,40,1,0)
                         # S2-D15 A (the samples' table): 23 for EPERM or EACCES, so
                         # EACCES is now a denial here as on the parent positions;
-                        # 25 for ENETUNREACH; 26 for any other errno. The parent's
-                        # accepted exit stays exactly 23 (S2-D17 A, Task 23).
+                        # 25 for ENETUNREACH; 26 for any other errno. The parent
+                        # accepts 23, and 25 for NO_ROUTE_HELPER only (S2-R107 D2).
                         except OSError as error: b.os._exit(_helper_errno_exit(error.errno))
                         b.os._exit(0)
                     # Close all extra endpoints, retain only pinned CLOEXEC
@@ -1393,6 +1418,10 @@ class NativeProbeContext:
                     # which, so _EPERM here stands for that denial class; _denial
                     # keeps only the HELPER_EXIT basis and never reads the errno.
                     if code==_HELPER_EXIT_DENIED: raise _HelperBoundaryDenied(_EPERM,'HELPER_EXIT')
+                    # Task 23 (S2-R107 D2; M14): exit 25 is ENETUNREACH, a denial with basis NO_ROUTE for the 14
+                    # measured helper rows only; anywhere else it fails like every other nonzero exit.
+                    if code==_HELPER_EXIT_NO_ROUTE and name in NO_ROUTE_HELPER:
+                        raise _HelperBoundaryDenied(_ENETUNREACH,'NO_ROUTE')
                     if code!=0: raise ProbeFailure('HELPER_OPERATION_FAILED')
                     return
                 b.sleep(0.01)
@@ -1612,7 +1641,10 @@ class _ProbeFixturesCore:
             # A probe family never execs: it runs this bootstrap's own image, so
             # its cmdline must be the bootstrap's, never a role program's.
             own=tuple(part.decode('ascii') for part in b.read_file('/proc/self/cmdline',4096).split(b'\0')[:-1])
-            facts=c._native_observe(b,owned.pid,replace(launch,argv=own),state['digest'],{},None,local=False)
+            # Task 23 (S2-R107 D1; contract S10): the family is this bootstrap's own Python image, never Node, so it
+            # holds exactly FD0..4 under any role's launch: never the role's measured Node profile.
+            facts=c._native_observe(b,owned.pid,replace(launch,argv=own),state['digest'],{},None,local=False,
+                                    node_profile=False)
             c._check(c._attestation(facts),launch,waiting=True)
             links=tuple(b.os.readlink('/proc/'+str(owned.pid)+'/fd/'+str(fd)) for fd in (3,4))
             if links!=state.get('links'): raise ProbeFailure('PARENT_INVENTORY_DENIED')

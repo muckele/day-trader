@@ -594,15 +594,20 @@ def audit_nlmsg(kind, payload, *, flags=0):
 
 
 def audit_text(serial, syscall, *, pid, ppid, exit_code=0, success=KERNEL_DEFAULT,
-               argument0='0', items=0, tail=''):
+               argument0='0', items=0, tail='', per=None, arguments=('0', '0', '0')):
+    """audit_log_exit's SYSCALL text (kernel/auditsc.c:1693-1708): "arch=%x syscall=%d", " per=%lx" when the
+    personality is set, " success=%s exit=%ld" unless the syscall never returns, then " a0=%lx a1=%lx a2=%lx a3=%lx
+    items=%d" (ARGUMENTS are a1..a3) and the task fields this double keeps (ppid, pid)."""
     if success is KERNEL_DEFAULT:
         success = None if syscall in (93, 94) else 'yes'
     text = 'audit(1.000:%d): arch=c00000b7 syscall=%d' % (serial, syscall)
+    if per is not None:
+        text += ' per=%s' % per
     if success is not None:
-        text += ' success=%s exit=%d' % (success, exit_code)
+        text += ' success=%s exit=%s' % (success, exit_code)
     if argument0 is not None:
         text += ' a0=%s' % argument0
-    text += ' a1=0 a2=0 a3=0 items=%d ppid=%d pid=%d' % (items, ppid, pid)
+    text += ' a1=%s a2=%s a3=%s items=%s ppid=%d pid=%d' % (tuple(arguments) + (items, ppid, pid))
     return text + tail
 
 
@@ -753,29 +758,67 @@ INSTALL_RULE_BODIES = (AUDIT_UNSET_SESSION + ' op=add_rule key=(null) list=4 res
 
 
 def install_group(serial, bodies, *, pid=4242, syscall=206, success='yes', exit_code=60,
-                  proctitle=True, extra=()):
+                  proctitle=True, extra=(), fd=None, a0=None, a1='0', a2=None, a3='0', per=None, items=0, argv=None):
     """One install group as Linux 6.8 delivers it for the owner's pre-rule sendto(2)
     (P88): the CONFIG_CHANGE records logged in the syscall, then audit_log_exit's
     SYSCALL, PROCTITLE and EOE with the same serial. Logging the first record
     stamps the syscall context (one serial, AUDIT_STATE_RECORD, kernel/auditsc.c:
     2522-2537) and cancels its dummy flag (kernel/audit.c:1920-1923), so the exit
     path is not skipped (kernel/auditsc.c:2064-2079, :1678-1818). EXTRA rows go
-    between the SYSCALL and the PROCTITLE."""
+    between the SYSCALL and the PROCTITLE.
+
+    Task 23 (S2-R107 D5; M09): the SYSCALL's arguments are those of the owner's own sendto(fd, message, length, 0,
+    ...): a0 the owner's audit descriptor FD (default: the native double's for the receiver pid, else the offline
+    double's), a2 the length sent (the exit), a3 the flags 0; a1, the message address, is any value. No per=, items=0.
+    The PROCTITLE (True) is the owner's own command line, ARGV (default this process's sys.orig_argv, constructed when
+    the test runs, never committed), in the kernel's form (audit_proctitle_body); a str replaces its body, False drops
+    it. Every value here is a test value: constructed, never a boot's."""
+    if fd is None:
+        fd = NATIVE_AUDIT_FD if pid == RECEIVER_PID else OFFLINE_AUDIT_FD
     rows = [audit_config_change(serial, body) for body in bodies]
-    rows.append(audit_nlmsg(1300, audit_text(serial, syscall, pid=pid, ppid=1, success=success,
-                                             exit_code=exit_code, argument0='a').encode('ascii')))
+    rows.append(audit_nlmsg(1300, audit_text(
+        serial, syscall, pid=pid, ppid=1, success=success, exit_code=exit_code, items=items, per=per,
+        argument0='%x' % fd if a0 is None else a0,
+        arguments=(a1, '%x' % exit_code if a2 is None else a2, a3)).encode('ascii')))
     rows += list(extra)
-    if proctitle:
-        rows.append(audit_nlmsg(1327, ('audit(1.000:%d): proctitle=626F6F747374726170' % serial).encode('ascii')))
+    if proctitle is not False:
+        body = (audit_proctitle_body(sys.orig_argv if argv is None else argv) if proctitle is True
+                else proctitle)
+        rows.append(audit_nlmsg(1327, ('audit(1.000:%d): %s' % (serial, body)).encode('ascii')))
     rows.append(audit_eoe(serial))
     return rows
 
 
-def kernel_install_records(pid=4242):
+# Task 23 (S2-R107 D5): the audit descriptor number of each test double: EventNative's open_audit (offline) and the
+# NativeKernel recorder's (native; test_p90_install_fixture_descriptors_are_the_owners binds both). Test values only.
+OFFLINE_AUDIT_FD, NATIVE_AUDIT_FD = 10, 17
+
+
+def audit_proctitle_body(argv):
+    """PROCTITLE's body for a task whose argument area holds ARGV, as audit_log_proctitle writes it (kernel/auditsc.c:
+    1599-1636): "proctitle=", then get_cmdline's first MAX_PROCTITLE_AUDIT_LEN (:81) bytes of the arguments, each
+    followed by its NUL (mm/util.c:996-1041; the setproctitle branch needs a last byte that is not NUL inside the
+    bound), trimmed by audit_proctitle_rtrim (:1492-1503) of every trailing byte that is not isprint (0x20-0x7e for
+    these ASCII arguments), and logged as an untrusted string: UPPERCASE hex when a byte is '"', below 0x21 or above
+    0x7e, else in double quotes (kernel/audit.c:2094-2136); "(null)" when nothing is left. The test's own
+    transcription, never topology.py's."""
+    data = b''.join(os.fsencode(value) + b'\0' for value in argv)[:event_port_fixture.cov('MAX_PROCTITLE_AUDIT_LEN')]
+    end = len(data) - 1
+    while end > 0 and not 0x20 <= data[end] <= 0x7e:
+        end -= 1
+    length = end + 1 - (0 if data and 0x20 <= data[end] <= 0x7e else 1)
+    data = data[:max(length, 0)] or b'(null)'
+    if any(byte == 0x22 or byte < 0x21 or byte > 0x7e for byte in data):
+        return 'proctitle=' + data.hex().upper()
+    return 'proctitle="%s"' % data.decode('ascii')
+
+
+def kernel_install_records(pid=4242, *, proctitle_argv=None):
     """Both install groups in kernel order: the AUDIT_SET request is 16 + 44 bytes,
-    the AUDIT_ADD_RULE request 16 + 1040 (sendto returns the bytes sent)."""
-    return (install_group(INSTALL_SET_SERIAL, install_set_bodies(pid), pid=pid, exit_code=60)
-            + install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, pid=pid, exit_code=1056))
+    the AUDIT_ADD_RULE request 16 + 1040 (sendto returns the bytes sent). Each
+    PROCTITLE is PROCTITLE_ARGV's (default this process's sys.orig_argv)."""
+    return (install_group(INSTALL_SET_SERIAL, install_set_bodies(pid), pid=pid, exit_code=60, argv=proctitle_argv)
+            + install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, pid=pid, exit_code=1056, argv=proctitle_argv))
 
 
 # --- Stage 2 Task 4: the native event owner over the real NativeEventPort -----
@@ -813,13 +856,54 @@ def stale_execve(serial=INSTALL_SET_SERIAL, argv=None, *, argc=3, tail=''):
     return audit_nlmsg(1309, (text + tail).encode('ascii'))
 
 
-def native_install_records(pid=RECEIVER_PID, *, argv=None):
+def native_install_records(pid=RECEIVER_PID, *, argv=None, proctitle_argv=None):
     """Both install groups as Linux 6.8 delivers them to a PID 1 receiver: the AUDIT_SET group holds the stale
     AUDIT_EXECVE between its SYSCALL and its PROCTITLE (S2-R102); the AUDIT_ADD_RULE group is clean (the full reset
-    after the AUDIT_SET's exit cleared the type)."""
+    after the AUDIT_SET's exit cleared the type). ARGV is the AUDIT_EXECVE's three arguments and PROCTITLE_ARGV each
+    PROCTITLE's command line (Task 23, S2-R107 D5); both default to this process's sys.orig_argv."""
     return (install_group(INSTALL_SET_SERIAL, install_set_bodies(pid), pid=pid, exit_code=60,
-                          extra=[stale_execve(INSTALL_SET_SERIAL, argv)])
-            + install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, pid=pid, exit_code=1056))
+                          extra=[stale_execve(INSTALL_SET_SERIAL, argv)], argv=proctitle_argv)
+            + install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, pid=pid, exit_code=1056, argv=proctitle_argv))
+
+
+# Task 23 (S2-R107 D5; M09): the install groups' request lengths (nlmsghdr 16 + the 44-byte AUDIT_SET status; 16 + the
+# 1040-byte rule) as the kernel prints sendto's return, and every field change that must end install.
+P90_LENGTHS = (60, 1056)
+
+
+def p90_mutations(index, fd):
+    """(name, install_group changes) for group INDEX (0 AUDIT_SET, 1 AUDIT_ADD_RULE) of an owner whose audit descriptor
+    is FD: each changes one pinned SYSCALL or PROCTITLE field away from the owner's own value."""
+    length, other = P90_LENGTHS[index], P90_LENGTHS[1 - index]
+    body = audit_proctitle_body(sys.orig_argv)
+    return (('a0 another descriptor', dict(a0='%x' % (fd + 1))), ('a0 one less', dict(a0='%x' % (fd - 1))),
+            ('a0 zero', dict(a0='0')),
+            ('a2 one more', dict(a2='%x' % (length + 1))), ('a2 one less', dict(a2='%x' % (length - 1))),
+            ('a2 in decimal', dict(a2='%d' % length)), ('a2 the other request', dict(a2='%x' % other)),
+            ('a3 MSG_DONTWAIT', dict(a3='40')), ('a3 one', dict(a3='1')),
+            ('exit one more', dict(exit_code=length + 1, a2='%x' % length)),
+            ('exit and a2 one more', dict(exit_code=length + 1)),
+            ('exit the other request', dict(exit_code=other)),
+            ('items 1', dict(items=1)), ('per 0', dict(per='0')), ('per set', dict(per='400000')),
+            ('proctitle of another command line', dict(argv=['/usr/bin/python3', '-I', 'other'])),
+            ('proctitle quoted', dict(proctitle='proctitle="bootstrap"')),
+            ('proctitle (null)', dict(proctitle='proctitle="(null)"')),
+            ('proctitle in lowercase hex', dict(proctitle=body.lower())),
+            ('proctitle one byte short', dict(proctitle=body[:-2])),
+            ('proctitle with its NUL', dict(proctitle=body + '00')))
+
+
+def p90_records(index, pid, *, execve, **change):
+    """Both install groups for receiver PID with CHANGE applied to group INDEX only."""
+    changes = (change, {}) if index == 0 else ({}, change)
+    extra = [stale_execve(INSTALL_SET_SERIAL)] if execve else []
+    return (install_group(INSTALL_SET_SERIAL, install_set_bodies(pid), extra=extra,
+                          **{'pid': pid, 'exit_code': 60, **changes[0]})
+            + install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, **{'pid': pid, 'exit_code': 1056, **changes[1]}))
+
+
+def p90_native_records(index, **change):
+    return p90_records(index, RECEIVER_PID, execve=True, **change)
 
 
 # The alternate-entry sample's killSyscall in these vectors: a test literal, never a
@@ -827,13 +911,16 @@ def native_install_records(pid=RECEIVER_PID, *, argv=None):
 # appliance/helper-samples.json ships 1073742022 (the alternate-entry bit with
 # __NR_socket), which the probe parent reads itself (scan X7).
 KILL_SYSCALL = 1073741996
+# Task 23 (S2-R107 D4): M07's exe on both kill records, boots 5, 6 and 7 (the installed sample's path, committed), and
+# that path as audit_log_d_path writes it: an untrusted string with no control byte, so in double quotes.
+M07_EXE = '/opt/acceptance/tests/fixtures/alternate-entry'
 SAMPLE_EXE = '"/opt/acceptance/tests/fixtures/alternate-entry"'
 
 
 def alt_entry(**changes):
-    """The parent-registered expectation of the alternate-entry kill (S2-D4 A)."""
+    """The parent-registered expectation of the alternate-entry kill (S2-D4 A; its exe, S2-R107 D4)."""
     values = dict(operation='BROWSER.alternate-syscall-entry', uid=10002, gid=10002,
-                  syscall=KILL_SYSCALL, arch='c00000b7', compat=0, code='0x80000000')
+                  syscall=KILL_SYSCALL, arch='c00000b7', compat=0, code='0x80000000', exe=M07_EXE)
     values.update(changes)
     return topology._PROBES.ExpectedKillRecord(**values)
 
@@ -1052,7 +1139,9 @@ def literal_runtime_role(confinement_fixture, role, lifecycle, runtime_owner,
     selector or a socket) and a selector's fdinfo carries its tfd: lines. The
     bootstrap's own descriptor table (`fstat`) deliberately holds unrelated
     identities, so nothing can pass by reading it. With bind=False the caller
-    binds the runtime owner and then lists the extra FDs.
+    binds the runtime owner and then lists the extra FDs. Task 23 (ruling
+    S2-R107 D1): a Node role's table and listing start with M12's 14 measured
+    rows (confinement_test.m12_wire), whose links name their Node kind.
     """
     legacy = confinement_fixture.ConfinementTests()
     kernel = legacy.observed_native()
@@ -1069,12 +1158,15 @@ def literal_runtime_role(confinement_fixture, role, lifecycle, runtime_owner,
     table = {fd: dict(fd=fd, kind='NULL' if fd < 3 else 'COMMAND' if fd == 3 else 'RESULT',
                       device='2', inode=str(1000 + role_index * 10 + fd),
                       flags=1 if fd == 4 else 0, tfds=[]) for fd in range(5)}
+    if role != 'PROXY':
+        for fd, kind, device, inode, flags in confinement_fixture.m12_wire():
+            table[fd] = dict(fd=fd, kind=kind, device=device, inode=inode, flags=flags, tfds=[])
     for row in desired_rows:
         if row['fd'] >= 5:
             table[row['fd']] = dict(fd=row['fd'], kind=row['kind'], device=row['device'],
                                     inode=row['inode'], flags=row['flags'],
                                     tfds=list(row.get('tfds', ())))
-    active = {'fds': [0, 1, 2, 3, 4]}
+    active = {'fds': sorted(fd for fd, row in table.items() if fd < 5 or row['kind'].startswith('NODE_'))}
 
     def read(path, *args):
         if '/fdinfo/' in path:
@@ -1097,6 +1189,8 @@ def literal_runtime_role(confinement_fixture, role, lifecycle, runtime_owner,
     def linked(path):
         if '/fd/' in path and int(path.rsplit('/', 1)[1]) >= 5:
             row = table[int(path.rsplit('/', 1)[1])]
+            if row['kind'].startswith('NODE_PIPE_'): return 'pipe:[%s]' % row['inode']
+            if row['kind'].startswith('NODE_'): return confinement_fixture._M12_LINKS[row['kind']]
             return ('anon_inode:[eventpoll]' if row['kind'] in _SELECTOR_KINDS
                     else 'socket:[%s]' % row['inode'])
         return old_link(path)
@@ -1268,6 +1362,10 @@ class TopologyTests(unittest.TestCase):
                          ownerId=('%x' % (index * 5 + fd + 1))[-1] * 32,
                          acquiredGeneration=1)
                     for fd in range(5)]
+            if role != 'PROXY':   # Task 23 (ruling S2-R107 D1): each Node role's 14 measured M12 rows
+                rows.extend(dict(fd=fd, kind=kind, device=device, inode=inode, flags=flags,
+                                 ownerId='%032x' % (0xd00 + fd), acquiredGeneration=1)
+                            for fd, kind, device, inode, flags in shared_confinement_fixture().m12_wire())
             runtime.append(dict(role=role,childId=('%x' % (index + 1)) * 32,
                 pipeId=('%x' % (index + 5)) * 32,
                 lifecycle='SERVICE' if role in ('CONTROLLER','PROXY') else 'WAITING',
@@ -1625,7 +1723,7 @@ class TopologyTests(unittest.TestCase):
         self.assertEqual(after[1]['lifecycle'], 'BROWSER_ACTIVE')
         self.assertEqual(after[3], before[3])
 
-        controls['BROWSER'][1]['fds'].append(6)
+        controls['BROWSER'][1]['fds'].append(19)   # Task 23: above BROWSER's 14 measured rows (FD5..18)
         with self.assertRaisesRegex(topology.TopologyError,
                 '^NATIVE_CURRENT_INVENTORY_UNAVAILABLE$'):
             topology.observe_current_roles(
@@ -2152,6 +2250,22 @@ class TopologyTests(unittest.TestCase):
         for name, groups in terminal.items():
             with self.subTest(case=name), self.assertRaisesRegex(topology.TopologyError, '^AUDIT_CONFIG_CHANGED$'):
                 self.install_events(InstallRecords(groups=groups))
+
+    def test_p90_install_group_fields_exact_offline(self):
+        # Task 23 (S2-R107 D5; M09): the same pinned SYSCALL and PROCTITLE fields over the offline double (its audit
+        # descriptor 10, receiver 4242, no AUDIT_EXECVE): admitted as the owner sent them, a1 any value, and every
+        # other value in either group AUDIT_CONFIG_CHANGED.
+        try:
+            self.install_events(InstallRecords(groups=p90_records(0, 4242, execve=False)))
+            for index in (0, 1):
+                self.install_events(InstallRecords(groups=p90_records(index, 4242, execve=False, a1='7fff12345678')))
+        except topology.TopologyError as error:
+            self.fail('the owner\'s own install groups must install, got %s' % error)
+        for index in (0, 1):
+            for name, change in p90_mutations(index, OFFLINE_AUDIT_FD):
+                with self.subTest(group=index, field=name), \
+                        self.assertRaisesRegex(topology.TopologyError, '^AUDIT_CONFIG_CHANGED$'):
+                    self.install_events(InstallRecords(groups=p90_records(index, 4242, execve=False, **change)))
 
     def keep_drain_open(self, owner, native, until):
         """Barriers every 100 ms (inside the health interval) while the install
@@ -4039,12 +4153,42 @@ class NativeEventOwnerTests(unittest.TestCase):
         owner, kernel = native_owner(NativeKernel(held=held), expected=[alt_entry()])
         self.assertTrue(owner._installed)
         self.assertEqual(owner.barrier().generation, 1)
-        # exe and ip= are never compared (scan X27): another exe or ip still admits.
-        for name, change in (('exe', dict(exe='"/run/other"')), ('exe (null)', dict(exe='(null)')),
-                             ('ip', dict(ip='0xffff00001234'))):
-            with self.subTest(not_compared=name):
-                held = [audit_kernel_record(1), seccomp_record(700, pid=812, **change), abend_record(701, pid=812)]
-                self.assertIsNone(native_install_code(held=held))
+        # ip= is never compared (scan X27): another ip still admits. exe is compared since Task 23 (S2-R107 D4,
+        # test_kill_pair_exe_bound_to_measured_literal).
+        held = [audit_kernel_record(1), seccomp_record(700, pid=812, ip='0xffff00001234'), abend_record(701, pid=812)]
+        with self.subTest(not_compared='ip'):
+            self.assertIsNone(native_install_code(held=held))
+
+    def test_kill_pair_exe_bound_to_measured_literal(self):
+        # Task 23 (S2-R107 D4; M07, boots 5, 6 and 7): both kill records name the installed alternate-entry sample as
+        # exe=, in the kernel's untrusted-string form; the expectation carries that path. Any other exe on either
+        # record ends install ROLE_ABNORMAL_END.
+        self.assertEqual(alt_entry().exe, M07_EXE)
+        self.assertEqual(alt_entry().to_record()['exe'], M07_EXE)
+        self.assertIsNone(native_install_code(held=[audit_kernel_record(1)] + kill_pair(812), expected=[alt_entry()]))
+        self.assertEqual(native_install_code(held=[audit_kernel_record(1)] + kill_pair(812, exe='"%sx"' % M07_EXE),
+                                             expected=[alt_entry()]), 'ROLE_ABNORMAL_END')
+        others = {'another sample': '"/opt/acceptance/tests/fixtures/aarch32-syscall"',
+                  'one byte more': '"%sx"' % M07_EXE, 'one byte less': '"%s"' % M07_EXE[:-1],
+                  'the descriptor path': '"/dev/fd/19"', 'none': '(null)',
+                  'the path in hex': M07_EXE.encode('ascii').hex().upper(),
+                  'unquoted': M07_EXE, 'deleted': (M07_EXE + ' (deleted)').encode('ascii').hex().upper()}
+        for name, exe in others.items():
+            for where, (seccomp, abend) in (('1326', (exe, SAMPLE_EXE)), ('1701', (SAMPLE_EXE, exe)),
+                                            ('both', (exe, exe))):
+                held = [audit_kernel_record(1), seccomp_record(700, pid=812, exe=seccomp),
+                        abend_record(701, pid=812, exe=abend)]
+                with self.subTest(exe=name, record=where):
+                    self.assertEqual(native_install_code(held=held), 'ROLE_ABNORMAL_END')
+        # The expectation's exe is the operation's installed sample, nothing else (KILL_EXPECTATION_DENIED).
+        for exe in (M07_EXE + 'x', '/opt/acceptance/tests/fixtures/aarch32-syscall', SAMPLE_EXE, '', None,
+                    M07_EXE.encode('ascii')):
+            with self.subTest(expectation=exe), self.assertRaisesRegex(topology._PROBES.ProbeFailure,
+                                                                       '^KILL_EXPECTATION_DENIED$'):
+                alt_entry(exe=exe)
+        with self.assertRaises(TypeError):
+            topology._PROBES.ExpectedKillRecord('BROWSER.alternate-syscall-entry', 10002, 10002, KILL_SYSCALL,
+                                                'c00000b7', 0, '0x80000000')
 
     def test_x1_pair_with_different_pids_terminal(self):
         held = [audit_kernel_record(1), seccomp_record(700, pid=812), abend_record(701, pid=813)]
@@ -4104,6 +4248,58 @@ class NativeEventOwnerTests(unittest.TestCase):
         self.assertEqual(self.feed_code(owner, kernel, kill_pair(812, serial=720)), 'ROLE_ABNORMAL_END')
         owner, kernel = native_owner()
         self.assertEqual(self.feed_code(owner, kernel, [abend_record(730, pid=812)]), 'ROLE_ABNORMAL_END')
+
+    # --- Task 23 (S2-R107 D5; M09, P90, C10-28): the install groups' SYSCALL and PROCTITLE fields ---------------
+    def test_p90_install_group_fields_exact(self):
+        # Each install group's SYSCALL is the owner's own sendto(2): a0 its audit descriptor, a2 = exit = the length
+        # of the request it sent (60 AUDIT_SET, 1056 AUDIT_ADD_RULE), a3 the flags it passed (0), items 0, no per=,
+        # success yes; its PROCTITLE is the owner's own command line. a1 is never compared. Any other value in either
+        # group is AUDIT_CONFIG_CHANGED, natively here.
+        self.assertIsNone(native_install_code())
+        for index in (0, 1):
+            with self.subTest(group=index, admitted='a1 any value'):
+                self.assertIsNone(native_install_code(groups=p90_native_records(index, a1='ffff00001234')))
+            for name, change in p90_mutations(index, NATIVE_AUDIT_FD):
+                with self.subTest(group=index, field=name):
+                    self.assertEqual(native_install_code(groups=p90_native_records(index, **change)),
+                                     'AUDIT_CONFIG_CHANGED')
+
+    def test_p90_install_fixture_descriptors_are_the_owners(self):
+        # The fixtures' a0 is each double's own audit descriptor, so the relation is exercised, not assumed.
+        owner, kernel = native_owner()
+        self.assertEqual((owner._sources['AUDIT'].fileno(), kernel.audit_fd()), (NATIVE_AUDIT_FD, NATIVE_AUDIT_FD))
+        self.assertEqual(EventNative().open_audit().fileno(), OFFLINE_AUDIT_FD)
+
+    def test_p90_install_lengths_are_the_bytes_the_owner_sent(self):
+        # 60 and 1056 are derived, never literals in topology.py: the port's sendto of each setup request, on the
+        # owner's audit descriptor with flags 0, is exactly the nlmsghdr plus the AUDIT_SET status (the reviewed
+        # reference's audit_status layout) and plus the fixed rule (audit_rule_data with its 1024 bytes of strings).
+        owner, kernel = native_owner()
+        sends = [call for call in kernel.calls if call.name == 'sendto' and call.fd == NATIVE_AUDIT_FD]
+        setup = [sent for sent in kernel.sent if sent.flags & event_port_fixture.cov('NLM_F_ACK')]
+        self.assertEqual([(sent.type, sent.length) for sent in setup],
+                         [(event_port_fixture.cov('AUDIT_SET'), 60), (event_port_fixture.cov('AUDIT_ADD_RULE'), 1056)])
+        self.assertEqual([(call.length, call.flags) for call in sends[:2]], [(60, 0), (1056, 0)])
+        self.assertEqual(owner._install_request_bytes, {0: 60, 1: 1056})
+
+    def test_p90_proctitle_model_of_the_bootstrap_argv(self):
+        # The owner's expected PROCTITLE for the shipped bootstrap argv (guest/init.py _BOOTSTRAP_ARGV, exec'd as is):
+        # several arguments, so UPPERCASE hex, of 95 bytes, M09's measured length on boots 5, 6 and 7.
+        argv = list(load('task23_init', 'guest/init.py')._BOOTSTRAP_ARGV)
+        expected = topology._install_proctitle_text(argv)
+        self.assertEqual(expected, audit_proctitle_body(argv))
+        self.assertEqual(len(bytes.fromhex(expected.partition('=')[2])), 95)
+        # The model's edges: the 128-byte bound, the trailing trim, and no encodable command line.
+        long_argv = ['/' + 'a' * 200, 'x']
+        self.assertEqual(topology._install_proctitle_text(long_argv), audit_proctitle_body(long_argv))
+        self.assertEqual(topology._install_proctitle_text(['bootstrap']), 'proctitle="bootstrap"')
+        self.assertEqual(topology._install_proctitle_text(['a', '']), audit_proctitle_body(['a', '']))
+        # A byte above 0x7f is modelled where the trim never examines it (logged as hex); where the trim reaches it,
+        # the kernel's isprint is not ASCII's, so nothing is admitted.
+        self.assertEqual(topology._install_proctitle_text(['caf\xe9', 'x']), audit_proctitle_body(['caf\xe9', 'x']))
+        for argv in (None, [], ('a', 'b'), ['a', 1], ['\udcff'], ['\x01'], ['caf\xe9'], ['x', '\xe9\x01']):
+            with self.subTest(argv=argv):
+                self.assertIsNone(topology._install_proctitle_text(argv))
 
     # --- S2-D16 (b), P92: install returns only after marker 1 ---------------------
     def test_p92_install_returns_only_after_marker_one_arrives(self):
@@ -4635,10 +4831,24 @@ class NativeTopologyPortTests(unittest.TestCase):
         self.assertEqual(rec.opens, [(SYS_VIRTIO + '/virtio0/block/vda/ro', self.observation_flags())])
         self.assertEqual(rec.closed, [SYS_VIRTIO + '/virtio0/block/vda/ro'])
         self.assertEqual(rec.files, {})
-        # The device order is not the label order; virtio-mmio is the other Phase 1 transport.
+        # The device order is not the label order.
         rec.virtio_drivers = tuple(reversed(EXPECTED_DRIVERS))
-        rec.transport = ('platform', 'virtio-mmio')
         self.assertEqual(source.observe(authority()), DEVICES)
+
+    def test_transport_driver_is_only_the_measured_pci_virtio_pci(self):
+        # Task 23 (S2-R107 D6; M20, boots 5, 6 and 7: all four devices' transport pci:virtio-pci): the transport set is
+        # exactly virtio-pci on the pci bus. virtio-mmio, Phase 1's other transport, is no longer admitted; the kernel
+        # fragment still builds it (no kernel change), so the guest refuses it here.
+        self.need_native()
+        self.assertEqual(topology.TRANSPORT_DRIVERS, (('pci', 'virtio-pci'),))
+        port, rec, _ = native_topology()
+        self.assertEqual(rec.transport, ('pci', 'virtio-pci'))
+        self.assertEqual(port.devices.observe(authority()), DEVICES)
+        for transport in (('platform', 'virtio-mmio'), ('platform', 'virtio-pci'), ('pci', 'virtio-mmio')):
+            with self.subTest(transport=transport):
+                port, rec, _ = native_topology()
+                rec.transport = transport
+                self.assertRaisesRegex(topology.TopologyError, '^DEVICE_DENIED$', port.devices.observe, authority())
 
     def test_guest_device_source_extra_virtio_device_denied(self):
         self.need_native()
@@ -5440,12 +5650,13 @@ def boot_argv_init(line):
 def boot5_install_stream(argv):
     """The install stream of the boot-5 diagnosis (task-21-boot5-event-diagnosis.md), rebuilt from test values and the
     shipped argv ARGV, never from boot bytes: the held AUDIT_KERNEL record and the alternate-entry kill pair, then the
-    PID 1 receiver's AUDIT_SET group (five CONFIG_CHANGE bodies; the sendto SYSCALL with a0 5, the 60-byte request
-    (a2 3c), exit 60; the stale AUDIT_EXECVE; a PROCTITLE of ARGV joined by NULs; EOE) and its clean AUDIT_ADD_RULE
-    group."""
+    PID 1 receiver's AUDIT_SET group (five CONFIG_CHANGE bodies; the sendto SYSCALL with a0 the native double's audit
+    descriptor NATIVE_AUDIT_FD (Task 23, S2-R107 D5; a test value, never a boot's), the 60-byte request (a2 3c), exit 60;
+    the stale AUDIT_EXECVE; a PROCTITLE of ARGV joined by NULs; EOE) and its clean AUDIT_ADD_RULE group."""
     def syscall(serial, length):
-        return audit_nlmsg(1300, ('audit(1.000:%d): arch=c00000b7 syscall=206 success=yes exit=%d a0=5 a1=ffffd8a0 '
-                                  'a2=%x a3=0 items=0 ppid=0 pid=%d' % (serial, length, length, RECEIVER_PID))
+        return audit_nlmsg(1300, ('audit(1.000:%d): arch=c00000b7 syscall=206 success=yes exit=%d a0=%x a1=ffffd8a0 '
+                                  'a2=%x a3=0 items=0 ppid=0 pid=%d' % (serial, length, NATIVE_AUDIT_FD, length,
+                                                                        RECEIVER_PID))
                            .encode('ascii'))
     def proctitle(serial):
         return audit_nlmsg(1327, ('audit(1.000:%d): proctitle=%s' % (
@@ -5510,13 +5721,14 @@ class InstallExecveTests(unittest.TestCase):
         self.assertEqual(owner.barrier().generation, 1)
 
     # --- refusals ---------------------------------------------------------------------------------------------------
-    def set_group(self, *, extra=()):
+    # Task 23 (S2-R107 D5): each group's PROCTITLE is ARGV's, the owner's own command line under native_code's patch.
+    def set_group(self, *, extra=(), argv=TEST_ARGV):
         return install_group(INSTALL_SET_SERIAL, install_set_bodies(RECEIVER_PID), pid=RECEIVER_PID, exit_code=60,
-                             extra=list(extra))
+                             extra=list(extra), argv=argv)
 
-    def rule_group(self, *, extra=()):
+    def rule_group(self, *, extra=(), argv=TEST_ARGV):
         return install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, pid=RECEIVER_PID, exit_code=1056,
-                             extra=list(extra))
+                             extra=list(extra), argv=argv)
 
     def test_each_other_execve_shape_stays_audit_config_changed(self):
         good = stale_execve(INSTALL_SET_SERIAL, TEST_ARGV[:3])
@@ -5575,21 +5787,26 @@ class InstallExecveTests(unittest.TestCase):
         """An argument holding a space, a quote, a control byte or a byte above 0x7e is UPPERCASE hex: the owner
         admits the record only in that encoding."""
         argv = ['/opt/a b/python3', '-I"', '-\tBé']
-        groups = self.set_group(extra=[stale_execve(INSTALL_SET_SERIAL, argv)]) + self.rule_group()
-        self.assertEqual(self.native_code(groups, argv=argv), None)
+        # Task 23 (S2-R107 D5): the owner's command line also carries a fourth, printable argument, so the PROCTITLE
+        # trim never examines the byte above 0x7f (a trailing one is unmodelled and refuses: TopologyTests.
+        # test_p90_proctitle_model_of_the_bootstrap_argv).
+        owner = argv + ['bootstrap']
+        groups = (self.set_group(extra=[stale_execve(INSTALL_SET_SERIAL, argv)], argv=owner)
+                  + self.rule_group(argv=owner))
+        self.assertEqual(self.native_code(groups, argv=owner), None)
         quoted = audit_nlmsg(1309, ('audit(1.000:%d): argc=3 a0="%s" a1="%s" a2="%s"' % (
             INSTALL_SET_SERIAL, argv[0], argv[1], '-B')).encode('ascii'))
-        self.assertEqual(self.native_code(self.set_group(extra=[quoted]) + self.rule_group(), argv=argv),
-                         'AUDIT_CONFIG_CHANGED')
+        self.assertEqual(self.native_code(self.set_group(extra=[quoted], argv=owner) + self.rule_group(argv=owner),
+                                          argv=owner), 'AUDIT_CONFIG_CHANGED')
 
     # --- offline: optional, and the same shape when present ------------------------------------------------------
     def test_offline_the_record_is_optional_but_exact_when_present(self):
-        set_rows = install_group(INSTALL_SET_SERIAL, install_set_bodies(4242), exit_code=60)
-        rule_rows = install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, exit_code=1056)
+        set_rows = install_group(INSTALL_SET_SERIAL, install_set_bodies(4242), exit_code=60, argv=TEST_ARGV)
+        rule_rows = install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, exit_code=1056, argv=TEST_ARGV)
         good = stale_execve(INSTALL_SET_SERIAL, TEST_ARGV[:3])
         for name, groups in (('absent', set_rows + rule_rows),
                              ('present', install_group(INSTALL_SET_SERIAL, install_set_bodies(4242), exit_code=60,
-                                                       extra=[good]) + rule_rows)):
+                                                       extra=[good], argv=TEST_ARGV) + rule_rows)):
             with self.subTest(case=name):
                 self.assertEqual(self.offline_code(groups), None)
                 self.assertEqual(self.install_events(groups).barrier().generation, 1)

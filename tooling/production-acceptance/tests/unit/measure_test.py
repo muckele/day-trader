@@ -416,6 +416,31 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual([row['kind'] for row in m07['value']['records']], [2000, 1326, 1701])
         self.assertIsNone(re.search(r'audit\(|pid=\d|/proc/\d|812', json.dumps(m07['value'])))
 
+    def test_m13_exports_the_two_stop_outcomes_measure_only(self):
+        """Task 23 (S2-R107 D12 B; anomaly A1): M13 also reports the composition's event-owner stop (record
+        'eventStop') and the roles' stop status (record 'stop') as eventStop and rolesStop: a token of the closed stop
+        vocabulary (STOPPED, TIMEOUT, CLEANUP_UNCERTAIN, FRAME_DENIED), STOP_UNCLASSIFIED for anything else, null when
+        that stop was not reached. No new item: still exactly M01..M28. Measure only: the gate's composition path never
+        reads either field (the gate-path AST strip-compare against 59581d6 shows it)."""
+        self.assertEqual([item['id'] for item in measure(composition=CannedComposition(canned_record())).sent],
+                         list(ITEM_IDS))
+        value = measure(composition=CannedComposition(canned_record())).value_of('M13')
+        self.assertEqual(set(value), {'spawns', 'probeSpawns', 'eventStop', 'rolesStop'})
+        self.assertEqual((value['eventStop'], value['rolesStop']), ('STOPPED', 'STOPPED'))
+        for event_stop, roles_stop, expected in (
+                ('TIMEOUT', 'CLEANUP_UNCERTAIN', ('TIMEOUT', 'CLEANUP_UNCERTAIN')),
+                ('CLEANUP_UNCERTAIN', 'TIMEOUT', ('CLEANUP_UNCERTAIN', 'TIMEOUT')),
+                ('FRAME_DENIED', 'FRAME_DENIED', ('FRAME_DENIED', 'FRAME_DENIED')),
+                (None, None, (None, None)), ('STOPPED', None, ('STOPPED', None)),
+                ('EVENT_SOURCE_TERMINAL', 'AUTHORITY_LOST', ('STOP_UNCLASSIFIED', 'STOP_UNCLASSIFIED')),
+                ('Exception', 'stopped', ('STOP_UNCLASSIFIED', 'STOP_UNCLASSIFIED')),
+                ('/run/acceptance/x', '812', ('STOP_UNCLASSIFIED', 'STOP_UNCLASSIFIED')),
+                (7, True, ('STOP_UNCLASSIFIED', 'STOP_UNCLASSIFIED'))):
+            with self.subTest(eventStop=event_stop, stop=roles_stop):
+                run = measure(composition=CannedComposition(canned_record(eventStop=event_stop, stop=roles_stop)))
+                self.assertEqual(run.status_of('M13'), 'OBSERVED')
+                self.assertEqual((run.value_of('M13')['eventStop'], run.value_of('M13')['rolesStop']), expected)
+
     def test_m06_reports_a_failed_early_audit_get_by_kind_and_errno(self):
         """Task 17 checkpoint review m1: M06's beforeSet for a failed or refused measure-only AUDIT_GET is its fixed
         kind and the errno that caused it, null without one; an errno that is not a non-negative integer is null, and

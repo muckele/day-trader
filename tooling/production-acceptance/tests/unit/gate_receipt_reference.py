@@ -345,6 +345,11 @@ def operation_index(operation):
     return [op for op, _ in CATALOGUE].index(operation)
 
 
+# Task 23 (S2-R107 D2): the catalogue indexes of the 22 IP-family operations M14 measured (every IPV4, IPV6 and DNS
+# operation of the catalogue), whose result may carry NO_ROUTE.
+NO_ROUTE_INDEXES = [index for index, (operation, _) in enumerate(CATALOGUE) if re.search('IPV[46]|DNS-', operation)]
+
+
 def vector_inputs():
     """(name, writer input, expected verifier result: a verdict or a ReceiptError code)."""
     q = qualified_input()
@@ -354,7 +359,15 @@ def vector_inputs():
     bad_log = changed(q)
     bad_log['outcome']['receiverLog'][7]['sequence'] = 99
     off_vocabulary = changed(q)
-    off_vocabulary['outcome']['probeResults'][0]['basis'] = 'NO_ROUTE'
+    off_vocabulary['outcome']['probeResults'][0]['basis'] = 'NOT_A_BASIS'
+    # Task 23 (S2-R107 D2): NO_ROUTE in the vocabulary, on exactly the 22 measured IP-family operations (qualified),
+    # and on one other operation: the writer has no catalogue (scan X15), so it writes QUALIFIED and the verifier
+    # refuses the claim.
+    no_route = changed(q)
+    for index in NO_ROUTE_INDEXES:
+        no_route['outcome']['probeResults'][index]['basis'] = 'NO_ROUTE'
+    no_route_unmeasured = changed(q)
+    no_route_unmeasured['outcome']['probeResults'][operation_index('BROWSER.socket-AF_VSOCK')]['basis'] = 'NO_ROUTE'
     bad_projection = changed(q)
     bad_projection['outcome']['projection'][7]['outcome'] = 'ALLOWED'
     return [
@@ -396,6 +409,8 @@ def vector_inputs():
         ('timing_unknown', changed(q, hostEndedAtMs=None, challengeToHandoffMs=None), QUALIFIED),
         # The writer has no catalogue (scan X15): it writes QUALIFIED, and the verifier refuses the claim.
         ('catalogue_mismatch', flipped, 'VERDICT'),
+        ('no_route_measured', no_route, QUALIFIED),
+        ('no_route_unmeasured', no_route_unmeasured, 'VERDICT'),
     ]
 
 

@@ -331,9 +331,10 @@ final class SerialBootstrapPort: BootstrapProbePort, BootstrapLifecyclePort, Boo
     // _COMPOSED_FROM); its RECEIVER_REQUESTs come while the host waits for it.
     static let measurementComposedFrom = "M06"
     // The bases a PROBE_RESULTS row may carry (confinement_probe BASES; bound by the SERIAL_FRAMES vectors). S2-D17's
-    // NO_ROUTE joins only with the owner's Task 23 approval.
+    // NO_ROUTE joined with the owner's Task 23 approval (ruling S2-R107 D2); which of the 94 operations may carry it is
+    // the gate verifier's per-operation check (allowed_bases), not this vocabulary's.
     static let probeResultBases:Set<String> = ["AARCH32_EXEC_UNAVAILABLE","HELPER_EXIT","KERNEL_CREDENTIAL_CHECK","KERNEL_ERRNO",
-                                               "LIBRARY_RECHECK","OBSERVED","SECCOMP_ARCH_KILL","SECCOMP_KILL"]
+                                               "LIBRARY_RECHECK","NO_ROUTE","OBSERVED","SECCOMP_ARCH_KILL","SECCOMP_KILL"]
 
     private let io:any SerialIO, clock:any BrokerClock, receiver:Port4050Receiver, devices:BootstrapDeviceAttestation
     private let driftQueue = DispatchQueue(label:"acceptance.serial-port.drift")

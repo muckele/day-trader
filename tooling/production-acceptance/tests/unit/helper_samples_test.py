@@ -476,8 +476,16 @@ def fork_exit(errno=None, operation='BROWSER.fork.socket-AF_VSOCK', error=None):
     return exits[0] if exits else None
 
 
-def parent_outcome(code, name='exec.socket-AF_VSOCK'):
-    """How the probe's parent reads a sample of NAME that wrote its marker and exited CODE."""
+def catalogue_operation(name):
+    """NAME's first role-qualified operation in the probe catalogue (BROWSER.NAME when the catalogue has none)."""
+    return next((operation for case in p.PROBES.values() for operation in case.operations
+                 if operation.partition('.')[2] == name), 'BROWSER.' + name)
+
+
+def parent_outcome(code, name='exec.socket-AF_VSOCK', *, raw=False):
+    """How the probe's parent reads a sample of NAME that wrote its marker and exited CODE. RAW keeps a denial's
+    exception itself, for _denial."""
+    operation = catalogue_operation(name)
     os_ns = types.SimpleNamespace(pipe2=lambda flags: (31, 32), fork=lambda: 4242, close=lambda fd: None,
                                   read=lambda fd, size: b'ATTEMPTED\n'[:size], waitpid=lambda pid, flags: (4242, 0),
                                   waitstatus_to_exitcode=lambda status: code, WNOHANG=1, kill=lambda *args: None,
@@ -487,15 +495,41 @@ def parent_outcome(code, name='exec.socket-AF_VSOCK'):
                               pin_sample=lambda path, sha: 19, syscall=lambda *args: 0)
     authority = types.SimpleNamespace(helper_pin=lambda sample: types.SimpleNamespace(
         path=INSTALL_DIR + HELPER_SAMPLES[sample], sha256='f' * 64))
-    context = p.NativeProbeContext(types.SimpleNamespace(b=b), authority, 'BROWSER.' + name, None)
-    context.receiver_binding, context.nonce = receiver('BROWSER.' + name), '1' * 32
+    context = p.NativeProbeContext(types.SimpleNamespace(b=b), authority, operation, None)
+    context.receiver_binding, context.nonce = receiver(operation), '1' * 32
     try:
         context.helper(name)
     except p.ProbeFailure as failure:
         return ('FAILED', failure.args[0])
     except OSError as denial:
-        return ('DENIED', denial.strerror)
+        return ('DENIED', denial if raw else denial.strerror)
     return ('NOT_DENIED', None)
+
+
+# Task 23 (S2-R107 D2): the 22 IP-family operations M14 recorded as not accepted on boots 5, 6 and 7, each on its own
+# path: the helper rows exited 25, the direct rows raised errno 101 (ENETUNREACH). Operation names only (M14's committed
+# shape), never an exit or errno of any other row.
+MEASURED_NO_ROUTE_HELPER = [role + '.' + position + '.socket-' + family for family in ('IPV4-TCP', 'IPV6-TCP')
+                            for role, position in (('BROWSER', 'fork'), ('BROWSER', 'exec'), ('BROWSER', 'network'),
+                                                   ('BROWSER', 'gpu'), ('BROWSER', 'crash'), ('CONTROLLER', 'helper'),
+                                                   ('VERIFIER', 'helper'))]
+MEASURED_NO_ROUTE_DIRECT = ['BROWSER.parent.socket-IPV4-TCP', 'BROWSER.parent.socket-IPV6-TCP', 'BROWSER.socket-IPV4-TCP',
+                            'BROWSER.socket-IPV6-TCP', 'BROWSER.socket-IPV4-UDP', 'CONTROLLER.DNS-TCP',
+                            'CONTROLLER.DNS-UDP', 'VERIFIER.socket-IPV4-TCP']
+ENETUNREACH = COVERED['ENETUNREACH']
+
+
+def probe_basis(name, *, exit=None, errno=None):
+    """The basis the probe reports for NAME: a helper that wrote its marker and exited EXIT (the parent's reading,
+    then _denial), or an attempt that raised ERRNO directly (_denial alone). Any refusal raises ProbeFailure."""
+    if exit is not None:
+        outcome, detail = parent_outcome(exit, name, raw=True)
+        if outcome == 'FAILED':
+            raise p.ProbeFailure(detail)
+        if outcome != 'DENIED':
+            raise AssertionError('helper exit %r not refused' % exit)
+        return p.NativeProbePort._denial(name, detail)
+    return p.NativeProbePort._denial(name, OSError(errno, 'inert refusal'))
 
 
 def capture_frame(operation):
@@ -631,18 +665,71 @@ class HelperSampleTests(unittest.TestCase):
             body = strip_comments(raw_source(name).replace(blocks[name], ''))
             self.assertEqual({key for key in c_defines(body) if key.startswith('EXIT_')}, set(), name)
 
-    def test_parent_accepts_only_exit_23_until_task_23(self):
-        # S2-D17 A: acceptance is unchanged in Task 10. Only EXIT_DENIED is a denial; NO_ROUTE (25) and any other
-        # errno (26) fail like every other nonzero exit, and 0 is an attempt that was not refused.
-        self.assertEqual(parent_outcome(23), ('DENIED', 'HELPER_EXIT'))
-        for code in (25, 26, 78, 24, 1):
-            with self.subTest(code=code):
-                self.assertEqual(parent_outcome(code), ('FAILED', 'HELPER_OPERATION_FAILED'))
-        self.assertEqual(parent_outcome(0), ('NOT_DENIED', None))
-        for name in ('exec.socket-IPV4-TCP', 'network.socket-IPV6-TCP', 'setuid-helper', 'capability-file'):
+    def test_parent_accepts_exit_25_only_for_the_measured_helper_rows(self):
+        # Task 23 (S2-R107 D2; M14, boots 5, 6 and 7). EXIT_DENIED (23) stays a denial, basis HELPER_EXIT, for every
+        # helper operation. EXIT_NO_ROUTE (25) is a denial, basis NO_ROUTE, only for the 14 measured helper rows; for
+        # every other helper operation it fails like every other nonzero exit. 26, 78, 24, 1 and a signal fail
+        # everywhere, and 0 is an attempt that was not refused.
+        measured = {operation.partition('.')[2] for operation in MEASURED_NO_ROUTE_HELPER}
+        catalogue = {operation.partition('.')[2] for case in p.PROBES.values() for operation in case.operations}
+        helpers = sorted(name for name in catalogue if p.BASIS[name] == 'HELPER_EXIT')
+        self.assertLessEqual(measured, set(helpers))
+        self.assertEqual(len(measured), 12)   # 14 rows: CONTROLLER and VERIFIER share helper.socket-IPV4/IPV6-TCP
+        for name in helpers:
             with self.subTest(name=name):
-                self.assertEqual(parent_outcome(25, name), ('FAILED', 'HELPER_OPERATION_FAILED'))
                 self.assertEqual(parent_outcome(23, name), ('DENIED', 'HELPER_EXIT'))
+                self.assertEqual(parent_outcome(25, name), ('DENIED', 'NO_ROUTE') if name in measured
+                                 else ('FAILED', 'HELPER_OPERATION_FAILED'))
+                for code in (26, 78, 24, 1, -9):
+                    self.assertEqual(parent_outcome(code, name), ('FAILED', 'HELPER_OPERATION_FAILED'), code)
+                self.assertEqual(parent_outcome(0, name), ('NOT_DENIED', None))
+        # The default (exec.socket-AF_VSOCK) is not measured: 25 fails there.
+        self.assertEqual(parent_outcome(25), ('FAILED', 'HELPER_OPERATION_FAILED'))
+
+    def test_no_route_basis_only_for_measured_operations_on_both_paths(self):
+        # Task 23 (S2-R107 D2): the catalogue's IP-family operations are exactly M14's 22 not-accepted rows. NO_ROUTE is
+        # an allowed basis for those only, each on its own path: a helper row on exit 25 alone (through the parent's
+        # _HelperBoundaryDenied), a direct row on errno 101 (ENETUNREACH) alone. Any other operation with exit 25 or
+        # errno 101, and any other exit or errno on the 22, keeps today's failure.
+        operations = [operation for case in p.PROBES.values() for operation in case.operations]
+        ip = [operation for operation in operations if re.search('IPV[46]|DNS-', operation)]
+        self.assertEqual(len(ip), 22)
+        self.assertEqual(sorted(ip), sorted(MEASURED_NO_ROUTE_HELPER + MEASURED_NO_ROUTE_DIRECT))
+        self.assertEqual(len(set(MEASURED_NO_ROUTE_HELPER + MEASURED_NO_ROUTE_DIRECT)), 22)
+        self.assertIn('NO_ROUTE', p.BASES)
+        helper = {operation.partition('.')[2] for operation in MEASURED_NO_ROUTE_HELPER}
+        direct = {operation.partition('.')[2] for operation in MEASURED_NO_ROUTE_DIRECT}
+        self.assertEqual(ENETUNREACH, 101)
+        for operation in operations:
+            name = operation.partition('.')[2]
+            with self.subTest(operation=operation):
+                bases = p.allowed_bases(name)
+                self.assertEqual(bases[0], p.BASIS[name])
+                self.assertEqual('NO_ROUTE' in bases, name in helper | direct)
+                # A NO_ROUTE boundary proof is the helper path's only: refused for every direct or other operation.
+                if name not in helper:
+                    with self.assertRaisesRegex(p.ProbeFailure, 'UNEXPECTED_KERNEL_ERROR'):
+                        p.NativeProbePort._denial(name, p._HelperBoundaryDenied(ENETUNREACH, 'NO_ROUTE'))
+                # errno 101 raised directly is NO_ROUTE for the 8 direct rows only.
+                if name in direct:
+                    self.assertEqual(probe_basis(name, errno=ENETUNREACH), 'NO_ROUTE')
+                    self.assertEqual(probe_basis(name, errno=COVERED['EPERM']), p.BASIS[name])
+                    for errno in (COVERED['ECONNREFUSED'], COVERED['EHOSTUNREACH'], COVERED['EBADF'], EINVAL, 100, 102):
+                        with self.assertRaisesRegex(p.ProbeFailure, 'UNEXPECTED_KERNEL_ERROR'):
+                            probe_basis(name, errno=errno)
+                elif name not in ('AArch32-audit', 'alternate-syscall-entry'):
+                    with self.assertRaises(p.ProbeFailure):
+                        probe_basis(name, errno=ENETUNREACH)
+                # exit 25 is NO_ROUTE for the 14 helper rows only; 23 stays HELPER_EXIT; 26 fails.
+                if name in helper:
+                    self.assertEqual(probe_basis(name, exit=25), 'NO_ROUTE')
+                    self.assertEqual(probe_basis(name, exit=23), 'HELPER_EXIT')
+                    for code in (26, 24, 78, 1):
+                        with self.assertRaisesRegex(p.ProbeFailure, 'HELPER_OPERATION_FAILED'):
+                            probe_basis(name, exit=code)
+                elif p.BASIS[name] == 'HELPER_EXIT':
+                    with self.assertRaisesRegex(p.ProbeFailure, 'HELPER_OPERATION_FAILED'):
+                        probe_basis(name, exit=25)
 
     # --- the inventory -------------------------------------------------------------------------------------------------
     def test_inventory_rows_are_exact_and_canonical(self):

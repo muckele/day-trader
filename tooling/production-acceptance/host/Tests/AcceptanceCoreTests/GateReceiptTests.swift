@@ -377,7 +377,7 @@ private func freshDirectory() throws -> URL {
             "terminal_before_event_owner","host_stopped","host_stop_failed","run_failure_clock","run_failure_malformed",
             "supervision_invalid","vsock_invalid","missed_initial_deadline","admission_missing","admission_malformed",
             "admission_other_run","admission_other_manifest","projection_denied","probe_results_missing","operations_denied",
-            "basis_outside_vocabulary","timing_unknown","catalogue_mismatch"])
+            "basis_outside_vocabulary","timing_unknown","catalogue_mismatch","no_route_measured","no_route_unmeasured"])
         for entry in receipts {
             let name = try text(entry["name"],"name"), input = try object(entry["input"],"input")
             let receipt = GateReceipt.make(identity:try vectorIdentity(try object(input["identity"],"identity")),

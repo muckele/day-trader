@@ -363,7 +363,24 @@ extension BootstrapGateFixtures {
 }
 
 @Suite(.serialized) struct BootstrapGateTests {
-    func runtimeRows() -> [[String:Any]] {
+    // Task 23 (S2-R107 D1; M12, boots 5, 6 and 7): the measured Node profile, (fd, kind, flags), the same 14 rows for
+    // CONTROLLER, BROWSER and VERIFIER. M12 carries no identity: on the wire every anonymous row takes the test anon inode
+    // 14:1 and a pipe row the test pipe 13:(70 + fd / 2), as the Python fixture m12_identity does.
+    static let m12Rows:[(Int,String,Int)] = [
+        (5,"NODE_EPOLL",0o2000002),(6,"NODE_PIPE_READ",0o2000000),(7,"NODE_PIPE_WRITE",0o2000001),
+        (8,"NODE_PIPE_READ",0o2004000),(9,"NODE_PIPE_WRITE",0o2004001),(10,"NODE_EVENTFD",0o2004002),
+        (11,"NODE_EPOLL",0o2000002),(12,"NODE_PIPE_READ",0o2004000),(13,"NODE_PIPE_WRITE",0o2004001),
+        (14,"NODE_EVENTFD",0o2004002),(15,"NODE_EPOLL",0o2000002),(16,"NODE_PIPE_READ",0o2004000),
+        (17,"NODE_PIPE_WRITE",0o2004001),(18,"NODE_EVENTFD",0o2004002)]
+    static func m12Wire(_ rows:[(Int,String,Int)] = m12Rows) -> [[String:Any]] {
+        rows.map { fd,kind,flags in
+            let pipe = kind.hasPrefix("NODE_PIPE_")
+            return ["fd":fd,"kind":kind,"device":pipe ? "13":"14","inode":pipe ? String(70 + fd / 2):"1","flags":flags,
+                    "ownerId":String(format:"%032x",0xd00 + fd),"acquiredGeneration":1]
+        }
+    }
+    // MEASUREDNODE false: the Node roles hold FD0..4 only (for tests that pass their own nodeProfiles table).
+    func runtimeRows(measuredNode:Bool = true) -> [[String:Any]] {
         ["CONTROLLER","BROWSER","VERIFIER","PROXY"].enumerated().map { index,role in
             var fds:[[String:Any]] = []
             for fd in 0...4 {
@@ -373,6 +390,7 @@ extension BootstrapGateFixtures {
                     "flags":fd == 3 || fd == 0 ? 0:1,"ownerId":String(format:"%032x",identity),"acquiredGeneration":1]
                 fds.append(row)
             }
+            if role != "PROXY" && measuredNode { fds += Self.m12Wire() }
             if role == "PROXY" { fds.append(["fd":8,"kind":"PROXY_LISTENER","device":"9","inode":"900",
                 "flags":2,"ownerId":String(repeating:"f",count:32),"acquiredGeneration":1]) }
             return ["role":role,"childId":String(format:"%032x",index + 50),"pipeId":String(format:"%032x",index + 60),
@@ -1097,7 +1115,7 @@ extension BootstrapGateFixtures {
         (5,"NODE_EPOLL","14","1",0o2000002),(6,"NODE_EVENTFD","14","1",0o2004002),
         (7,"NODE_PIPE_READ","13","70",0o2004000),(8,"NODE_PIPE_WRITE","13","70",0o2004001)]
     private func nodeRuntimeRows(_ index:Int,_ extras:[(Int,String,String,String,Int)]) -> [[String:Any]] {
-        var rows = runtimeRows(), fds = rows[index]["currentFDs"] as! [[String:Any]]
+        var rows = runtimeRows(measuredNode:false), fds = rows[index]["currentFDs"] as! [[String:Any]]
         for (fd,kind,device,inode,flags) in extras {
             fds.append(["fd":fd,"kind":kind,"device":device,"inode":inode,"flags":flags,
                         "ownerId":String(format:"%032x",0xd00 + fd),"acquiredGeneration":1])
@@ -1111,7 +1129,8 @@ extension BootstrapGateFixtures {
     }
     @Test func v1_node_profile_vectors_match_python() throws {
         // S10 (scan X35): the host's compiled Node profile table and kind vocabulary equal the Python producer's
-        // export (NODE_PROFILE_INPUT), as the role table's filter digests do. Phase 1: every profile is empty.
+        // export (NODE_PROFILE_INPUT), as the role table's filter digests do. Task 23 (S2-R107 D1): every Node role's
+        // profile is M12's 14 measured rows.
         let path = try #require(ProcessInfo.processInfo.environment["NODE_PROFILE_INPUT"])
         let value = try #require(try JSONSerialization.jsonObject(
             with:Data(contentsOf:URL(fileURLWithPath:path))) as? [String:Any])
@@ -1135,7 +1154,8 @@ extension BootstrapGateFixtures {
         #expect(pythonTable.map { $0.0 } == swiftTable.map { $0.role })
         #expect(pythonTable.map { $0.1 } == swiftTable.map { $0.rows })
         #expect(swiftTable.map { $0.role } == ["CONTROLLER","BROWSER","VERIFIER"])
-        #expect(swiftTable.allSatisfy { $0.rows.isEmpty })
+        let measured = Self.m12Rows.map { BootstrapHandoff.NodeRuntimeRow(fd:$0.0,kind:$0.1,flags:$0.2) }
+        #expect(swiftTable.allSatisfy { $0.rows == measured })
         // S2-R25 (M1): the compiled table is well formed: every row's fd above 4 and at most 4095, in strictly
         // ascending order, of a Node kind, with non-negative flags. The Python export passes the same check
         // (confinement_test node_profile_table_problems), and the two are equal above.
@@ -1144,6 +1164,51 @@ extension BootstrapGateFixtures {
             #expect(fds == fds.sorted() && Set(fds).count == fds.count, "\(entry.role)")
             #expect(entry.rows.allSatisfy { $0.fd > 4 && $0.fd <= 4095 && $0.flags >= 0
                 && BootstrapHandoff.nodeRuntimeKinds.contains($0.kind) }, "\(entry.role)")
+        }
+    }
+    // Task 23 (S2-R107 D1; M12, boots 5, 6 and 7): the compiled table is the measured profile, equal to the Python
+    // export, and admits exactly those 14 rows for each Node role. An extra, missing, reordered, re-flagged, re-kinded
+    // or shifted row, a Node role at FD0..4 alone, and any M12 row for PROXY are each refused.
+    @Test func v1_measured_node_profiles_match_python() throws {
+        let path = try #require(ProcessInfo.processInfo.environment["NODE_PROFILE_INPUT"])
+        let value = try #require(try JSONSerialization.jsonObject(
+            with:Data(contentsOf:URL(fileURLWithPath:path))) as? [String:Any])
+        let measured = Self.m12Rows.map { ["fd":$0.0,"kind":$0.1,"flags":$0.2] as [String:Any] }
+        let profiles = try #require(value["profiles"] as? [[String:Any]])
+        #expect(profiles.compactMap { $0["role"] as? String } == ["CONTROLLER","BROWSER","VERIFIER"])
+        for profile in profiles {
+            let rows = try #require(profile["rows"] as? [[String:Any]])
+            #expect(rows.count == 14)
+            #expect(rows.map { ($0["fd"] as? NSNumber)?.intValue } == measured.map { $0["fd"] as? Int })
+            #expect(rows.map { $0["kind"] as? String } == measured.map { $0["kind"] as? String })
+            #expect(rows.map { ($0["flags"] as? NSNumber)?.intValue } == measured.map { $0["flags"] as? Int })
+        }
+        let admitted = runtimeRows()
+        #expect(throws:Never.self) { try BootstrapHandoff.validateRoleRuntimeV1(admitted,originals:admitted,generation:1) }
+        let m12 = Self.m12Rows
+        let denied:[(String,[(Int,String,Int)])] = [
+            ("extra row",m12 + [(19,"NODE_TIMERFD",0o2004002)]),("extra epoll",m12 + [(19,"NODE_EPOLL",0o2000002)]),
+            ("missing last",Array(m12.dropLast())),("missing first",Array(m12.dropFirst())),
+            ("reordered",[(5,m12[9].1,m12[9].2)] + Array(m12[1..<9]) + [(10,m12[0].1,m12[0].2)] + Array(m12[10...])),
+            ("flags changed",[m12[0],(6,"NODE_PIPE_READ",0o2004000)] + Array(m12[2...])),
+            ("kind changed",Array(m12[..<9]) + [(10,"NODE_TIMERFD",0o2004002)] + Array(m12[10...])),
+            ("shifted",m12.map { ($0.0 + 1,$0.1,$0.2) }),
+            ("fd0 to 4 alone",[])]
+        for index in 0...2 {
+            for (name,rows) in denied {
+                var changed = runtimeRows(measuredNode:false)
+                changed[index]["currentFDs"] = (changed[index]["currentFDs"] as! [[String:Any]]) + Self.m12Wire(rows)
+                #expect(throws:VMFailure.admissionUnavailable, "role \(index) \(name)") {
+                    try BootstrapHandoff.validateRoleRuntimeV1(changed,originals:changed,generation:1) }
+            }
+        }
+        // PROXY holds no Node row: an M12 row in place of nothing (fd 9 here, beside the listener at fd 8) is refused.
+        for row in m12 {
+            var changed = admitted, fds = changed[3]["currentFDs"] as! [[String:Any]]
+            fds.append(contentsOf:Self.m12Wire([(row.0 == 8 ? 9:row.0,row.1,row.2)]))
+            changed[3]["currentFDs"] = fds.sorted { ($0["fd"] as! Int) < ($1["fd"] as! Int) }
+            #expect(throws:VMFailure.admissionUnavailable, "PROXY \(row.0) \(row.1)") {
+                try BootstrapHandoff.validateRoleRuntimeV1(changed,originals:changed,generation:1) }
         }
     }
     // Stage 2 Task 9 (S2-R1 scan X4, contract S1): the composition (v2) probe rows under NETWORKLESS_V1 against the
@@ -1236,7 +1301,8 @@ extension BootstrapGateFixtures {
     @Test func v1_node_rows_for_unknown_kind_or_wrong_role_denied() throws {
         let rows = runtimeRows()
         #expect(throws:Never.self) { try BootstrapHandoff.validateRoleRuntimeV1(rows,originals:rows,generation:1) }
-        // The compiled (empty) table: no role, PROXY included, holds any Node or unknown kind above FD4.
+        // The compiled (measured) table: no role, PROXY included, holds one Node or unknown kind above FD4 in place of
+        // its profile (a Node role's profile is the 14 M12 rows, all or none).
         for index in 0...3 {
             for kind in BootstrapHandoff.nodeRuntimeKinds + ["NODE_INOTIFY","RUNTIME_INTERNAL"] {
                 let changed = nodeRuntimeRows(index,[(index == 3 ? 9:5,kind,"14","1",0o2000002)])
@@ -1281,8 +1347,9 @@ extension BootstrapGateFixtures {
     }
     @Test func v1_node_profile_one_anon_inode_and_one_end_per_pipe_inode() throws {
         // S2-R25 (a): every anonymous-inode Node row is Linux 6.8's one singleton anon inode. (b): a pipe inode
-        // carries at most one read row and one write row. Pairing a read row with a write row on one inode is
-        // Task 23's decision from M12 (S2-R25 (c)), so two distinct pipes stay admitted here.
+        // carries at most one read row and one write row. Pairing a read row with a write row on one inode is not
+        // attested: M12 carries no identity, so Task 23 (S2-R107 D1) leaves S2-R25 (c) a residual and two distinct
+        // pipes stay admitted here.
         for (index,role) in ["CONTROLLER","BROWSER","VERIFIER"].enumerated() {
             let anon:[(Int,String,String,String,Int)] = [(5,"NODE_EPOLL","14","1",0o2000002),
                 (6,"NODE_EVENTFD","14","1",0o2004002),(7,"NODE_TIMERFD","14","1",0o2004002)]

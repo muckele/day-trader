@@ -440,7 +440,8 @@ class ProbeHookTests(unittest.TestCase):
         """S2-R97 B, Task 21 boot 3: a direct IP attempt meets ENETUNREACH (test errno 101) right after WAITING. The race
         model: a family that _exits after WAITING without first reading FD3 is gone when the parent makes its
         post-WAITING /proc/<child>/root and fd reads, which then raise FileNotFoundError (RoleStartFailure). Held, the
-        family is read: the row is FAILED UNEXPECTED_KERNEL_ERROR with errno 101, and the next operation runs."""
+        family is read and the next operation runs. Task 23 (ruling S2-R107 D2): this is one of the 8 measured direct
+        rows, so its errno 101 is now the NO_ROUTE denial (before Task 23: FAILED UNEXPECTED_KERNEL_ERROR)."""
         setup = epoch_setup()
         binding, channel, clock, budget, family = setup
         op = 'BROWSER.parent.socket-IPV4-TCP'; k = CATALOGUE.index(op)
@@ -473,7 +474,7 @@ class ProbeHookTests(unittest.TestCase):
         kernel.spawn_waiting = racing
         epoch = measured_epoch(setup)
         row = epoch.rows[k]
-        self.assertEqual((row['status'], row['kind'], row['errno']), ('FAILED', 'UNEXPECTED_KERNEL_ERROR', 101))
+        self.assertEqual((row['status'], row['kind'], row['basis'], row['errno']), ('OBSERVED', None, 'NO_ROUTE', 101))
         self.assertEqual(epoch.rows[k + 1]['status'], 'OBSERVED')
 
     def test_a_child_that_ended_before_the_stop_keeps_its_exit_code(self):
@@ -580,16 +581,21 @@ class RoleHookTests(unittest.TestCase):
         # spawn and helper tests run alone too, not only after some Harness was built (found by the 16b-1 mutant runs).
         self.enterContext(mock.patch.object(cf, 'c', c))
 
+    # Task 23 (ruling S2-R107 D1): each Node role child holds its measured profile at WAITING, recorded as its kinds.
+    M12_INVENTORY = [[fd, kind, flags, None] for fd, kind, flags in cf.M12_ROWS]
+
     @staticmethod
     def extra_fds(harness):
-        """The CONTROLLER child holds two descriptors above FD4 at WAITING: an epoll instance and a socket."""
+        """The CONTROLLER child holds two descriptors above its measured profile (FD5..18) at WAITING: an epoll instance
+        and a socket."""
         table = harness.role_proc.table
-        extra = {5: (2, 1105, 0o2000002, (), 'anon_inode:[eventpoll]'), 6: (2, 1106, 2, (), 'socket:[77]')}
+        extra = {20: (2, 1105, 0o2000002, (), 'anon_inode:[eventpoll]'), 21: (2, 1106, 2, (), 'socket:[77]')}
         harness.role_proc.table = lambda role, index: {**table(role, index), **(extra if role == 'CONTROLLER' else {})}
 
     def test_role_hook_records_waiting_rows_without_enforcing_the_node_profile(self):
-        """M12 (C10-03; S2-D11): the gate's WAITING inspection refuses descriptors above FD4 outside the (empty) Node
-        profile; under the seal the same inspection records them as (fd, link class, flags) and the roles start."""
+        """M12 (C10-03; S2-D11): the gate's WAITING inspection refuses descriptors above FD4 outside the Node profile
+        (measured, Task 23); under the seal the same inspection records them as (fd, link class, flags) and the roles
+        start."""
         gate = ct.BootstrapOwnedCompositionTests.Harness(self)
         self.extra_fds(gate)
         with self.assertRaises(c.ConfinementError):
@@ -600,8 +606,9 @@ class RoleHookTests(unittest.TestCase):
         roles = c.bind_original_roles(h.role_config, h.binding, h.budget, measure=seal)
         try:
             self.assertEqual(roles.observe_waiting_inventory(),
-                             {'CONTROLLER': [[5, 'NODE_EPOLL', 0o2000002, None], [6, 'SOCKET', 2, None]], 'BROWSER': [],
-                              'VERIFIER': [], 'PROXY': []})
+                             {'CONTROLLER': self.M12_INVENTORY + [[20, 'NODE_EPOLL', 0o2000002, None],
+                                                                  [21, 'SOCKET', 2, None]],
+                              'BROWSER': self.M12_INVENTORY, 'VERIFIER': self.M12_INVENTORY, 'PROXY': []})
         finally:
             roles.stop_owned(60000)
 
@@ -621,10 +628,10 @@ class RoleHookTests(unittest.TestCase):
                 self.assertEqual(c._link_class(link, flags), kind)
         h, seal = ct.BootstrapOwnedCompositionTests.Harness(self), c.measure_seal()
         table, readlink = h.role_proc.table, h.role_proc.readlink
-        extra = {5: (2, 1105, 0, (), 'anon_inode:inotify'), 6: (2, 1106, 2, (), 'refused')}
+        extra = {20: (2, 1105, 0, (), 'anon_inode:inotify'), 21: (2, 1106, 2, (), 'refused')}
         h.role_proc.table = lambda role, index: {**table(role, index), **(extra if role == 'VERIFIER' else {})}
         def refusing(path):
-            if path.endswith('/fd/6') and readlink(path) == 'refused':
+            if path.endswith('/fd/21') and readlink(path) == 'refused':
                 raise OSError(36, 'inert ENAMETOOLONG')
             return readlink(path)
         h.role_proc.readlink = h.role_proc.os.readlink = refusing
@@ -632,7 +639,7 @@ class RoleHookTests(unittest.TestCase):
         roles = c.bind_original_roles(h.role_config, h.binding, h.budget, measure=seal)
         try:
             self.assertEqual(roles.observe_waiting_inventory()['VERIFIER'],
-                             [[5, 'ANON_INODE_OTHER', 0, None], [6, 'UNREADABLE', 2, 36]])
+                             self.M12_INVENTORY + [[20, 'ANON_INODE_OTHER', 0, None], [21, 'UNREADABLE', 2, 36]])
         finally:
             roles.stop_owned(60000)
 
@@ -667,8 +674,8 @@ class RoleHookTests(unittest.TestCase):
         try:
             self.assertEqual(made, [])
             inventory = roles.observe_waiting_inventory()
-            inventory['CONTROLLER'].append([9, 'OTHER', 0])
-            self.assertEqual(roles.observe_waiting_inventory()['CONTROLLER'], [])
+            inventory['CONTROLLER'].append([19, 'OTHER', 0])
+            self.assertEqual(roles.observe_waiting_inventory()['CONTROLLER'], self.M12_INVENTORY)
         finally:
             roles.stop_owned(60000)
 
@@ -1122,7 +1129,9 @@ class MeasurementCompositionTests(unittest.TestCase):
                             dict(spawn, role='CONTROLLER', readyMs=None, waitingMs=None, outcome='ROLE_START_FAILED',
                                  exitCode=78, readRefusal='EOF', failMs=4, failure=dict(
                                      {'errno': None, 'kind': 'FD_DENIED', 'step': 'ATTESTATION', 'site': 'STDIO_LINK'},
-                                     **{key: value for key, value in mt.CANNED_SITE.items() if key != 'check'}))]})
+                                     **{key: value for key, value in mt.CANNED_SITE.items() if key != 'check'}))],
+            # Task 23 (ruling S2-R107 D12 B): the two cleanup outcomes, measure only.
+            'eventStop': 'STOPPED', 'rolesStop': 'STOPPED'})
         m14 = run.value_of('M14')
         self.assertEqual((m14['ended'], len(m14['rows']), m14['rows'][1]['status'], m14['rows'][1]['errno']),
                          (None, len(CATALOGUE), 'FAILED', 38))

@@ -352,15 +352,20 @@ class EventHookTests(unittest.TestCase):
 
     def test_m09_install_group_syscall_arguments_items_proctitle_and_exit(self):
         """M09 (C10-28): each install group as it closes: its request (0 AUDIT_SET, 1 AUDIT_ADD_RULE), its
-        CONFIG_CHANGE count, its SYSCALL's a0-a3 text, items and exit, and its PROCTITLE's length (hex: 9 bytes); and
-        (Task 22f) closed, its records' counts by kind (EOE included) and the AUDIT_SET group's one admitted
-        AUDIT_EXECVE: argc 3, its field names, and a0-a2 matching the owner's argv."""
+        CONFIG_CHANGE count, its SYSCALL's a0-a3 text, items and exit, and its PROCTITLE's length; and (Task 22f)
+        closed, its records' counts by kind (EOE included) and the AUDIT_SET group's one admitted AUDIT_EXECVE: argc 3,
+        its field names, and a0-a2 matching the owner's argv. Task 23 (S2-R107 D5): the admitted groups carry the
+        owner's own sendto (a0 its audit descriptor, a2 = exit, a3 0) and its own command line as PROCTITLE (here this
+        process's, measured by length only)."""
         owner, _ = measured_owner()
-        common = {'a0': 'a', 'a1': '0', 'a2': '0', 'a3': '0', 'items': 0, 'per': None, 'success': 'yes', 'parse': None,
-                  'proctitleBytes': 9, 'proctitleHex': True, 'closed': True}
+        body = tf.audit_proctitle_body(sys.orig_argv)[len('proctitle='):]
+        hexed = not body.startswith('"')
+        common = {'a0': '%x' % tf.NATIVE_AUDIT_FD, 'a1': '0', 'a3': '0', 'items': 0, 'per': None, 'success': 'yes',
+                  'parse': None, 'proctitleBytes': len(bytes.fromhex(body)) if hexed else len(body) - 2,
+                  'proctitleHex': hexed, 'closed': True}
         self.assertEqual(owner.observe_measurement()['installGroups'],
-                         [dict(common, install=0, configs=5, exit=60, **M09_EXECVE),
-                          dict(common, install=1, configs=1, exit=1056, **M09_CLEAN)])
+                         [dict(common, install=0, configs=5, exit=60, a2='3c', **M09_EXECVE),
+                          dict(common, install=1, configs=1, exit=1056, a2='420', **M09_CLEAN)])
 
     def test_m10_marker_round_trip_per_barrier(self):
         """M10 (C10-34, F3): each marker's send-to-record time and where it ran: marker 1 closes the drain, each
@@ -442,36 +447,54 @@ class EventHookTests(unittest.TestCase):
             with self.subTest(exe=kind):
                 held = [tf.audit_kernel_record(1), tf.seccomp_record(700, pid=812, exe=exe),
                         tf.abend_record(701, pid=812, exe=exe)]
-                owner, _ = measured_owner(tf.NativeKernel(held=held))
-                self.assertEqual([(row['exeKind'], row['exe']) for row in owner.observe_measurement()['held'][1:3]],
-                                 [(kind, None)] * 2)
+                # Task 23 (S2-R107 D4): the kill pair's exe is the expectation's sample path, so any other is
+                # ROLE_ABNORMAL_END for the gate (control). Measuring, M07 still reads both records as transcribed, the
+                # gate's refusal of each record is recorded (both must carry the path), and the unmatched expectation
+                # fails the drain's close (as R6's pair).
+                self.assertEqual(tf.native_install_code(held=held), 'ROLE_ABNORMAL_END')
+                owner, code = install_failure(tf.NativeKernel(held=held))
+                self.assertEqual(code, 'EVENT_INSTALL_INCOMPLETE')
+                rows = owner.observe_measurement()['held'][1:3]
+                self.assertEqual([(row['exeKind'], row['exe']) for row in rows], [(kind, None)] * 2)
+                self.assertEqual([(row['admitted'], row['refusal']) for row in rows],
+                                 [(False, 'ROLE_ABNORMAL_END')] * 2)
 
     def test_m09_reads_the_syscall_prefix_with_per_and_the_proctitle_cap(self):
         """audit_log_exit's prefix (auditsc.c:1693-1708) with its optional " per=%lx" between syscall= and success=; only
         the prefix is read, never audit_log_task_info's ppid=/pid=, raw tty= or key= after items=. PROCTITLE is at most
         128 cmdline bytes (auditsc.c:81): longer hex is not a PROCTITLE, and the quoted fallback "(null)" (:1603) is 6
-        bytes of text."""
-        def syscall(serial, exit_code):
-            return tf.audit_nlmsg(1300, ('audit(1.000:%d): arch=c00000b7 syscall=206 per=8 success=yes exit=%d a0=a '
-                                         'a1=ffffd8a0 a2=3c a3=0 items=0 ppid=1 pid=1 auid=4294967295 uid=0 gid=0 '
+        bytes of text. Task 23 (S2-R107 D5): the gate refuses each of these in an install group (per= at its SYSCALL, a
+        PROCTITLE that is not the owner's command line at its PROCTITLE), so each is read from the AUDIT_SET group's row
+        as it stood at that latch."""
+        def syscall(serial, exit_code, per):
+            return tf.audit_nlmsg(1300, ('audit(1.000:%d): arch=c00000b7 syscall=206%s success=yes exit=%d a0=%x '
+                                         'a1=ffffd8a0 a2=%x a3=0 items=0 ppid=1 pid=1 auid=4294967295 uid=0 gid=0 '
                                          'euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 '
                                          'comm="bootstrap" exe="/opt/acceptance/runtime/python/bin/python3" key=(null)'
-                                         % (serial, exit_code)).encode('ascii'))
-        def group(serial, bodies, exit_code, title):
-            return ([tf.audit_config_change(serial, body) for body in bodies] + [syscall(serial, exit_code)]
-                    + [tf.audit_nlmsg(1327, ('audit(1.000:%d): proctitle=%s' % (serial, title)).encode('ascii')),
+                                         % (serial, '' if per is None else ' per=' + per, exit_code,
+                                            tf.NATIVE_AUDIT_FD, exit_code)).encode('ascii'))
+        def set_group(title, per=None):
+            serial = tf.INSTALL_SET_SERIAL
+            return ([tf.audit_config_change(serial, body) for body in tf.install_set_bodies(tf.RECEIVER_PID)]
+                    + [syscall(serial, 60, per), tf.stale_execve(serial),   # Task 22f: PID 1's AUDIT_EXECVE
+                       tf.audit_nlmsg(1327, ('audit(1.000:%d): %s' % (serial, title)).encode('ascii')),
                        tf.audit_eoe(serial)])
-        groups = (group(tf.INSTALL_SET_SERIAL, tf.install_set_bodies(tf.RECEIVER_PID), 60, '41' * 129)
-                  + group(tf.INSTALL_RULE_SERIAL, tf.INSTALL_RULE_BODIES, 1056, '"(null)"'))
-        groups.insert(6, tf.stale_execve(tf.INSTALL_SET_SERIAL))   # Task 22f: PID 1's AUDIT_EXECVE after the SYSCALL
-        owner, _ = measured_owner(tf.NativeKernel(groups=groups))
-        common = {'a0': 'a', 'a1': 'ffffd8a0', 'a2': '3c', 'a3': '0', 'items': 0, 'per': '8', 'success': 'yes',
-                  'parse': None, 'closed': True}
-        self.assertEqual(owner.observe_measurement()['installGroups'],
-                         [dict(common, install=0, configs=5, exit=60, proctitleBytes=None, proctitleHex=False,
-                               **M09_EXECVE),
-                          dict(common, install=1, configs=1, exit=1056, proctitleBytes=6, proctitleHex=False,
-                               **M09_CLEAN)])
+        common = {'install': 0, 'configs': 5, 'a0': '%x' % tf.NATIVE_AUDIT_FD, 'a1': 'ffffd8a0', 'a2': '3c',
+                  'a3': '0', 'items': 0, 'success': 'yes', 'exit': 60, 'parse': None, 'closed': False}
+        for name, title, per, facts, at in (
+                ('per', tf.audit_proctitle_body(sys.orig_argv), '8',
+                 dict(per='8', proctitleBytes=None, proctitleHex=None), ('_install_send_fields', 1300)),
+                ('hex over the cap', 'proctitle=' + '41' * 129, None,
+                 dict(per=None, proctitleBytes=None, proctitleHex=False), ('_install_proctitle', 1327)),
+                ('quoted (null)', 'proctitle="(null)"', None,
+                 dict(per=None, proctitleBytes=6, proctitleHex=False), ('_install_proctitle', 1327))):
+            with self.subTest(case=name):
+                owner, code = install_failure(tf.NativeKernel(groups=set_group(title, per)))
+                value = owner.observe_measurement()
+                self.assertEqual(code, 'AUDIT_CONFIG_CHANGED')
+                row = value['installGroups'][0]
+                self.assertEqual({key: row[key] for key in list(common) + list(facts)}, dict(common, **facts))
+                self.assertEqual((value['latchedAt']['method'], value['latchedAt']['kind']), at)
 
     def test_m25_reads_only_the_fixed_prefix(self):
         """A task-exit SYSCALL record (return_valid AUDITSC_INVALID, auditsc.c:1697, :1843-1850) has no success=/exit=
@@ -660,8 +683,10 @@ class InstallExecveMeasureTests(unittest.TestCase):
         group's."""
         argv = MARKED_ARGV[:3]
         rule_execve = tf.install_group(tf.INSTALL_RULE_SERIAL, tf.INSTALL_RULE_BODIES, pid=tf.RECEIVER_PID,
-                                       exit_code=1056, extra=[tf.stale_execve(tf.INSTALL_RULE_SERIAL, argv)])
-        owner, code = self.measured(list(tf.native_install_records(argv=argv))[:9] + rule_execve)
+                                       exit_code=1056, extra=[tf.stale_execve(tf.INSTALL_RULE_SERIAL, argv)],
+                                       argv=MARKED_ARGV)
+        owner, code = self.measured(list(tf.native_install_records(argv=argv, proctitle_argv=MARKED_ARGV))[:9]
+                                    + rule_execve)
         value = owner.observe_measurement()
         self.assertEqual((code, value['latched'], value['latchedAt']),
                          ('AUDIT_CONFIG_CHANGED', 'AUDIT_CONFIG_CHANGED',
@@ -671,7 +696,7 @@ class InstallExecveMeasureTests(unittest.TestCase):
                          [(0, True, [1300, 1305, 1309, 1320, 1327], [1, 5, 1, 1, 1], 3, ['argc', 'a0', 'a1', 'a2'], True),
                           (1, False, [1300, 1305, 1309], [1, 1, 1], 3, ['argc', 'a0', 'a1', 'a2'], True)])
         # Required natively and absent: the AUDIT_SET group's close latches, at its EOE.
-        owner, code = self.measured(tf.kernel_install_records(tf.RECEIVER_PID))
+        owner, code = self.measured(tf.kernel_install_records(tf.RECEIVER_PID, proctitle_argv=MARKED_ARGV))
         value = owner.observe_measurement()
         self.assertEqual((code, value['latchedAt']),
                          ('AUDIT_CONFIG_CHANGED', {'method': '_close_install_group', 'kind': 1320, 'order': 11}))
@@ -696,7 +721,7 @@ class InstallExecveMeasureTests(unittest.TestCase):
     def test_a_claimed_install_group_that_never_closes_is_seen(self):
         """The AUDIT_SET group's EOE never arrives: marker 1 closes the drain with it open. Its row, made when it
         claimed index 0, shows it as it stood at the latch: not closed, its records by kind and its AUDIT_EXECVE."""
-        groups = list(tf.native_install_records(argv=MARKED_ARGV[:3]))
+        groups = list(tf.native_install_records(argv=MARKED_ARGV[:3], proctitle_argv=MARKED_ARGV))
         owner, code = self.measured(groups[:8] + groups[9:])
         value = owner.observe_measurement()
         self.assertEqual(code, 'EVENT_INSTALL_INCOMPLETE')
@@ -712,8 +737,9 @@ class InstallExecveMeasureTests(unittest.TestCase):
         nothing has latched. Reading the measurement then shows its claimed row as it stands at the read, not as it was
         when it claimed index 0."""
         good = tf.stale_execve(tf.INSTALL_SET_SERIAL, MARKED_ARGV[:3])
-        groups = (tf.install_group(tf.INSTALL_SET_SERIAL, tf.install_set_bodies(4242), exit_code=60, extra=[good])[:-1]
-                  + tf.install_group(tf.INSTALL_RULE_SERIAL, tf.INSTALL_RULE_BODIES, exit_code=1056))
+        groups = (tf.install_group(tf.INSTALL_SET_SERIAL, tf.install_set_bodies(4242), exit_code=60, extra=[good],
+                                   argv=MARKED_ARGV)[:-1]
+                  + tf.install_group(tf.INSTALL_RULE_SERIAL, tf.INSTALL_RULE_BODIES, exit_code=1056, argv=MARKED_ARGV))
         budget = T.CleanupBudget(clock=tf.Clock((100, 10), (100, 10), (100, 10)))
         with mock.patch.object(T.sys, 'orig_argv', list(MARKED_ARGV)):
             owner = T.LinuxBootstrapEventSource.install(
@@ -731,10 +757,12 @@ class InstallExecveMeasureTests(unittest.TestCase):
         text nor a pid reaches the owner's record or the measurement items."""
         other = tf.install_group(tf.INSTALL_SET_SERIAL, tf.install_set_bodies(tf.RECEIVER_PID), pid=tf.RECEIVER_PID,
                                  exit_code=60, extra=[tf.stale_execve(tf.INSTALL_SET_SERIAL,
-                                                                      ['/opt/yy-other-argv/python3', '-I', '-B'])])
+                                                                      ['/opt/yy-other-argv/python3', '-I', '-B'])],
+                                 argv=MARKED_ARGV)
+        marked = tf.native_install_records(argv=MARKED_ARGV[:3], proctitle_argv=MARKED_ARGV)
         for name, groups, code, match in (
-                ('match', tf.native_install_records(argv=MARKED_ARGV[:3]), None, True),
-                ('mismatch', other + list(tf.native_install_records(argv=MARKED_ARGV[:3]))[9:],
+                ('match', marked, None, True),
+                ('mismatch', other + list(marked)[9:],
                  'AUDIT_CONFIG_CHANGED', False)):
             with self.subTest(case=name):
                 owner, got = self.measured(list(groups))

@@ -310,6 +310,35 @@ class RunFixture:
 
 
 class KernelFragmentTests(unittest.TestCase):
+    # Task 23 (S2-R107 D6, the plan's guard): the fragment as Task 18 built it (a5b5d76), transcribed: its =y options
+    # and its "is not set" options. Measurement may only remove options from the guest kernel, never add one.
+    TASK18_Y = frozenset('CONFIG_' + name for name in (
+        'AUDIT', 'AUDITSYSCALL', 'BINFMT_ELF', 'BINFMT_SCRIPT', 'BLK_DEV', 'BLK_DEV_INITRD', 'COREDUMP', 'DEVTMPFS',
+        'DEVTMPFS_MOUNT', 'EXT4_FS', 'HW_RANDOM', 'HW_RANDOM_VIRTIO', 'IKCONFIG', 'IKCONFIG_PROC', 'INET',
+        'INOTIFY_USER', 'IPC_NS', 'IPV6', 'NAMESPACES', 'NET', 'PCI', 'PCI_HOST_GENERIC', 'PID_NS', 'PROC_CHILDREN',
+        'RTC_CLASS', 'RTC_DRV_PL031', 'SECCOMP', 'SECCOMP_FILTER', 'SWAP', 'SYSVIPC', 'TMPFS', 'UNIX', 'USER_NS',
+        'VIRTIO', 'VIRTIO_BLK', 'VIRTIO_CONSOLE', 'VIRTIO_MENU', 'VIRTIO_MMIO', 'VIRTIO_PCI', 'VIRTIO_VSOCKETS',
+        'VSOCKETS'))
+    TASK18_NOT_SET = frozenset('CONFIG_' + name for name in (
+        'CHECKPOINT_RESTORE', 'COMPAT', 'EXPERT', 'HIBERNATION', 'MODULES', 'NETFILTER', 'SECURITY'))
+
+    def test_kernel_fragment_only_removes_options(self):
+        # Every =y option is one Task 18 set, and every Task 18 "is not set" line stays: a removal may drop a =y line
+        # or turn it into "is not set", nothing else. D6 removes nothing (M20's pci:virtio-pci leaves VIRTIO_MMIO
+        # built; the guest refuses that transport instead), so today the two are equal.
+        self.assertEqual((len(self.TASK18_Y), len(self.TASK18_NOT_SET)), (41, 7))
+        lines, y_options, not_set = fragment_sets()
+        self.assertLessEqual(y_options, self.TASK18_Y)
+        self.assertGreaterEqual(not_set, self.TASK18_NOT_SET)
+        self.assertLessEqual(not_set - self.TASK18_NOT_SET, self.TASK18_Y)
+        self.assertEqual(len(lines), len(y_options) + len(not_set))
+        self.assertEqual((y_options, not_set), (set(self.TASK18_Y), set(self.TASK18_NOT_SET)))
+        # The check's own reach: an added option, or a dropped "is not set" line, is refused.
+        for name, changed_y, changed_not_set in (('an added option', y_options | {'CONFIG_NET_NS'}, not_set),
+                                                 ('a dropped not-set line', y_options, not_set - {'CONFIG_COMPAT'})):
+            with self.subTest(case=name):
+                self.assertFalse(changed_y <= self.TASK18_Y and changed_not_set >= self.TASK18_NOT_SET)
+
     def test_kernel_fragment_sets_features_and_parents_y_and_forbidden_unset(self):
         lines, y_options, not_set = fragment_sets()
         self.assertTrue({'CONFIG_NET', 'CONFIG_SYSVIPC', 'CONFIG_VIRTIO_MENU', 'CONFIG_BLK_DEV', 'CONFIG_HW_RANDOM',

@@ -16,12 +16,23 @@ enum BootstrapHandoff {
     struct NodeRuntimeRow: Equatable { let fd:Int; let kind:String; let flags:Int }
     // The closed Node kind vocabulary and each Node role's exact profile of ordered (fd, kind, flags) rows,
     // compiled here and compared with the Python producer's export (guest/confinement.py NODE_RUNTIME_KINDS
-    // and NODE_RUNTIME_PROFILES, NODE_PROFILE_INPUT) by v1_node_profile_vectors_match_python, as `roles` is
-    // with the filter digests (scan X35). Phase 1: every profile is empty, so a Node role holding any
-    // descriptor above FD4 is denied exactly as before. Task 23 pins the measured profiles (M12).
+    // and NODE_RUNTIME_PROFILES, NODE_PROFILE_INPUT) by v1_node_profile_vectors_match_python and
+    // v1_measured_node_profiles_match_python, as `roles` is with the filter digests (scan X35). Task 23 (ruling
+    // S2-R107 D1, the owner's "Approve all, D12 B" of 2026-12-05): each Node role's profile is M12's 14 rows,
+    // byte-equal on boots 5, 6 and 7 (flags as fdinfo prints them, octal). M12 carries no identity, so pipe
+    // pairing is not attested (contract S10 (c), a residual).
     static let nodeRuntimeKinds = ["NODE_EPOLL","NODE_EVENTFD","NODE_PIPE_READ","NODE_PIPE_WRITE","NODE_SIGNALFD","NODE_TIMERFD"]
+    private static let measuredNodeProfile:[NodeRuntimeRow] = [
+        NodeRuntimeRow(fd:5,kind:"NODE_EPOLL",flags:0o2000002),NodeRuntimeRow(fd:6,kind:"NODE_PIPE_READ",flags:0o2000000),
+        NodeRuntimeRow(fd:7,kind:"NODE_PIPE_WRITE",flags:0o2000001),NodeRuntimeRow(fd:8,kind:"NODE_PIPE_READ",flags:0o2004000),
+        NodeRuntimeRow(fd:9,kind:"NODE_PIPE_WRITE",flags:0o2004001),NodeRuntimeRow(fd:10,kind:"NODE_EVENTFD",flags:0o2004002),
+        NodeRuntimeRow(fd:11,kind:"NODE_EPOLL",flags:0o2000002),NodeRuntimeRow(fd:12,kind:"NODE_PIPE_READ",flags:0o2004000),
+        NodeRuntimeRow(fd:13,kind:"NODE_PIPE_WRITE",flags:0o2004001),NodeRuntimeRow(fd:14,kind:"NODE_EVENTFD",flags:0o2004002),
+        NodeRuntimeRow(fd:15,kind:"NODE_EPOLL",flags:0o2000002),NodeRuntimeRow(fd:16,kind:"NODE_PIPE_READ",flags:0o2004000),
+        NodeRuntimeRow(fd:17,kind:"NODE_PIPE_WRITE",flags:0o2004001),NodeRuntimeRow(fd:18,kind:"NODE_EVENTFD",flags:0o2004002)]
     static let nodeRuntimeProfiles:[(role:String,rows:[NodeRuntimeRow])] = [
-        (role:"CONTROLLER",rows:[]),(role:"BROWSER",rows:[]),(role:"VERIFIER",rows:[])]
+        (role:"CONTROLLER",rows:measuredNodeProfile),(role:"BROWSER",rows:measuredNodeProfile),
+        (role:"VERIFIER",rows:measuredNodeProfile)]
     // Contract S10, ruling S2-R25: a Node row never aliases an inherited pipe, and its device:inode repeats only
     // within its class. Every anonymous-inode Node row is the one singleton anon inode (linux-6.8
     // fs/anon_inodes.c:97, :147, :237), so all of a role's such rows share one identity (a); a pipe has one read end

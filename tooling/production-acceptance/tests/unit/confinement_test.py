@@ -577,7 +577,8 @@ class V1RoleTests(unittest.TestCase):
                 self.assertIsNotNone(roles._budget.deadline,'a failed inspection is terminal: the shared end starts')
 
 def composition_role_runtime():
-    """The exported composition fixture's four roleRuntime rows (topology_test exporter)."""
+    """The exported composition fixture's four roleRuntime rows (topology_test exporter). Task 23 (ruling S2-R107 D1):
+    each Node role also holds M12's 14 measured rows above FD4 (m12_wire), as the compiled Swift profile requires."""
     runtime=[]
     for index,role in enumerate(('CONTROLLER','BROWSER','VERIFIER','PROXY')):
         rows=[dict(fd=fd,kind='NULL' if fd<3 else 'COMMAND' if fd==3 else 'RESULT',
@@ -586,6 +587,10 @@ def composition_role_runtime():
         if role=='PROXY':
             rows.append(dict(fd=5,kind='PROXY_LISTENER',device='1',inode='999',flags=0,
                              ownerId='9'*32,acquiredGeneration=1))
+        else:
+            rows.extend(dict(fd=fd,kind=kind,device=device,inode=inode,flags=flags,
+                             ownerId='%032x'%(0xd00+fd),acquiredGeneration=1)
+                        for fd,kind,device,inode,flags in m12_wire())
         runtime.append(dict(role=role,childId=('%x'%(index+1))*32,pipeId=('%x'%(index+5))*32,
             lifecycle='SERVICE' if role in ('CONTROLLER','PROXY') else 'WAITING',
             inheritedFDs=[0,1,2,3,4],currentFDs=rows))
@@ -622,8 +627,9 @@ def runtime_row_divergence_vectors(base):
         vector('connect_selector_without_accepted',3,(extra(6,'PROXY_CONNECT_SELECTOR','16','1066'),)),
         vector('duplicate_device_inode',3,(extra(6,'PROXY_ACCEPTED_STREAM','1','999'),)),
         vector('selector_aliases_socket',3,(extra(6,'PROXY_STOP_SELECTOR','1','999'),)),
-        vector('waiting_role_extra_fd',1,(extra(5,'PROXY_LISTENER','1','905'),),
-               code='NATIVE_CURRENT_INVENTORY_UNAVAILABLE'),
+        # Task 23 (ruling S2-R107 D1): a waiting Node role now holds its 14 measured rows, so the extra descriptor is
+        # a Node kind after them: beyond the exact profile, FD_DENIED (no longer the empty profile's inventory code).
+        vector('waiting_role_extra_fd',1,(extra(19,'NODE_TIMERFD','14','1'),)),
         vector('differs_from_originals',3,originals='FIXTURE',change=listener_inode),
     ]
 
@@ -1115,6 +1121,9 @@ class ConfinementTests(unittest.TestCase):
                base+'/stat':b'300 (node) S 1 300 300 0 -1 4194560\n',
                base+'/fdinfo/3':b'flags:\t00\n',base+'/fdinfo/4':b'flags:\t01\n',
                base+'/cmdline':b'/opt/acceptance/runtime/node/bin/node\0/opt/acceptance/guest/browser-worker.cjs\0--inherited\0'}
+        # Task 23 (ruling S2-R107 D1): a waiting Node role holds M12's 14 measured rows above FD4.
+        node=m12_proc()
+        files.update({base+'/fdinfo/%d'%fd:('flags:\t0%o\n'%flags).encode() for fd,(_,_,_,flags) in node.items()})
         # The Task 8b view (P47) with Task 14's role tmpfs and crash bind (P50): the self-bound root, the read-only
         # base, role state on the /run tmpfs (0:2), /dev/shm (0:3), /run/acceptance/crash (0:4), /dev/null, /proc.
         mounts='1 0 0:2 /acceptance/browser/.root / rw - tmpfs base rw\n'
@@ -1125,9 +1134,11 @@ class ConfinementTests(unittest.TestCase):
         mounts+='1 0 0:5 /null /dev/null rw - devtmpfs udev rw\n1 0 0:30 / /proc rw - proc proc rw\n'
         files[base+'/mountinfo']=mounts.encode()
         b.read_file=lambda path,*a:files[path]; b.run_device=2; b.crash_device=4
-        b.os.listdir=lambda path:['0','1','2','3','4'] if path==base+'/fd' else ['null','shm'] if path==base+'/root/dev' else ['browser','crash']
+        b.os.listdir=lambda path:[str(fd) for fd in range(5)]+[str(fd) for fd in sorted(node)] if path==base+'/fd' else ['null','shm'] if path==base+'/root/dev' else ['browser','crash']
         def link(path):
-            if '/fd/' in path: return '/dev/null' if path[-1] in '012' else 'pipe:[30]' if path[-1]=='3' else 'pipe:[40]'
+            if '/fd/' in path:
+                fd=int(path.rsplit('/',1)[1])
+                return '/dev/null' if fd<3 else 'pipe:[30]' if fd==3 else 'pipe:[40]' if fd==4 else node[fd][0]
             return ('user:[1]' if path.endswith('/user') else ('pid:[1]' if path.startswith('/proc/self') else 'pid:[20]') if path.endswith('/pid') else ('mnt:[1]' if path.startswith('/proc/self') else 'mnt:[20]'))
         b.os.readlink=link
         b.os.stat=lambda path:types.SimpleNamespace(st_dev=1 if path.endswith('/exe') or path.endswith('/root') or path.endswith('/.root') else
@@ -2952,7 +2963,10 @@ class LiteralProc:
     # Task 22b (S2-R96): the child's ready pipe write end, which it holds until exec (spawn_waiting's ready[1]).
     READY_FD = 9
 
-    def __init__(self, role='BROWSER', *, local=False, stdio=None):
+    def __init__(self, role='BROWSER', *, local=False, stdio=None, node=None):
+        """NODE (Task 23, S2-R107 D1): whether the child holds its role's measured Node profile above FD4 (m12_proc);
+        default a Node role's child as the parent sees it (not LOCAL). A probe family, the bootstrap's own image under
+        a role's launch, passes False and holds FD0..4 only."""
         self.role, self.local, self.name = role, local, role.lower()
         # Task 22b (S2-R96): FD0..2's link text follows where the code opens them (stdio_origin, STDIO_LINK_TEXT).
         self.stdio = stdio_origin(role) if stdio is None else stdio
@@ -2972,6 +2986,8 @@ class LiteralProc:
         null = STDIO_LINK_TEXT[self.stdio]
         self.fds = {0: (null, 5, 6, 2), 1: (null, 5, 6, 2), 2: (null, 5, 6, 2),
                     3: ('pipe:[30]', 13, 30, 0), 4: ('pipe:[40]', 13, 40, 1)}
+        if (not local and role in NODE_ROLES) if node is None else node:
+            self.fds.update(m12_proc())
         self.namespaces = dict(self.ROLE)                                   # /proc/<pid>/ns
         self.self_namespaces = dict(self.ROLE if local else self.INITIAL)  # /proc/self/ns of the reader
         self.initial = dict(self.INITIAL)                                  # bindings.initial_namespaces
@@ -3308,6 +3324,47 @@ NODE_WIRE_DENIED = (
     ('EXTRA_ROW', NODE_WIRE_PROFILED + ((9, 'NODE_TIMERFD', '14', '1', 0o2004002),)),
     ('FLAGS_CHANGED', (NODE_WIRE_PROFILED[0], NODE_WIRE_PROFILED[1][:4] + (0o2000002,)) + NODE_WIRE_PROFILED[2:]))
 
+# Task 23 (ruling S2-R107 D1; S2-D11 A; contract S10 (c)): the measured Node profile. M12 recorded these 14 rows above
+# FD4 at WAITING, byte-equal on boots 5, 6 and 7 and equal for CONTROLLER, BROWSER and VERIFIER (PROXY none): (fd, kind,
+# fdinfo flags). The row shapes are committed; no identity is (M12 carries none).
+M12_ROWS = ((5, 'NODE_EPOLL', 0o2000002), (6, 'NODE_PIPE_READ', 0o2000000), (7, 'NODE_PIPE_WRITE', 0o2000001),
+            (8, 'NODE_PIPE_READ', 0o2004000), (9, 'NODE_PIPE_WRITE', 0o2004001), (10, 'NODE_EVENTFD', 0o2004002),
+            (11, 'NODE_EPOLL', 0o2000002), (12, 'NODE_PIPE_READ', 0o2004000), (13, 'NODE_PIPE_WRITE', 0o2004001),
+            (14, 'NODE_EVENTFD', 0o2004002), (15, 'NODE_EPOLL', 0o2000002), (16, 'NODE_PIPE_READ', 0o2004000),
+            (17, 'NODE_PIPE_WRITE', 0o2004001), (18, 'NODE_EVENTFD', 0o2004002))
+_M12_LINKS = {'NODE_EPOLL': 'anon_inode:[eventpoll]', 'NODE_EVENTFD': 'anon_inode:[eventfd]',
+              'NODE_TIMERFD': 'anon_inode:[timerfd]', 'NODE_SIGNALFD': 'anon_inode:[signalfd]'}
+
+
+def m12_identity(fd, kind):
+    """A test identity (device, inode) for one measured row: every anonymous row the one anon inode (14, 1), as in
+    NODE_PROFILED; a pipe row the test pipe 70 + fd // 2, so 6/7, 8/9, 12/13 and 16/17 are each one pipe's read and
+    write end. That pairing is this fixture's choice only: M12 carries no identity, so nothing measured shows it (D1's
+    residual, contract S10 (c))."""
+    return (13, 70 + fd // 2) if kind.startswith('NODE_PIPE_') else (14, 1)
+
+
+def m12_proc(rows=M12_ROWS):
+    """ROWS as LiteralProc /proc rows: fd -> (link, st_dev, st_ino, fdinfo flags)."""
+    return {fd: ((_M12_LINKS[kind] if kind in _M12_LINKS else 'pipe:[%d]' % m12_identity(fd, kind)[1]),)
+            + m12_identity(fd, kind) + (flags,) for fd, kind, flags in rows}
+
+
+def m12_wire(rows=M12_ROWS):
+    """ROWS on the wire: (fd, kind, device, inode, flags)."""
+    return tuple((fd, kind) + tuple(str(part) for part in m12_identity(fd, kind)) + (flags,) for fd, kind, flags in rows)
+
+
+M12_DENIED = (
+    ('EXTRA_ROW', M12_ROWS + ((19, 'NODE_TIMERFD', 0o2004002),)),
+    ('EXTRA_EPOLL', M12_ROWS + ((19, 'NODE_EPOLL', 0o2000002),)),
+    ('MISSING_LAST', M12_ROWS[:-1]),
+    ('MISSING_FIRST', M12_ROWS[1:]),
+    ('REORDERED', ((5,) + M12_ROWS[9][1:],) + M12_ROWS[1:9] + ((10,) + M12_ROWS[0][1:],) + M12_ROWS[10:]),
+    ('FLAGS_CHANGED', M12_ROWS[:1] + ((6, 'NODE_PIPE_READ', 0o2004000),) + M12_ROWS[2:]),
+    ('KIND_CHANGED', M12_ROWS[:9] + ((10, 'NODE_TIMERFD', 0o2004002),) + M12_ROWS[10:]),
+    ('SHIFTED', tuple((fd + 1, kind, flags) for fd, kind, flags in M12_ROWS)))
+
 
 def node_test_profile(**profiles):
     """P3 long-lived binding: a test-only profile table for the with-block, never exported (the producer exports the
@@ -3324,7 +3381,7 @@ def observe_role_runtime(rows, *, role='CONTROLLER', bound=None):
     inspect_runtime observes through _native_observe's bound path and runtime_rows. Returns that runtime record.
     """
     proc = LiteralProc(role)
-    inherited = dict(proc.fds)
+    inherited = {fd: row for fd, row in proc.fds.items() if fd < 5}
     proc.fds = {**inherited, **(rows if bound is None else bound)}
     k, owned = proc.port()
     handoff = proc.handoff(k, owned)
@@ -3338,7 +3395,7 @@ def node_unbound_attestation(rows, *, role='CONTROLLER'):
     """The unbound attestation alone, before any runtime owner is bound (start_roles' and audit's inspect_role):
     the child holds FD0..4 plus ROWS above FD4. Returns the observed facts after the waiting check."""
     proc = LiteralProc(role)
-    proc.fds.update(rows)
+    proc.fds = {**{fd: row for fd, row in proc.fds.items() if fd < 5}, **rows}
     k, owned = proc.port()
     facts = k.inspect(proc.pid)
     c._check(c._attestation(facts), proc.launch, waiting=True)
@@ -3348,6 +3405,8 @@ def node_unbound_attestation(rows, *, role='CONTROLLER'):
 def node_wire_record(role, extras):
     """composition_role_runtime()'s ROLE record with EXTRAS, (fd, kind, device, inode, flags) rows, above FD4."""
     record = next(row for row in composition_role_runtime() if row['role'] == role)
+    if role in NODE_ROLES:
+        record['currentFDs'] = record['currentFDs'][:5]
     record['currentFDs'].extend(dict(fd=fd, kind=kind, device=device, inode=inode, flags=flags,
                                      ownerId='%032x' % (0xd00 + fd), acquiredGeneration=1)
                                 for fd, kind, device, inode, flags in extras)
@@ -3385,12 +3444,13 @@ def node_profile_table_problems(table):
 
 
 class NodeRuntimeProfileTests(unittest.TestCase):
-    """Stage 2 Task 7: the S10 Node role descriptor profiles (S2-D11 A), all empty in Phase 1.
+    """Stage 2 Task 7: the S10 Node role descriptor profiles (S2-D11 A), empty in Phase 1 and pinned by Task 23 to the
+    14 rows M12 measured (S2-R107 D1).
 
     A Node role's rows above FD4 must equal its profile exactly: order, kind, flags and count. The kind is observed
-    from the /proc/<pid>/fd/N link plus the fdinfo flags. Empty profiles fail closed exactly as before: an unbound
-    role holding a descriptor above FD4 is FD_DENIED, a bound one NATIVE_CURRENT_INVENTORY_UNAVAILABLE. Node kinds
-    are never PROXY's, and PROXY's kinds stay PROXY's.
+    from the /proc/<pid>/fd/N link plus the fdinfo flags. An empty (test) profile fails closed exactly as before: an
+    unbound role holding a descriptor above FD4 is FD_DENIED, a bound one NATIVE_CURRENT_INVENTORY_UNAVAILABLE. Node
+    kinds are never PROXY's, and PROXY's kinds stay PROXY's.
     """
 
     def admitted(self, rows, **kwargs):
@@ -3405,23 +3465,97 @@ class NodeRuntimeProfileTests(unittest.TestCase):
         except c.ConfinementError as error:
             self.fail('exact Node profile rows refused on the wire: %s' % error)
 
-    def test_node_profile_empty_extra_fd_still_unavailable(self):
-        self.assertEqual(dict(getattr(c, 'NODE_RUNTIME_PROFILES', {})), {role: () for role in NODE_ROLES})
+    def test_measured_node_profile_admitted_exactly(self):
+        # Task 23 (S2-R107 D1): each Node role's profile is exactly the 14 rows M12 measured; PROXY has none. The
+        # measured rows are admitted on every path (the unbound attestation, the bind, the bound current check and the
+        # wire), and an extra, missing, reordered or altered row is FD_DENIED; a descriptor that appears after the bind
+        # stays NATIVE_CURRENT_INVENTORY_UNAVAILABLE.
         self.assertIs(type(c.NODE_RUNTIME_PROFILES), types.MappingProxyType)
+        self.assertEqual(dict(c.NODE_RUNTIME_PROFILES), {role: M12_ROWS for role in NODE_ROLES})
+        self.assertEqual(node_profile_table_problems(c.NODE_RUNTIME_PROFILES), [])
+        measured = m12_proc()
         for role in NODE_ROLES:
-            with self.subTest(role=role, control=True):
-                self.assertEqual(len(observe_role_runtime({}, role=role)['currentFDs']), 5)
-            with self.subTest(role=role, bound='FD0..4'):
-                self.assertRaisesRegex(c.ConfinementError, '^NATIVE_CURRENT_INVENTORY_UNAVAILABLE$',
-                                       observe_role_runtime, NODE_FD5_EVENTPOLL, role=role, bound={})
-            with self.subTest(role=role, bound='FD0..5'):
-                self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$', observe_role_runtime, NODE_FD5_EVENTPOLL,
-                                       role=role)
-            record = node_wire_record(role, NODE_WIRE_PROFILED[:1])
-            code = 'NATIVE_CURRENT_INVENTORY_UNAVAILABLE' if record['lifecycle'] == 'WAITING' else 'FD_DENIED'
-            with self.subTest(role=role, wire=record['lifecycle']):
-                self.assertRaisesRegex(c.ConfinementError, '^%s$' % code, c.runtime_rows, record, role,
-                                       record['lifecycle'])
+            with self.subTest(role=role, admitted='observed'):
+                record = self.admitted(measured, role=role)
+                self.assertEqual(record['lifecycle'], 'SERVICE' if role == 'CONTROLLER' else 'WAITING')
+                self.assertEqual([(row['fd'], row['kind'], row['flags']) for row in record['currentFDs'][5:]],
+                                 list(M12_ROWS))
+                self.assertIs(node_unbound_attestation(measured, role=role)['waiting'], True)
+            with self.subTest(role=role, admitted='wire'):
+                wire = node_wire_record(role, m12_wire())
+                self.assertEqual(self.wire_admitted(wire), wire)
+            # FD0..4 alone is no longer the profile: refused unbound, at the bind and on the wire.
+            with self.subTest(role=role, refused='FD0..4 alone'):
+                self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$', node_unbound_attestation, {}, role=role)
+                self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$', observe_role_runtime, {}, role=role)
+                wire = node_wire_record(role, ())
+                self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$', c.runtime_rows, wire, role,
+                                       wire['lifecycle'])
+            for name, rows in M12_DENIED:
+                with self.subTest(role=role, rows=name, unbound=True):
+                    self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$', node_unbound_attestation,
+                                           m12_proc(rows), role=role)
+                with self.subTest(role=role, rows=name, attested=True):
+                    self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$', observe_role_runtime, m12_proc(rows),
+                                           role=role)
+                new = {fd for fd, _, _ in rows} - {fd for fd, _, _ in M12_ROWS}
+                code = 'NATIVE_CURRENT_INVENTORY_UNAVAILABLE' if new else 'FD_DENIED'
+                with self.subTest(role=role, rows=name, drift='after bind'):
+                    self.assertRaisesRegex(c.ConfinementError, '^%s$' % code, observe_role_runtime, m12_proc(rows),
+                                           role=role, bound=measured)
+                wire = node_wire_record(role, m12_wire(rows))
+                with self.subTest(role=role, rows=name, wire=True):
+                    self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$', c.runtime_rows, wire, role,
+                                           wire['lifecycle'])
+        # PROXY keeps the FD0..4 rule: no Node row is ever PROXY's.
+        with self.subTest(role='PROXY'):
+            proc = LiteralProc('PROXY')
+            proc.fds = {**{fd: row for fd, row in proc.fds.items() if fd < 5}, **m12_proc(M12_ROWS[:1])}
+            k, owned = proc.port()
+            self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$', k.inspect, proc.pid)
+
+    def test_measured_profile_pipe_pairing_is_not_attested(self):
+        # Task 23 (S2-R107 D1), the stated residual (contract S10 (c)): M12 carries no identity, so which pipe ends
+        # pair is not measured and not pinned. A layout that pairs the measured ends differently is admitted as long as
+        # each pipe inode carries at most one read and one write row (S2-R25 (b)).
+        reads = [fd for fd, kind, _ in M12_ROWS if kind == 'NODE_PIPE_READ']
+        writes = [fd for fd, kind, _ in M12_ROWS if kind == 'NODE_PIPE_WRITE']
+        self.assertEqual((reads, writes), ([6, 8, 12, 16], [7, 9, 13, 17]))
+        layouts = {
+            # Each read end with the next pair's write end (6 with 9, 8 with 13, 12 with 17, 16 with 7).
+            'crossed': {**{fd: 200 + index for index, fd in enumerate(reads)},
+                        **{fd: 200 + (index + 1) % 4 for index, fd in enumerate(writes)}},
+            # Every end its own pipe.
+            'unpaired': {fd: 300 + fd for fd in reads + writes}}
+        for name, inodes in layouts.items():
+            rows = tuple((fd, kind, device, str(inodes[fd]) if fd in inodes else inode, flags)
+                         for fd, kind, device, inode, flags in m12_wire())
+            for role in NODE_ROLES:
+                with self.subTest(layout=name, role=role):
+                    wire = node_wire_record(role, rows)
+                    self.assertEqual(self.wire_admitted(wire), wire)
+
+    def test_probe_family_keeps_fd0_to_4_under_a_node_role_launch(self):
+        # Task 23 (S2-R107 D1, contract S10 (c)): a probe family runs this bootstrap's own image, never Node, so the
+        # parent observes it with node_profile=False: exactly FD0..4, as before the measured profile. The measured
+        # rows, or any descriptor above FD4, are refused there; the Node role's own attestation needs them.
+        for role in NODE_ROLES:
+            proc = LiteralProc(role)
+            proc.fds = {fd: row for fd, row in proc.fds.items() if fd < 5}
+            k, owned = proc.port()
+            with self.subTest(role=role, family='FD0..4'):
+                facts = c._native_observe(k.b, proc.pid, proc.launch, proc.digest, {}, None, node_profile=False)
+                self.assertEqual(tuple(d.fd for d in facts['fds']), (0, 1, 2, 3, 4))
+            for name, extra in (('measured rows', m12_proc()), ('one epoll', NODE_FD5_EVENTPOLL)):
+                proc.fds = {**{fd: row for fd, row in proc.fds.items() if fd < 5}, **extra}
+                with self.subTest(role=role, family=name):
+                    self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$', c._native_observe, k.b, proc.pid,
+                                           proc.launch, proc.digest, {}, None, node_profile=False)
+            # The default is the role's own attestation: the Node profile applies.
+            proc.fds = {fd: row for fd, row in proc.fds.items() if fd < 5}
+            with self.subTest(role=role, default='node profile'):
+                self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$', c._native_observe, k.b, proc.pid,
+                                       proc.launch, proc.digest, {}, None)
 
     def test_node_profile_exact_rows_admitted_with_test_profile(self):  # P3 long-lived binding, not exported
         with node_test_profile(CONTROLLER=((5, 'NODE_EPOLL', 0o2000002),)):
@@ -3439,14 +3573,31 @@ class NodeRuntimeProfileTests(unittest.TestCase):
                                  list(NODE_TEST_PROFILE))
                 wire = node_wire_record(role, NODE_WIRE_PROFILED)
                 self.assertEqual(self.wire_admitted(wire), wire)
-        # A profile is its own role's alone: another role's empty profile fails closed as before.
+        # A profile is its own role's alone: another role's (measured, Task 23) profile refuses these rows.
         with node_test_profile(VERIFIER=NODE_TEST_PROFILE):
             for role in ('CONTROLLER', 'BROWSER'):
                 with self.subTest(other_role=role):
                     self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$', observe_role_runtime, NODE_PROFILED,
                                            role=role)
                     wire = node_wire_record(role, NODE_WIRE_PROFILED)
-                    code = 'NATIVE_CURRENT_INVENTORY_UNAVAILABLE' if wire['lifecycle'] == 'WAITING' else 'FD_DENIED'
+                    self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$', c.runtime_rows, wire, role,
+                                           wire['lifecycle'])
+        # An empty profile (a test table only, never the module's since Task 23) still fails closed as before: an
+        # unbound role holding a descriptor above FD4 is FD_DENIED, a bound one NATIVE_CURRENT_INVENTORY_UNAVAILABLE,
+        # and a WAITING record with more than FD0..4 is NATIVE_CURRENT_INVENTORY_UNAVAILABLE on the wire.
+        for role in NODE_ROLES:
+            with node_test_profile(**{role: ()}):
+                with self.subTest(role=role, empty='control'):
+                    self.assertEqual(len(observe_role_runtime({}, role=role)['currentFDs']), 5)
+                with self.subTest(role=role, empty='bound FD0..4'):
+                    self.assertRaisesRegex(c.ConfinementError, '^NATIVE_CURRENT_INVENTORY_UNAVAILABLE$',
+                                           observe_role_runtime, NODE_FD5_EVENTPOLL, role=role, bound={})
+                with self.subTest(role=role, empty='FD0..5'):
+                    self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$', observe_role_runtime,
+                                           NODE_FD5_EVENTPOLL, role=role)
+                wire = node_wire_record(role, NODE_WIRE_PROFILED[:1])
+                code = 'NATIVE_CURRENT_INVENTORY_UNAVAILABLE' if wire['lifecycle'] == 'WAITING' else 'FD_DENIED'
+                with self.subTest(role=role, empty=wire['lifecycle']):
                     self.assertRaisesRegex(c.ConfinementError, '^%s$' % code, c.runtime_rows, wire, role,
                                            wire['lifecycle'])
 
@@ -3574,7 +3725,8 @@ class NodeRuntimeProfileTests(unittest.TestCase):
     def test_node_pipe_inode_has_at_most_one_read_and_one_write_row(self):
         # S2-R25 (b): a pipe has one read end and one write end (fs/pipe.c:947-958), so a pipe inode carries at most
         # one NODE_PIPE_READ row and one NODE_PIPE_WRITE row. Whether a read row must pair with a write row on the
-        # same inode (a self-pipe) is Task 23's decision from M12 (S2-R25 (c)), so two pipes stay admitted here.
+        # same inode (a self-pipe) was Task 23's decision from M12 (S2-R25 (c)): M12 carries no identity, so no pairing
+        # is pinned (S2-R107 D1, the residual stated in contract S10 (c)) and two pipes stay admitted here.
         for role in NODE_ROLES:
             for kind, flags in (('NODE_PIPE_READ', 0o2004000), ('NODE_PIPE_WRITE', 0o2004001)):
                 with self.subTest(role=role, kind=kind), \
@@ -4421,7 +4573,7 @@ class ProbeFamily:
 
     def spawn(self, launch, entry):
         self.spawns += 1
-        proc = LiteralProc(launch.role)
+        proc = LiteralProc(launch.role, node=False)   # a probe family: FD0..4 only (Task 23, S2-R107 D1)
         proc.cmdline = list(self.BOOTSTRAP_ARGV)
         if self.change: self.change(proc)
         b = proc.bind(self.b)
@@ -5073,7 +5225,9 @@ class ProbeHonestyTests(unittest.TestCase):
         self.assertEqual(set(basis), operations)
         self.assertEqual(set(basis.values()), {'KERNEL_ERRNO', 'KERNEL_CREDENTIAL_CHECK', 'SECCOMP_KILL',
                                                'SECCOMP_ARCH_KILL', 'HELPER_EXIT', 'LIBRARY_RECHECK', 'OBSERVED'})
-        self.assertEqual(p.BASES, frozenset(basis.values()) | {'AARCH32_EXEC_UNAVAILABLE'})
+        # Task 23 (ruling S2-R107 D2): NO_ROUTE is a result basis too, allowed only for the 22 measured IP operations
+        # (helper_samples_test binds which).
+        self.assertEqual(p.BASES, frozenset(basis.values()) | {'AARCH32_EXEC_UNAVAILABLE', 'NO_ROUTE'})
         # run_case accepts only the operation's own basis (AArch32 alone may also say AARCH32_EXEC_UNAVAILABLE).
         def port(label):
             return types.SimpleNamespace(attempt=lambda case: tuple(

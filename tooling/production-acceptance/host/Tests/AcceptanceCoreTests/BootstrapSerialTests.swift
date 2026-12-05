@@ -689,7 +689,8 @@ final class SerialCountingNonces: BootstrapNonceSource, @unchecked Sendable {
         #expect(results.allSatisfy { $0.basis == "KERNEL_ERRNO" && $0.denied })
         #expect(guest.hostKinds.filter { $0 == .receiverReply }.count == 188)
         #expect(port.events.filter { $0.kind == .probeResults }.count == 1)
-        // The basis vocabulary is the guest's (PROBE_RESULTS rows; S2-D17's NO_ROUTE waits for Task 23).
+        // The basis vocabulary is the guest's (PROBE_RESULTS rows; S2-D17's NO_ROUTE joined with Task 23, S2-R107 D2:
+        // which operations may carry it is the gate verifier's per-operation check, not this vocabulary's).
         #expect(SerialBootstrapPort.probeResultBases == Set(try #require(try serialHostVector()["probeBases"] as? [String])))
         // Malformed, reordered, short or out-of-vocabulary rows are refused; so is a missing PROBE_RESULTS.
         func run(_ change:@escaping (SerialJSON) -> SerialJSON) throws -> SerialPortFailure? {
@@ -708,7 +709,8 @@ final class SerialCountingNonces: BootstrapNonceSource, @unchecked Sendable {
         #expect(try run { operations($0) { Array($0.dropLast()) } } == .recordDenied)
         #expect(try run { operations($0) { $0 + [$0[0]] } } == .recordDenied)
         #expect(try run { operations($0) { var r = $0; r.swapAt(0,1); return r } } == .recordDenied)
-        #expect(try run { operations($0) { var r = $0; r[3] = row(r[3],"basis",.string("NO_ROUTE")); return r } } == .recordDenied)
+        #expect(try run { operations($0) { var r = $0; r[3] = row(r[3],"basis",.string("NOT_A_BASIS")); return r } } == .recordDenied)
+        #expect(SerialBootstrapPort.probeResultBases.contains("NO_ROUTE"))
         #expect(try run { operations($0) { var r = $0; r[3] = row(r[3],"denied",.integer(1)); return r } } == .recordDenied)
         #expect(try run { operations($0) { var r = $0; r[3] = row(r[3],"receiverDelta",.integer(0)); return r } } == .recordDenied)
         #expect(try run { row($0,"version",.integer(2)) } == .recordDenied)

@@ -948,6 +948,9 @@ KILL_AND_MARKER_COMPARES = {
         ("match['gid']", 'Eq', 'str(record.gid)'),
         ("match['sig']", 'Eq', 'str(_SIGSYS)'),
         ("_KILL_COMM.fullmatch(match['comm'])", 'IsNot', 'None'),
+        # Task 23 (ruling S2-R107 D4; M07): both records' exe is the expectation's installed sample, in the kernel's
+        # untrusted-string form.
+        ("match['exe']", 'Eq', "_audit_untrusted_text(record.exe.encode('ascii'))"),
     ],
     'BootstrapEventOwner._marker_record': [
         ('match', 'Is', 'None'),
@@ -981,9 +984,36 @@ INSTALL_GROUP_COMPARES = {
         ('index', 'Eq', '0'),
         ("group['count']", 'NotEq', "len(group['configs']) + 2 + execve"),
     ],
+    # Task 23 (ruling S2-R107 D5; M09, P90): the group's one SYSCALL is the owner's own sendto, compared with the
+    # owner's in-memory descriptor, request length (derived from the bytes sent, never a literal) and flags; a1 never.
+    'BootstrapEventOwner._install_send_fields': [
+        ('type(length)', 'IsNot', 'int'),
+        ('type(descriptor)', 'IsNot', 'int'),
+        ('descriptor', 'Lt', '0'),
+        ("group['proctitles']", 'NotEq', '0'),
+        ("'per'", 'In', 'fields'),
+        ('exit_code', 'NotEq', 'length'),
+        ("fields.get('exit')", 'NotEq', "'%d' % length"),
+        ("fields.get('a0')", 'NotEq', "'%x' % descriptor"),
+        ("fields.get('a2')", 'NotEq', "'%x' % length"),
+        ("fields.get('a3')", 'NotEq', "'%x' % _EVENT_PORT._NO_FLAGS"),
+        ("fields.get('items')", 'NotEq', "'0'"),
+    ],
+    # Task 23 (S2-R107 D5): the group's PROCTITLE is the owner's own command line, compared whole in memory.
+    'BootstrapEventOwner._install_proctitle': [
+        ('self._install_proctitle_expected', 'Is', 'None'),
+        ('body', 'NotEq', 'self._install_proctitle_expected'),
+    ],
 }
 INSTALL_GROUP_INTS = {'BootstrapEventOwner._install_execve': [0, 1, 0],
-                      'BootstrapEventOwner._close_install_group': [1000, 1, 0, 1, 0, 1, 0, 2]}
+                      'BootstrapEventOwner._close_install_group': [1000, 1, 0, 1, 0, 1, 0, 2],
+                      'BootstrapEventOwner._install_send_fields': [0, 0],
+                      'BootstrapEventOwner._install_proctitle': []}
+# Task 23 (S2-R107 D5): _install_proctitle_text's ints, in source order: the last index's 1, the unmodelled-byte bound
+# 0x80 (from there the kernel's isprint is not ASCII's, so the text is refused), the first-byte stop 0, the ASCII
+# isprint bounds 0x20-0x7e, the trim's step 1, and the kept length's 1 and bounds. No Linux define: the 128-byte bound
+# is the covered _MAX_PROCTITLE_AUDIT_LEN.
+INSTALL_PROCTITLE_TEXT_INTS = [1, 0x80, 0, 0x20, 0x7e, 1, 1, 0x20, 0x7e]
 # The one character class of audit_string_contains_control's printable bytes (kernel/audit.c:2094-2102): what the
 # PROCTITLE text pattern admits, and what the install AUDIT_EXECVE's expected text quotes.
 AUDIT_QUOTED_CLASS = r'[\x21\x23-\x7e]'
@@ -1016,17 +1046,21 @@ PROBE_DENIAL_RETURNS = ('_CREDENTIAL_DENIAL', '_PROC_FD_REFUSED', '_ABSENT_OR_DE
 # Every comparison in the probe whose left operand is an errno, the helper's exit code or signal, or a control
 # message's (level, kind): qualname -> [(left, operator, comparator)] in source order. Exit codes 0, 23 and 24 are this
 # module's own child protocol; the only signal is SIGSYS (T8-02). Stage 2 Task 10: the fork path compares no errno (it
-# maps one through PROBE_HELPER_ERRNO_EXITS), and the parent's one accepted denial exit is _HELPER_EXIT_DENIED.
+# maps one through PROBE_HELPER_ERRNO_EXITS), and the parent's one accepted denial exit is _HELPER_EXIT_DENIED. Task 23
+# (ruling S2-R107 D2; M14): _denial reads ENETUNREACH as NO_ROUTE for the measured direct rows only, and the parent
+# accepts _HELPER_EXIT_NO_ROUTE for the measured helper rows only (helper_samples_test binds both name sets).
 PROBE_ABI_COMPARES = {
-    'NativeProbePort._denial': [('error.errno', 'NotIn', '_denial_errnos(name)')],
+    'NativeProbePort._denial': [('error.errno', 'Eq', '_ENETUNREACH'), ('error.errno', 'NotIn', '_denial_errnos(name)')],
     'NativeProbeContext.receive_rights': [('(level, kind)', 'NotEq', '(_SOL_SOCKET, _SCM_RIGHTS)')],
     'NativeProbeContext.inherited_endpoint_not_socket': [('error.errno', 'NotEq', '_ENOTSOCK')],
     'NativeProbeContext._helper': [('error.errno', 'Eq', '_ENOEXEC'), ('code', 'Eq', '24'), ('-code', 'NotEq', '_SIGSYS'),
-                                   ('code', 'Eq', '_HELPER_EXIT_DENIED'), ('code', 'NotEq', '0')],
+                                   ('code', 'Eq', '_HELPER_EXIT_DENIED'), ('code', 'Eq', '_HELPER_EXIT_NO_ROUTE'),
+                                   ('code', 'NotEq', '0')],
 }
 # Stage 2 Task 10 (S2-D15 A, S2-D17 A; scan X21): the helper exit protocol of the probe's fork path, shared with the
 # samples' protocol block (helper_samples_test binds the C table to these): exit constant -> code, and the one
-# errno -> exit table in order. Any other errno exits _HELPER_EXIT_OTHER_ERRNO; acceptance is unchanged until Task 23.
+# errno -> exit table in order. Any other errno exits _HELPER_EXIT_OTHER_ERRNO. Task 23 (S2-R107 D2) accepts
+# _HELPER_EXIT_NO_ROUTE as NO_ROUTE for the 14 measured helper rows only (PROBE_ABI_COMPARES).
 PROBE_HELPER_EXIT_CODES = {'_HELPER_EXIT_DENIED': 23, '_HELPER_EXIT_NO_ROUTE': 25, '_HELPER_EXIT_OTHER_ERRNO': 26}
 PROBE_HELPER_ERRNO_EXITS = (('_EPERM', '_HELPER_EXIT_DENIED'), ('_EACCES', '_HELPER_EXIT_DENIED'),
                             ('_ENETUNREACH', '_HELPER_EXIT_NO_ROUTE'))
@@ -1044,6 +1078,7 @@ PROBE_ERRNO_RAISES = (
     ('NativeProbeContext._helper', '_HelperBoundaryDenied', '_EPERM', 'SECCOMP_ARCH_KILL'),
     ('NativeProbeContext._helper', '_HelperBoundaryDenied', '_EPERM', 'SECCOMP_KILL'),
     ('NativeProbeContext._helper', '_HelperBoundaryDenied', '_EPERM', 'HELPER_EXIT'),
+    ('NativeProbeContext._helper', '_HelperBoundaryDenied', '_ENETUNREACH', 'NO_ROUTE'),  # Task 23 (S2-R107 D2)
     ('NativeProbeContext.bootstrap_rejection', 'PermissionError', '_EPERM', 'BOOTSTRAP_BOUNDARY_DENIED'),
 )
 # R13 layout literals of the probe (Task 10): module constant -> (literal, bytes for a struct format or None for an
@@ -1841,6 +1876,9 @@ MEASURE_STRUCTURAL = {
     '_COMPOSED_FROM': "'M06'",
     '_ITEMS': ("{'M01': _m01, 'M02': _m02, 'M03': _m03, 'M04': _m04, 'M05': _m05, 'M16': _m16, 'M17': _m17, "
                "'M19': _m19, 'M20': _m20, 'M23': _m23, 'M26': _m26}"),
+    # Task 23 (ruling S2-R107 D12 B): M13's closed cleanup-outcome vocabulary (no int, no Linux value).
+    '_STOP_OUTCOMES': "('STOPPED', 'TIMEOUT', 'CLEANUP_UNCERTAIN', 'FRAME_DENIED')",
+    '_STOP_UNCLASSIFIED': "'STOP_UNCLASSIFIED'",
     '_COMPOSED_ITEMS': ("{'M06': _m06, 'M07': _m07, 'M08': _m08, 'M09': _m09, 'M10': _m10, 'M11': _m11, "
                         "'M12': _m12, 'M13': _m13, 'M14': _m14, 'M15': _m15, 'M18': _m18, 'M21': _m21, "
                         "'M22': _m22, 'M25': _m25}"),
@@ -2893,6 +2931,10 @@ class CodeBindingTests(unittest.TestCase):
         text = self.nodes('topology.py', '_install_execve_text', ast.FunctionDef)
         self.assertEqual(len(text), 1)
         self.assertEqual(_int_constants(text[0]), [])
+        proctitle = self.nodes('topology.py', '_install_proctitle_text', ast.FunctionDef)
+        self.assertEqual(len(proctitle), 1)
+        self.assertEqual(_int_constants(proctitle[0]), INSTALL_PROCTITLE_TEXT_INTS)
+        self.assertIn('_MAX_PROCTITLE_AUDIT_LEN', ast.unparse(proctitle[0]))
         value = self.module_assign('_AUDIT_QUOTED_VALUE')
         self.assertEqual((ast.unparse(value.func), len(value.args), value.keywords), ('re.compile', 1, []))
         self.assertEqual((type(value.args[0]), value.args[0].value), (ast.Constant, AUDIT_QUOTED_CLASS + '*'))
@@ -2904,14 +2946,16 @@ class CodeBindingTests(unittest.TestCase):
     def test_probe_expected_kill_literals_match_named_symbols(self):
         """Stage 2 Task 4 (S2-D4 A): the one expectation registration passes the covered AUDIT_ARCH_AARCH64 and
         SECCOMP_RET_KILL_PROCESS (PROBE_ABI_CONSTANTS) as audit_seccomp prints them (%x, 0x%x) and the R13
-        NATIVE_COMPAT."""
+        NATIVE_COMPAT. Task 23 (ruling S2-R107 D4; M07): its exe is the operation's installed sample path, built from
+        HELPER_SAMPLES (its one int is the partition index, no Linux value)."""
         values = self.probe_module_values()
         self.assertEqual(_eval_int(values['_NATIVE_COMPAT']), self.resolve('NATIVE_COMPAT'))
         calls = [n for n in self.nodes(PROBE_FILE, 'qualify_probe_epoch', ast.Call)
                  if ast.unparse(n.func) == 'ExpectedKillRecord']
         self.assertEqual(len(calls), 1)
         self.assertEqual([ast.unparse(a) for a in calls[0].args[4:]],
-                         ["format(_AUDIT_ARCH_AARCH64, 'x')", '_NATIVE_COMPAT', "'0x%x' % _SECCOMP_RET_KILL_PROCESS"])
+                         ["format(_AUDIT_ARCH_AARCH64, 'x')", '_NATIVE_COMPAT', "'0x%x' % _SECCOMP_RET_KILL_PROCESS",
+                          "'/opt/acceptance/tests/fixtures/' + HELPER_SAMPLES[operation.partition('.')[2]]"])
         self.assertEqual(format(self.covered('AUDIT_ARCH_AARCH64'), 'x'), 'c00000b7')
         self.assertEqual('0x%x' % self.covered('SECCOMP_RET_KILL_PROCESS'), '0x80000000')
 
@@ -3314,7 +3358,8 @@ class CodeBindingTests(unittest.TestCase):
         """Stage 2 Task 10 (S2-D15 A, S2-D17 A; scan X21): the fork child maps an attempt's errno through
         _HELPER_ERRNO_EXITS alone. Its rows are exactly PROBE_HELPER_ERRNO_EXITS (covered errnos, named exits), any other
         errno exits _HELPER_EXIT_OTHER_ERRNO, the child's exits are exactly PROBE_HELPER_CHILD_EXITS, and the parent
-        accepts exactly _HELPER_EXIT_DENIED (PROBE_ABI_COMPARES): acceptance is unchanged until Task 23."""
+        accepts exactly _HELPER_EXIT_DENIED, and _HELPER_EXIT_NO_ROUTE for the measured helper rows only (Task 23,
+        S2-R107 D2; PROBE_ABI_COMPARES)."""
         values = self.probe_module_values()
         for name, code in PROBE_HELPER_EXIT_CODES.items():
             with self.subTest(exit=name):

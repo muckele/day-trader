@@ -505,6 +505,48 @@ def _install_execve_text(argv):
     return text
 
 
+def _audit_untrusted_text(data):
+    """DATA (bytes) as audit_log_n_untrustedstring writes it (kernel/audit.c:2120-2136): UPPERCASE hex (audit_log_n_hex,
+    :2028-2055) when audit_string_contains_control finds a byte that is '"', below 0x21 or above 0x7e (:2094-2102), else
+    in double quotes (audit_log_n_string, :2061-2086); the same class as _AUDIT_QUOTED_VALUE."""
+    if _AUDIT_QUOTED_VALUE.fullmatch(data.decode('latin-1')) is not None:
+        return '"%s"' % data.decode('ascii')
+    return data.hex().upper()
+
+
+def _install_proctitle_text(argv):
+    """Task 23 (ruling S2-R107 D5; M09, P90; contract S4b): the exact PROCTITLE body (after the "audit(...): " header)
+    of the owner's install groups, from its own argv: CPython's sys.orig_argv, whose original bytes os.fsencode returns
+    (as for S2-R102). audit_log_proctitle (kernel/auditsc.c:1599-1636) writes "proctitle=", then get_cmdline's first
+    _MAX_PROCTITLE_AUDIT_LEN bytes of the argument area, each argument followed by its NUL (mm/util.c:996-1041; the
+    argument area is unchanged: the bootstrap never sets a process title), trimmed by audit_proctitle_rtrim of every
+    trailing byte that is not isprint (:1492-1503), as an untrusted string (_audit_untrusted_text). None, so that no
+    PROCTITLE matches and the install refuses, when ARGV is not a non-empty list of strings that encode back, when a
+    byte the trim examines is above 0x7f (where the kernel's isprint is not ASCII's), or when nothing is left after the
+    trim. A byte above 0x7f elsewhere is only logged, and audit_string_contains_control compares it unsigned (hex)."""
+    if type(argv) is not list or not argv:
+        return None
+    data = b''
+    for value in argv:
+        if type(value) is not str:
+            return None
+        try: data += os.fsencode(value) + b'\0'
+        except (UnicodeError, ValueError): return None
+    data = data[:_MAX_PROCTITLE_AUDIT_LEN]
+    end = len(data) - 1
+    while True:
+        # audit_proctitle_rtrim examines each byte from the last back to the first printable one (or the first byte).
+        if data[end] >= 0x80:
+            return None
+        if end == 0 or 0x20 <= data[end] <= 0x7e:
+            break
+        end -= 1
+    data = data[:end + 1 if 0x20 <= data[end] <= 0x7e else end]
+    if not data:
+        return None
+    return 'proctitle=' + _audit_untrusted_text(data)
+
+
 def _audit_set_request(pid):
     """P86(b'), P88: the install's AUDIT_SET body, a struct audit_status (the
     reviewed reference's audit_status layout, the same '<11I' the health check
@@ -822,7 +864,8 @@ _MEASURE_DECIMAL = re.compile(r'0|[1-9][0-9]{0,8}')
 _EVENT_LATCH_SITES = (
     '_accept_browser_transition', '_attribute', '_audit_exchange', '_audit_record', '_cadence_tick', '_check_binding',
     '_check_pending', '_claim_serial', '_close_install_drain', '_close_install_group', '_consume_records',
-    '_final_fence', '_install', '_install_config', '_install_execve', '_kill_record', '_marker_fence', '_marker_record',
+    '_final_fence', '_install', '_install_config', '_install_execve', '_install_proctitle', '_install_send_fields',
+    '_kill_record', '_marker_fence', '_marker_record',
     '_measure_status_before', '_next_audit_sequence', '_proxy_facts', '_record', '_sealed_fence',
     '_verify_health_and_rules', 'barrier', 'before_end', 'commit_browser_transition', 'reserve_browser_transition')
 
@@ -959,7 +1002,7 @@ class BootstrapEventOwner:
         self._marker_sequence, self._marker_pending = 0, None
         # S2-D4 option A (contract S4): the expectations still unmet, the 1326 record awaiting its 1701
         # ({record, pid, exe}), and the admitted pairs (operation, exe of each record) kept privately for
-        # measurement M07; exe is not compared until Task 23, and no pid or ip is kept.
+        # measurement M07; exe is compared with the expectation's (Task 23, S2-R107 D4), and no pid or ip is kept.
         self._kill_expected, self._kill_open, self._kill_admitted = list(expected_kills), None, []
         # C10-33: the native health cadence (start_cadence).
         self._cadence, self._cadence_stop = None, threading.Event()
@@ -976,6 +1019,14 @@ class BootstrapEventOwner:
         # S2-R102 (contract S4b): the AUDIT_SET group's one admitted AUDIT_EXECVE body, from the owner's own argv,
         # compared in memory; required on the native path (self._native_fence), optional offline.
         self._install_execve_expected = _install_execve_text(getattr(sys, 'orig_argv', None))
+        # Task 23 (ruling S2-R107 D5; M09, P90; contract S4b): each install group's SYSCALL is the owner's own sendto(2)
+        # of its request, so its exit and a2 are the request's length: the netlink header plus the AUDIT_SET status
+        # (group 0) or plus the fixed rule (group 1), derived from the bytes the port sends (event_port
+        # _setup_request), never a literal. Its PROCTITLE is the owner's own command line, compared in memory.
+        self._install_request_bytes = {
+            0: _EVENT_PORT._NLMSGHDR_BYTES + len(_audit_set_request(self._port.audit_receiver_pid)),
+            1: _EVENT_PORT._NLMSGHDR_BYTES + len(_FIXED_AUDIT_RULE)}
+        self._install_proctitle_expected = _install_proctitle_text(getattr(sys, 'orig_argv', None))
         self._uevent_sequence = None
         self._drift = False
         self._last_clock = None
@@ -1582,6 +1633,7 @@ class BootstrapEventOwner:
                         or pid != self._port.audit_receiver_pid
                         or fields.get('success') != 'yes' or exit_code <= 0):
                     self._terminate('AUDIT_CONFIG_CHANGED')
+                self._install_send_fields(group, fields, exit_code)
                 success = True
             elif number in (93, 94):
                 if 'success' in fields or 'exit' in fields:
@@ -1635,7 +1687,35 @@ class BootstrapEventOwner:
             if self._measure is not None:
                 self._measure_install_claim(serial, group)
         elif kind == 1327:
+            if 'install' in group:
+                # Task 23 (S2-R107 D5; contract S4b): an install group's PROCTITLE is the owner's own command line.
+                self._install_proctitle(group, text[match.end() + 1:] if match.start() == 0
+                                        and text[match.end():match.end() + 1] == ' ' else '')
             group['proctitles'] += 1
+
+    def _install_send_fields(self, group, fields, exit_code):
+        """Task 23 (ruling S2-R107 D5; M09, P90, contract S4b): the install group's one SYSCALL record carries the
+        owner's own sendto(fd, message, length, 0, ...) as audit_log_exit prints it (kernel/auditsc.c:1693-1708): no
+        per= (the default personality), exit=%ld and a2=%lx both the length of the request the owner sent, a0=%lx the
+        owner's own audit descriptor, a3=%lx the flags it passed and items=0; it comes before the group's PROCTITLE.
+        a1, the message address, differs on every boot and is never compared. Anything else is terminal
+        AUDIT_CONFIG_CHANGED."""
+        length = self._install_request_bytes.get(group['install'])
+        try: descriptor = self._sources['AUDIT'].fileno()
+        except Exception: descriptor = None
+        if (type(length) is not int or type(descriptor) is not int or descriptor < 0
+                or group['proctitles'] != 0 or 'per' in fields
+                or exit_code != length or fields.get('exit') != '%d' % length
+                or fields.get('a0') != '%x' % descriptor or fields.get('a2') != '%x' % length
+                or fields.get('a3') != '%x' % _EVENT_PORT._NO_FLAGS or fields.get('items') != '0'):
+            self._terminate('AUDIT_CONFIG_CHANGED')
+
+    def _install_proctitle(self, group, body):
+        """Task 23 (ruling S2-R107 D5; contract S4b): an install group's PROCTITLE body is exactly
+        _install_proctitle_text of the owner's own argv, compared in memory (95 bytes on the measured build, M09).
+        Anything else, or no modelled command line, is terminal AUDIT_CONFIG_CHANGED."""
+        if self._install_proctitle_expected is None or body != self._install_proctitle_expected:
+            self._terminate('AUDIT_CONFIG_CHANGED')
 
     def _install_execve(self, group, body):
         """S2-R102 (contract S4b, the scoped exception to P86(b')): the AUDIT_SET install group (claimed index 0) may
@@ -1735,8 +1815,8 @@ class BootstrapEventOwner:
         3003-3013) of a parent-registered expectation, immediately followed by one
         AUDIT_ANOM_ABEND (:2973-2989) of the same pid. Both carry audit_log_task's
         fields (:2943-2963); the 1326 also the expected arch, syscall, compat and
-        code. exe is kept, never compared (Task 23); ip= is never compared or kept.
-        Anything else is ROLE_ABNORMAL_END."""
+        code. Both records' exe is the expectation's (Task 23, S2-R107 D4; M07); ip=
+        is never compared or kept. Anything else is ROLE_ABNORMAL_END."""
         seccomp = kind == 1326
         match = (_AUDIT_SECCOMP_TEXT if seccomp else _AUDIT_ANOM_ABEND_TEXT).fullmatch(text)
         if self._installed or match is None:
@@ -1769,11 +1849,14 @@ class BootstrapEventOwner:
     @staticmethod
     def _kill_task(match, record):
         """The audit_log_task fields both kill records must carry: the unset
-        auid and ses, the role's uid and gid, SIGSYS and a decimal comm."""
+        auid and ses, the role's uid and gid, SIGSYS, a decimal comm, and (Task 23,
+        S2-R107 D4; M07) the expectation's exe as audit_log_d_path_exe writes it, an
+        untrusted string (kernel/audit.c:2141-2160, :2209-2224)."""
         return (match['auid'] == _AUDIT_UNSET_ID and match['ses'] == _AUDIT_UNSET_ID
                 and match['uid'] == str(record.uid) and match['gid'] == str(record.gid)
                 and match['sig'] == str(_SIGSYS)
-                and _KILL_COMM.fullmatch(match['comm']) is not None)
+                and _KILL_COMM.fullmatch(match['comm']) is not None
+                and match['exe'] == _audit_untrusted_text(record.exe.encode('ascii')))
 
     def _close_install_drain(self):
         """The install drain closes (offline: both install groups consumed after
@@ -4143,10 +4226,11 @@ EXPECTED_VIRTIO_DRIVERS = tuple(sorted(driver for driver, _ in VIRTIO_DEVICE_LAB
 # The transport driver set: the (bus, driver) each virtio device's parent, its transport device, may be bound to
 # (drivers/virtio/virtio_pci_common.c:567, virtio_mmio.c:626): virtio-pci on the pci bus (virtio_pci_common.c:670;
 # drivers/pci/pci-driver.c:1679) or virtio-mmio on the platform bus (virtio_mmio.c:852; drivers/base/platform.c:1484).
-# The kernel fragment builds both (S2-D6); M20 shows which one the host uses, and Task 23 removes the other. readlink
+# The kernel fragment builds both (S2-D6). Task 23 (ruling S2-R107 D6): M20 shows four pci:virtio-pci devices on every
+# boot, so virtio-pci on the pci bus is the only admitted transport; the kernel keeps both drivers. readlink
 # follows every earlier path component but not the last (fs/stat.c:493-499; fs/namei.c:1849), and '..' steps up from
 # the directory a followed link reached (fs/namei.c:1918-1950), so '<device>/../driver' is the transport's link.
-TRANSPORT_DRIVERS = (('pci', 'virtio-pci'), ('platform', 'virtio-mmio'))
+TRANSPORT_DRIVERS = (('pci', 'virtio-pci'),)
 # The block disk's read-only state (ruling S2-R24; Task 6 review I1), the one read the device source makes beyond
 # NATIVE_OBSERVATION_PATHS. virtio_blk names its disk "vd" plus letters (drivers/block/virtio_blk.c:1340, :1054-1072)
 # and adds it with the virtio device as parent (:1544; block/genhd.c:453, :458), so it sits in the block class's glue

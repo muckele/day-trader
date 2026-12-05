@@ -1645,7 +1645,7 @@ def _proc_decimal(value):
     return int(value)
 
 
-def _native_observe(b,pid,launch,digest,pins,waiting,local=False,current_fds=None,inventory=None):
+def _native_observe(b,pid,launch,digest,pins,waiting,local=False,current_fds=None,inventory=None,node_profile=True):
     """Read kernel facts, never a self-authored `confined: true` receipt.
 
     uids, gids, groups, capabilities, no_new_privs, seccomp, seccomp_filters
@@ -1654,7 +1654,11 @@ def _native_observe(b,pid,launch,digest,pins,waiting,local=False,current_fds=Non
     filter_digest is the installed program's digest (T8-09). waiting None is
     an unbound runtime's: it is observed as exactly one seccomp filter over
     the exact inherited descriptor set checked below (plus the role's S10 Node
-    profile, empty in Phase 1), never a caller's bool.
+    profile), never a caller's bool.
+
+    NODE_PROFILE (Task 23, S2-R107 D1; contract S10) is False only for a probe family's waiting check: a family runs
+    the bootstrap's own Python image, never Node, so under a Node role's launch it still holds exactly FD0..4. The
+    role children themselves keep the default, their role's measured profile.
 
     INVENTORY (Task 16b-1, measurement M12; S2-R3) is a dict only when the kernel port records under a MeasureSeal:
     the unbound check then still requires FD0..4 but records every descriptor above FD4 as (fd, link class, flags,
@@ -1701,12 +1705,13 @@ def _native_observe(b,pid,launch,digest,pins,waiting,local=False,current_fds=Non
         inventory['rows']=[_waiting_row(b,base,name) for name in sorted(listed-expected,key=_fd_number)]
     else:
         # S10 (S2-D11 A): unbound, a role holds exactly FD0..4 plus its Node profile's descriptors, each of the
-        # profile's kind and exact flags. PROXY has no profile, and while every profile is empty this is FD0..4.
-        profile=_node_profile(launch.role)
+        # profile's kind and exact flags (Task 23, S2-R107 D1: M12's 14 rows for each Node role). PROXY has no
+        # profile, and a probe family (NODE_PROFILE False) holds exactly FD0..4 under any role's launch.
+        profile=_node_profile(launch.role) if node_profile else ()
         expected.update(str(fd) for fd,_,_ in profile)
         if listed!=expected: _fail('FD_DENIED')
         observed=[(fd,)+_node_runtime_row(b,base,fd) for fd,_,_ in profile]
-        _require_node_profile(launch.role,[row[:3] for row in observed])
+        if node_profile: _require_node_profile(launch.role,[row[:3] for row in observed])
         # S2-R25 (M2): before any bind, a profile pipe row is never the inherited COMMAND or RESULT pipe itself.
         inherited=(b.os.readlink(base+'/fd/3'),b.os.readlink(base+'/fd/4')) if observed else ()
         if any(row[1] in _NODE_PIPE_KINDS and row[5] in inherited for row in observed): _fail('FD_DENIED')
@@ -1777,11 +1782,20 @@ def _native_fd_exists(b,base,fd):
 
 
 # Contract S10 (S2-D11 A): the closed vocabulary of a Node role's descriptor kinds above FD4 (CONTROLLER, BROWSER and
-# VERIFIER run Node), and each Node role's exact profile of ordered (fd, kind, flags) rows. Phase 1: every profile is
-# empty, so a Node role holds exactly FD0..4 as before. Task 23 pins the measured profiles (M12), each one approved by
-# the owner. The host compiles the same table (VMHost.swift), checked against this export (NODE_PROFILE_INPUT).
+# VERIFIER run Node), and each Node role's exact profile of ordered (fd, kind, flags) rows. Task 23 (ruling S2-R107 D1,
+# the owner's "Approve all, D12 B" of 2026-12-05): each Node role's profile is M12's 14 rows, byte-equal on boots 5, 6
+# and 7 (flags as fdinfo prints them, octal). M12 carries no identity, so whether a read row and a write row are one
+# pipe's two ends is not attested (S10 (c), a residual). The host compiles the same table (BootstrapHandoff.swift
+# nodeRuntimeProfiles), checked against this export (NODE_PROFILE_INPUT).
 NODE_RUNTIME_KINDS=('NODE_EPOLL','NODE_EVENTFD','NODE_PIPE_READ','NODE_PIPE_WRITE','NODE_SIGNALFD','NODE_TIMERFD')
-NODE_RUNTIME_PROFILES=MappingProxyType({'CONTROLLER':(),'BROWSER':(),'VERIFIER':()})
+_M12_NODE_PROFILE=(
+    (5,'NODE_EPOLL',0o2000002),(6,'NODE_PIPE_READ',0o2000000),(7,'NODE_PIPE_WRITE',0o2000001),
+    (8,'NODE_PIPE_READ',0o2004000),(9,'NODE_PIPE_WRITE',0o2004001),(10,'NODE_EVENTFD',0o2004002),
+    (11,'NODE_EPOLL',0o2000002),(12,'NODE_PIPE_READ',0o2004000),(13,'NODE_PIPE_WRITE',0o2004001),
+    (14,'NODE_EVENTFD',0o2004002),(15,'NODE_EPOLL',0o2000002),(16,'NODE_PIPE_READ',0o2004000),
+    (17,'NODE_PIPE_WRITE',0o2004001),(18,'NODE_EVENTFD',0o2004002))
+NODE_RUNTIME_PROFILES=MappingProxyType({'CONTROLLER':_M12_NODE_PROFILE,'BROWSER':_M12_NODE_PROFILE,
+                                        'VERIFIER':_M12_NODE_PROFILE})
 _NODE_ROLES=('CONTROLLER','BROWSER','VERIFIER')
 _RUNTIME_FD_KINDS={
     'NULL','COMMAND','RESULT','PROXY_LISTENER','PROXY_STOP_SELECTOR',
