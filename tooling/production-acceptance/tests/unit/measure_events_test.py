@@ -806,7 +806,10 @@ class InstallExecveMeasureTests(unittest.TestCase):
         groups = [dict(mt.canned_events()['installGroups'][0], execveFields=['argc', 'a b'], closed=1, argvMatch='yes')]
         run = mt.measure(composition=mt.CannedComposition(mt.canned_record(
             events=mt.canned_events(latchedAt=bad, installGroups=groups))))
-        self.assertEqual(run.value_of('M06')['latchedAt'], {'method': 'UNREPRESENTABLE', 'kind': None, 'order': None})
+        # Each item is still OBSERVED: the values are sanitized, never refused as a whole.
+        self.assertEqual([run.status_of(item) for item in ('M06', 'M07', 'M08', 'M09')], ['OBSERVED'] * 4)
+        self.assertEqual([run.value_of(item).get('latchedAt') for item in ('M06', 'M07', 'M08')],
+                         [{'method': 'UNREPRESENTABLE', 'kind': None, 'order': None}] * 3)
         row = run.value_of('M09')['groups'][0]
         self.assertEqual((row['execveFields'], row['closed'], row['argvMatch'], row['kinds'], row['counts'],
                           row['execveArgc']),
