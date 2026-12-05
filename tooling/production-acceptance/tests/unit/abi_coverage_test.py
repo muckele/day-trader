@@ -1876,8 +1876,8 @@ MEASURE_STRUCTURAL = {
     '_COMPOSED_FROM': "'M06'",
     '_ITEMS': ("{'M01': _m01, 'M02': _m02, 'M03': _m03, 'M04': _m04, 'M05': _m05, 'M16': _m16, 'M17': _m17, "
                "'M19': _m19, 'M20': _m20, 'M23': _m23, 'M26': _m26}"),
-    # Task 23 (ruling S2-R107 D12 B): M13's closed cleanup-outcome vocabulary (no int, no Linux value).
-    '_STOP_OUTCOMES': "('STOPPED', 'TIMEOUT', 'CLEANUP_UNCERTAIN', 'FRAME_DENIED')",
+    # Task 23 (ruling S2-R107 D12 B): M13's cleanup outcomes outside the failure-kind vocabulary (no int, no Linux
+    # value); Task 23b (S2-R111 m6) dropped the four-token _STOP_OUTCOMES for _FAILURE_NAME's rule.
     '_STOP_UNCLASSIFIED': "'STOP_UNCLASSIFIED'",
     '_COMPOSED_ITEMS': ("{'M06': _m06, 'M07': _m07, 'M08': _m08, 'M09': _m09, 'M10': _m10, 'M11': _m11, "
                         "'M12': _m12, 'M13': _m13, 'M14': _m14, 'M15': _m15, 'M18': _m18, 'M21': _m21, "

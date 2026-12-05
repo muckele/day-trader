@@ -428,10 +428,16 @@ def _optional_token(text):
 def _m12(composed):
     """M12 (C10-03; S2-D11): each role's descriptors above FD4 at WAITING, as the role hook recorded them without
     enforcing the Node profile: [fd, link class, flags, errno] rows (errno: readlink's, for an UNREADABLE link; else
-    null), compared across boots."""
-    waiting = _composed(composed, 'roles')['waiting'] or {}
+    null), compared across boots. Task 23b (S2-R111 m1), measure only: unboundVerdicts, each role's verdicts of the
+    gate's own unbound WAITING check (exactly FD0..4 plus its S10 Node profile) at each of its unbound inspections, in
+    order: the start, the recheck and its runtime bind's (CONTROLLER's after BOOTSTRAP_INIT), the composition record's
+    unboundVerdicts. Booleans only (anything but True is false); a verdict never latches."""
+    record = _composed(composed, 'roles')
+    waiting = record['waiting'] or {}
     return {'roles': {role: [[row[0], _token(row[1]), row[2], row[3]] for row in rows]
-                      for role, rows in waiting.items()}}
+                      for role, rows in waiting.items()},
+            'unboundVerdicts': {role: [verdict is True for verdict in verdicts]
+                                for role, verdicts in (record['unboundVerdicts'] or {}).items()}}
 
 
 def _spawn_row(row):
@@ -460,19 +466,21 @@ def _frame_failure(failure):
     return value
 
 
-# Task 23 (ruling S2-R107 D12 B; classification v2 anomaly A1): the closed vocabulary of the two cleanup outcomes M13
-# reports: a stop receipt's status (STOPPED, TIMEOUT) or the failure kind its stop can raise (CLEANUP_UNCERTAIN from the
-# event owner's bound check, FRAME_DENIED from the roles' remaining-time check). Anything else is _STOP_UNCLASSIFIED.
-_STOP_OUTCOMES = ('STOPPED', 'TIMEOUT', 'CLEANUP_UNCERTAIN', 'FRAME_DENIED')
+# Task 23 (ruling S2-R107 D12 B; classification v2 anomaly A1), Task 23b (S2-R111 m6): the two cleanup outcomes M13
+# reports, each a stop receipt's status (STOPPED, TIMEOUT) or else the failure's fixed kind, in the full closed
+# failure-kind vocabulary: confinement.failure_kind's, a code by the one code rule or else the exception's class name,
+# both within _FAILURE_NAME's rule (the rule of every FAILED item's kind). A stop that fails in an unforeseen way keeps
+# its kind. Anything outside that vocabulary is _STOP_UNCLASSIFIED.
 _STOP_UNCLASSIFIED = 'STOP_UNCLASSIFIED'
 
 
 def _stop_outcome(value):
-    """One cleanup outcome as M13 exports it: None when that stop was not reached, else its _STOP_OUTCOMES token, else
-    _STOP_UNCLASSIFIED (never a class name, a code outside the vocabulary or any other text)."""
+    """One cleanup outcome as M13 exports it: None when that stop was not reached; else the status or failure kind
+    itself when it is in the failure-kind vocabulary (_FAILURE_NAME: a code or a class name, at most 64 characters);
+    else _STOP_UNCLASSIFIED (never a path, a number, other text or anything but a string)."""
     if value is None:
         return None
-    return value if type(value) is str and value in _STOP_OUTCOMES else _STOP_UNCLASSIFIED
+    return value if type(value) is str and _FAILURE_NAME.fullmatch(value) is not None else _STOP_UNCLASSIFIED
 
 
 def _m13(composed):

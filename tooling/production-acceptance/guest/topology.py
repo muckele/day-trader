@@ -5488,12 +5488,14 @@ class MeasurementComposition:
         return value
 
     def run(self):
-        """One measurement (once per composition): {acquisitions, epoch, spawns, waiting, proxy, events, barriers,
-        holdMs, eventStop, stop, ended}."""
+        """One measurement (once per composition): {acquisitions, epoch, spawns, waiting, unboundVerdicts, proxy,
+        events, barriers, holdMs, eventStop, stop, ended}. Task 23b (S2-R111 m1): unboundVerdicts, read from the ports'
+        records once the run has stopped, holds each role's gate unbound-check verdicts in inspection order, its
+        runtime bind's included."""
         if self._used:
             _fail('MEASURE_DENIED')
         self._used = True
-        record = {'acquisitions': [], 'epoch': None, 'spawns': [], 'waiting': None,
+        record = {'acquisitions': [], 'epoch': None, 'spawns': [], 'waiting': None, 'unboundVerdicts': None,
                   'proxy': {'ready': False, 'readyMs': None, 'readyKind': None, 'stop': None, 'terminalMs': None,
                             'stopPath': None, 'terminalCode': None, 'cleanupStatus': None},
                   'events': None, 'barriers': [], 'holdMs': None, 'eventStop': None, 'stop': None, 'ended': None}
@@ -5554,6 +5556,8 @@ class MeasurementComposition:
         finally:
             record['stop'] = self._stop(roles, authority, record['proxy'], started, owner, record)
             record['spawns'] = [dict(row) for _, measure in measures for row in measure.spawns]
+            record['unboundVerdicts'] = {role: list(verdicts) for _, measure in measures
+                                         for role, verdicts in measure.unbound.items()}
         return record
 
     def _install_events(self, roles, epoch):

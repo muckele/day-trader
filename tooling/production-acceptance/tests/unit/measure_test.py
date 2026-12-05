@@ -250,13 +250,16 @@ def canned_events(**changes):
                                      'code': '0x80000000'}),
                  canned_held(1701, 3)],
         'pairSamePid': [True], 'installMs': 12, 'drainCloseMs': 15,
-        'installGroups': [{'install': 0, 'configs': 5, 'a0': '3', 'a1': 'ffffd8a0', 'a2': '3c', 'a3': '0',
-                           'items': 0, 'per': None, 'success': 'yes', 'exit': 60, 'parse': None,
+        # Task 23b (S2-R111 m4): a2, a3 and exit as derivations (topology_test's SET/RULE_REQUEST_BYTES, A3_NO_FLAGS).
+        'installGroups': [{'install': 0, 'configs': 5, 'a0': '3', 'a1': 'ffffd8a0', 'a2': '%x' % tt.SET_REQUEST_BYTES,
+                           'a3': tt.A3_NO_FLAGS, 'items': 0, 'per': None, 'success': 'yes',
+                           'exit': tt.SET_REQUEST_BYTES, 'parse': None,
                            'proctitleBytes': 9, 'proctitleHex': True, 'closed': True,
                            'kinds': [1300, 1305, 1309, 1320, 1327], 'counts': [1, 5, 1, 1, 1], 'execveArgc': 3,
                            'execveFields': ['argc', 'a0', 'a1', 'a2'], 'argvMatch': True},
-                          {'install': 1, 'configs': 1, 'a0': '3', 'a1': 'ffffd8a0', 'a2': '420', 'a3': '0',
-                           'items': 0, 'per': None, 'success': 'yes', 'exit': 1056, 'parse': None,
+                          {'install': 1, 'configs': 1, 'a0': '3', 'a1': 'ffffd8a0', 'a2': '%x' % tt.RULE_REQUEST_BYTES,
+                           'a3': tt.A3_NO_FLAGS, 'items': 0, 'per': None, 'success': 'yes',
+                           'exit': tt.RULE_REQUEST_BYTES, 'parse': None,
                            'proctitleBytes': 9, 'proctitleHex': True, 'closed': True,
                            'kinds': [1300, 1305, 1320, 1327], 'counts': [1, 1, 1, 1], 'execveArgc': None,
                            'execveFields': None, 'argvMatch': None}],
@@ -287,6 +290,9 @@ def canned_record(**changes):
                   + [canned_spawn('ROLES', role, threads=2) for role in ('CONTROLLER', 'BROWSER', 'VERIFIER')]
                   + [canned_spawn('ROLES', 'PROXY', threads=2, exit_code=0)],
         'waiting': {'CONTROLLER': [(5, 'NODE_EPOLL', 524290, None)], 'BROWSER': [], 'VERIFIER': [], 'PROXY': []},
+        # Task 23b (S2-R111 m1): the gate's unbound check's verdict at each unbound inspection, in order (test values).
+        'unboundVerdicts': {'CONTROLLER': [True, True, False], 'BROWSER': [True, True, True],
+                            'VERIFIER': [True, True, True], 'PROXY': [True, True, True]},
         # Task 22e (S2-R101): a clean stop as the faithful child makes it. Its TERMINAL is accepted with COMPLETE and
         # PROVEN, so STOPPED, and the PROXY spawn's exit 0 above is the code that child exits with when it ended by itself
         # and was reaped (exit 0 only if cleaned, sent and COMPLETE); stopped first while alive, it would be null.
@@ -418,10 +424,13 @@ class MeasureTests(unittest.TestCase):
 
     def test_m13_exports_the_two_stop_outcomes_measure_only(self):
         """Task 23 (S2-R107 D12 B; anomaly A1): M13 also reports the composition's event-owner stop (record
-        'eventStop') and the roles' stop status (record 'stop') as eventStop and rolesStop: a token of the closed stop
-        vocabulary (STOPPED, TIMEOUT, CLEANUP_UNCERTAIN, FRAME_DENIED), STOP_UNCLASSIFIED for anything else, null when
-        that stop was not reached. No new item: still exactly M01..M28. Measure only: the gate's composition path never
-        reads either field (the gate-path AST strip-compare against 59581d6 shows it)."""
+        'eventStop') and the roles' stop status (record 'stop') as eventStop and rolesStop. Task 23b (S2-R111 m6): each
+        is the stop receipt's status (STOPPED, TIMEOUT) or the failure's fixed kind in the full closed failure-kind
+        vocabulary, confinement.failure_kind's (a code by the one code rule, else the exception's class name), so a
+        stop that fails in an unforeseen way keeps its kind; STOP_UNCLASSIFIED for anything outside it (not a string,
+        or text no failure kind can be); null when that stop was not reached. No new item: still exactly M01..M28.
+        Measure only: the gate's composition path never reads either field (the gate-path AST strip-compares show
+        it)."""
         self.assertEqual([item['id'] for item in measure(composition=CannedComposition(canned_record())).sent],
                          list(ITEM_IDS))
         value = measure(composition=CannedComposition(canned_record())).value_of('M13')
@@ -432,14 +441,42 @@ class MeasureTests(unittest.TestCase):
                 ('CLEANUP_UNCERTAIN', 'TIMEOUT', ('CLEANUP_UNCERTAIN', 'TIMEOUT')),
                 ('FRAME_DENIED', 'FRAME_DENIED', ('FRAME_DENIED', 'FRAME_DENIED')),
                 (None, None, (None, None)), ('STOPPED', None, ('STOPPED', None)),
-                ('EVENT_SOURCE_TERMINAL', 'AUTHORITY_LOST', ('STOP_UNCLASSIFIED', 'STOP_UNCLASSIFIED')),
-                ('Exception', 'stopped', ('STOP_UNCLASSIFIED', 'STOP_UNCLASSIFIED')),
+                # Task 23b (S2-R111 m6): every other failure kind keeps its kind, a code or a class name.
+                ('EVENT_SOURCE_TERMINAL', 'AUTHORITY_LOST', ('EVENT_SOURCE_TERMINAL', 'AUTHORITY_LOST')),
+                ('CLEANUP_NOT_STARTED', 'EVENT_DRIFT', ('CLEANUP_NOT_STARTED', 'EVENT_DRIFT')),
+                ('Exception', 'RuntimeError', ('Exception', 'RuntimeError')),
+                ('_HeldRecordRefused', 'X' * 64, ('_HeldRecordRefused', 'X' * 64)),
+                # Outside it: never a path, a number, text with a space or a newline, an over-long or empty string,
+                # or anything but a string.
                 ('/run/acceptance/x', '812', ('STOP_UNCLASSIFIED', 'STOP_UNCLASSIFIED')),
-                (7, True, ('STOP_UNCLASSIFIED', 'STOP_UNCLASSIFIED'))):
+                ('not a kind', 'X' * 65, ('STOP_UNCLASSIFIED', 'STOP_UNCLASSIFIED')),
+                ('TIMEOUT\n', '', ('STOP_UNCLASSIFIED', 'STOP_UNCLASSIFIED')),
+                ('STOP-PED', 'kind.code', ('STOP_UNCLASSIFIED', 'STOP_UNCLASSIFIED')),
+                (7, True, ('STOP_UNCLASSIFIED', 'STOP_UNCLASSIFIED')),
+                (b'STOPPED', ['STOPPED'], ('STOP_UNCLASSIFIED', 'STOP_UNCLASSIFIED'))):
             with self.subTest(eventStop=event_stop, stop=roles_stop):
                 run = measure(composition=CannedComposition(canned_record(eventStop=event_stop, stop=roles_stop)))
                 self.assertEqual(run.status_of('M13'), 'OBSERVED')
                 self.assertEqual((run.value_of('M13')['eventStop'], run.value_of('M13')['rolesStop']), expected)
+
+    def test_m12_exports_the_gate_unbound_verdicts_measure_only(self):
+        """Task 23b (S2-R111 m1): M12 also reports, for each role, the gate's own unbound WAITING check's verdict at each
+        of its unbound inspections, in order (the composition record's unboundVerdicts: at the start, the recheck and
+        the runtime bind's, after BOOTSTRAP_INIT for CONTROLLER), as booleans only: anything but True is false. Never
+        latched and no new item: still exactly M01..M28, and the rows are as before."""
+        run = measure(composition=CannedComposition(canned_record()))
+        self.assertEqual([item['id'] for item in run.sent], list(ITEM_IDS))
+        self.assertEqual(run.status_of('M12'), 'OBSERVED')
+        self.assertEqual(run.value_of('M12'), {
+            'roles': {'CONTROLLER': [[5, 'NODE_EPOLL', 524290, None]], 'BROWSER': [], 'VERIFIER': [], 'PROXY': []},
+            'unboundVerdicts': {'CONTROLLER': [True, True, False], 'BROWSER': [True, True, True],
+                                'VERIFIER': [True, True, True], 'PROXY': [True, True, True]}})
+        for verdicts, expected in (({}, {}), (None, {}),
+                                   ({'VERIFIER': [True, 1, 'True', None, False]},
+                                    {'VERIFIER': [True, False, False, False, False]})):
+            with self.subTest(verdicts=verdicts):
+                run = measure(composition=CannedComposition(canned_record(unboundVerdicts=verdicts)))
+                self.assertEqual((run.status_of('M12'), run.value_of('M12')['unboundVerdicts']), ('OBSERVED', expected))
 
     def test_m06_reports_a_failed_early_audit_get_by_kind_and_errno(self):
         """Task 17 checkpoint review m1: M06's beforeSet for a failed or refused measure-only AUDIT_GET is its fixed

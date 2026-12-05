@@ -612,6 +612,51 @@ class RoleHookTests(unittest.TestCase):
         finally:
             roles.stop_owned(60000)
 
+    @staticmethod
+    def profile_rows(harness, role, rows):
+        """ROLE's descriptors above FD4 are ROWS, with confinement_test.m12_proc's identities; the other roles keep
+        theirs."""
+        table = harness.role_proc.table
+        def varied(name, index):
+            value = table(name, index)
+            if name != role:
+                return value
+            value = {fd: row for fd, row in value.items() if fd < 5}
+            value.update({fd: (device, inode, flags, (), link)
+                          for fd, (link, device, inode, flags) in cf.m12_proc(rows).items()})
+            return value
+        harness.role_proc.table = varied
+
+    def test_role_hook_records_the_gate_unbound_verdict_without_latching(self):
+        """Task 23b (S2-R111 m1; M12): under the seal each unbound WAITING inspection also runs the gate's own unbound
+        check of the same child once more, never latched, and the port records its verdict per role in inspection
+        order (here the start and the recheck). It is the gate's decision: for the measured profile and each of
+        confinement_test's M12_DENIED tables at CONTROLLER, the verdict is true exactly when the gate's bind of the
+        roles accepts, while the measured bind still starts the roles and records every row."""
+        for name, rows in (('MEASURED', cf.M12_ROWS),) + cf.M12_DENIED:
+            with self.subTest(table=name):
+                gate = ct.BootstrapOwnedCompositionTests.Harness(self)
+                self.profile_rows(gate, 'CONTROLLER', rows)
+                try:
+                    c.bind_original_roles(gate.role_config, gate.binding, gate.budget).stop_owned(60000)
+                    accepted = True
+                except c.ConfinementError:
+                    accepted = False
+                self.assertEqual(accepted, name == 'MEASURED')
+                h, seal = ct.BootstrapOwnedCompositionTests.Harness(self), c.measure_seal()
+                self.profile_rows(h, 'CONTROLLER', rows)
+                measure = h.role_kernel.observe_measurement(seal)
+                roles = c.bind_original_roles(h.role_config, h.binding, h.budget, measure=seal)
+                try:
+                    self.assertEqual(getattr(measure, 'unbound', None),
+                                     {'CONTROLLER': [accepted] * 2, 'BROWSER': [True] * 2, 'VERIFIER': [True] * 2,
+                                      'PROXY': [True] * 2})
+                    # Every descriptor above FD4 is recorded (a table that repeats an fd holds it once).
+                    self.assertEqual([row[0] for row in roles.observe_waiting_inventory()['CONTROLLER']],
+                                     sorted(cf.m12_proc(rows)))
+                finally:
+                    roles.stop_owned(60000)
+
     def test_role_hook_classifies_each_link_as_transcribed_and_records_an_unreadable_one(self):
         """M12, R13 (the 16b-1 format transcription): a d_dname link (socket:[N], anon_inode:<name>, pipe:[N]) is matched
         whole, since only d_path's normal path appends " (deleted)"; a normal path starts with '/', deleted or not; and a
@@ -867,6 +912,95 @@ class MeasurementCompositionTests(unittest.TestCase):
         with self.assertRaisesRegex(HT.TopologyError, DENIED):
             composition.run()
 
+    def test_measure_runtime_bind_enforces_each_node_roles_profile(self):
+        """Task 23b (S2-R111 m1), evidence: MEASURE's runtime acquisition is the gate's own (_bind_role_runtime_owners,
+        then the port's bind_runtime_owner, which has no measure branch), so it already runs _require_node_profile with
+        the 14-row profile at each Node role's bind, CONTROLLER's after its BOOTSTRAP_INIT: a profile descriptor whose
+        flags change after the roles acquisition fails the measured runtime acquisition FD_DENIED, for each Node role."""
+        for role in ('CONTROLLER', 'BROWSER', 'VERIFIER'):
+            with self.subTest(role=role):
+                h, seal = ct.BootstrapOwnedCompositionTests.Harness(self), c.measure_seal()
+                table = h.role_proc.table
+                def changed(name, index, role=role, table=table, h=h):
+                    value = table(name, index)
+                    if name == role and h.roles is not None:
+                        device, inode, flags, targets, link = value[6]
+                        value[6] = (device, inode, flags | 0o4000, targets, link)
+                    return value
+                h.role_proc.table = changed
+                composition, stack = h.measurement(seal)
+                with stack:
+                    record = composition.run()
+                self.assertEqual([row[0] for row in record['acquisitions']], ['probe', 'roles', 'proxy', 'runtime'])
+                self.assertEqual((record['acquisitions'][3][1], record['acquisitions'][3][3], record['ended']),
+                                 ('FAILED', 'FD_DENIED', 'FD_DENIED'))
+
+    def test_measurement_composition_records_each_unbound_verdict_through_the_runtime_bind(self):
+        """Task 23b (S2-R111 m1): the record's unboundVerdicts hold each role's unbound inspections in order: the start,
+        the recheck and its bind's own (PROXY's in the proxy acquisition, the others' in the runtime acquisition,
+        CONTROLLER's after its BOOTSTRAP_INIT). A CONTROLLER descriptor outside its profile that appears only after the
+        roles acquisition is false at that bind alone, and nothing latches: the measured runtime acquisition, which
+        reads only the profile's own descriptors, still passes. The gate's bind of the same child refuses it
+        (FD_DENIED): the completeness check MEASURE did not exercise before."""
+        extra = {20: (2, 1106, 2, (), 'socket:[77]')}
+        def run(late):
+            h, seal = ct.BootstrapOwnedCompositionTests.Harness(self), c.measure_seal()
+            if late:
+                table = h.role_proc.table
+                h.role_proc.table = lambda role, index: {**table(role, index), **(
+                    extra if role == 'CONTROLLER' and h.roles is not None else {})}
+            composition, stack = h.measurement(seal)
+            with stack:
+                return composition.run()
+        clean, late = run(False), run(True)
+        self.assertEqual(clean.get('unboundVerdicts'), {role: [True] * 3 for role in ('CONTROLLER', 'BROWSER', 'VERIFIER', 'PROXY')})
+        self.assertEqual(late.get('unboundVerdicts'), dict(clean.get('unboundVerdicts') or {},
+                                                           CONTROLLER=[True, True, False]))
+        self.assertEqual(late['acquisitions'][3][:2], ['runtime', 'OBSERVED'])
+        for measuring in (False, True):
+            with self.subTest(measuring=measuring):
+                g, seal = ct.BootstrapOwnedCompositionTests.Harness(self), c.measure_seal()
+                if measuring:
+                    g.role_kernel.observe_measurement(seal)
+                roles = c.bind_original_roles(g.role_config, g.binding, g.budget, measure=seal if measuring else None)
+                try:
+                    table = g.role_proc.table
+                    g.role_proc.table = lambda role, index: {**table(role, index), **(
+                        extra if role == 'CONTROLLER' else {})}
+                    handoff, row = roles._handoffs['CONTROLLER'], roles._map['CONTROLLER']
+                    bind = lambda: g.role_kernel.bind_runtime_owner(handoff, 'SERVICE', roles, row['childId'],
+                                                                    row['pipeId'], 1)
+                    if measuring:
+                        bind()
+                    else:
+                        with self.assertRaisesRegex(c.ConfinementError, '^FD_DENIED$'):
+                            bind()
+                finally:
+                    roles.stop_owned(60000)
+
+    def test_m12_and_m13_carry_the_verdicts_and_an_unforeseen_stop_kind(self):
+        """Task 23b (S2-R111 m1, m6) through measure.main over the harness: M12's unboundVerdicts are three true
+        verdicts per role, and a stop that fails in an unforeseen way keeps its kind in M13: the event owner's code and
+        the roles' exception class (each stop still ran first, so the harness is stopped). Measure only."""
+        h, built = ct.BootstrapOwnedCompositionTests.Harness(self), []
+        owner_stop, roles_stop = HT.BootstrapEventOwner.stop_owned, c.OriginalRoleSet.stop_owned
+        def owner_failing(self_, remaining_ms):
+            owner_stop(self_, remaining_ms)
+            raise HT.TopologyError('EVENT_SOURCE_TERMINAL')
+        def roles_failing(self_, remaining_ms):
+            roles_stop(self_, remaining_ms)
+            raise RuntimeError('test')
+        try:
+            with mock.patch.object(HT.BootstrapEventOwner, 'stop_owned', owner_failing), \
+                    mock.patch.object(c.OriginalRoleSet, 'stop_owned', roles_failing):
+                run = mt.measure(composition=self.compose(h, built), devices=mt.CannedDevices())
+        finally:
+            for stack in built: stack.__exit__(None, None, None)
+        self.assertEqual((run.status_of('M12'), run.value_of('M12').get('unboundVerdicts')),
+                         ('OBSERVED', {role: [True] * 3 for role in ('CONTROLLER', 'BROWSER', 'VERIFIER', 'PROXY')}))
+        self.assertEqual((run.status_of('M13'), run.value_of('M13')['eventStop'], run.value_of('M13')['rolesStop']),
+                         ('OBSERVED', 'EVENT_SOURCE_TERMINAL', 'RuntimeError'))
+
     def test_measurement_composition_names_an_uncertain_proxy_cleanup(self):
         """Task 22e (S2-R101): boot 5's shape. The PROXY child's own cleanup cannot prove a close (here every retire is
         refused), so it sends TERMINAL CLEANUP_UNCERTAIN / UNCERTAIN. The authenticated stop stays TIMEOUT, and the
@@ -953,8 +1087,9 @@ class MeasurementCompositionTests(unittest.TestCase):
         self.assertEqual(run.value_of('M08'), {'installMs': 12, 'drainCloseMs': 15, 'latched': 'STOPPED',
                                                'latchedAt': None})
         self.assertEqual(run.value_of('M09')['groups'][1], {'install': 1, 'configs': 1, 'a0': '3', 'a1': 'ffffd8a0',
-                                                           'a2': '420', 'a3': '0', 'items': 0, 'per': None,
-                                                           'success': 'yes', 'exit': 1056, 'parse': None,
+                                                           'a2': '%x' % tf.RULE_REQUEST_BYTES, 'a3': tf.A3_NO_FLAGS,
+                                                           'items': 0, 'per': None, 'success': 'yes',
+                                                           'exit': tf.RULE_REQUEST_BYTES, 'parse': None,
                                                            'proctitleBytes': 9, 'proctitleHex': True, 'closed': True,
                                                            'kinds': [1300, 1305, 1320, 1327], 'counts': [1, 1, 1, 1],
                                                            'execveArgc': None, 'execveFields': None,
@@ -1118,7 +1253,9 @@ class MeasurementCompositionTests(unittest.TestCase):
         never ran is FAILED with the kind that ended the run; a composition that could not run fails them all."""
         run = mt.measure(composition=mt.CannedComposition(mt.canned_record()), devices=mt.CannedDevices())
         self.assertEqual(run.value_of('M12'), {'roles': {'CONTROLLER': [[5, 'NODE_EPOLL', 524290, None]], 'BROWSER': [],
-                                                         'VERIFIER': [], 'PROXY': []}})
+                                                         'VERIFIER': [], 'PROXY': []},
+                                               # Task 23b (S2-R111 m1): the gate's unbound verdicts, measure only.
+                                               'unboundVerdicts': mt.canned_record()['unboundVerdicts']})
         # Task 22 (S2-R95): each spawn's failure frame and refusal, and the probe phase's spawns too.
         spawn = dict(readyMs=150, waitingMs=180, outcome='WAITING', failure=None, frameRefusal=None, readRefusal='NONE',
                      failMs=None)

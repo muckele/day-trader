@@ -2233,10 +2233,12 @@ class _PortMeasure:
     exitCode, failure, frameRefusal, readRefusal, failMs} (Task 22: failure the child's failure frame {kind, errno,
     step}, frameRefusal FAILURE_FRAME_DENIED for a malformed one; Task 22c: readRefusal and failMs,
     _measure_start_refusal); READS (Task 22c), descriptor -> the EOF or TIMEOUT _read_exact refused it with; WAITING, role -> the (fd, link class, flags, errno) rows above FD4 its last unbound WAITING inspection
-    saw. It holds integers, fixed literals and role names only, never a pid, path, key or frame."""
-    __slots__=('phase','spawns','waiting','reads')
+    saw; UNBOUND (Task 23b, S2-R111 m1), role -> the gate's own unbound check's verdict (True or False) at each of its
+    unbound inspections, in order. It holds integers, booleans, fixed literals and role names only, never a pid, path,
+    key or frame."""
+    __slots__=('phase','spawns','waiting','reads','unbound')
 
-    def __init__(self): self.phase,self.spawns,self.waiting,self.reads=None,[],{},{}
+    def __init__(self): self.phase,self.spawns,self.waiting,self.reads,self.unbound=None,[],{},{},{}
 
 
 # Task 16b-1 (Task 12b C1): the outer helper's one record to a measuring parent when its inner child ended by itself:
@@ -2911,6 +2913,13 @@ class _KernelPortCore:
             try: a=_native_observe(self.b,pid,s['launch'],s['digest'],{},None,inventory=box)
             finally:
                 if 'rows' in box: self._measure.waiting[s['launch'].role]=box['rows']
+            # Task 23b (S2-R111 m1; M12): the gate's own unbound check of the same child, run once more and never
+            # latched (exactly FD0..4 plus the role's S10 Node profile); its verdict is recorded in inspection order and
+            # nothing else changes.
+            try:
+                _native_observe(self.b,pid,s['launch'],s['digest'],{},None);accepted=True
+            except Exception:accepted=False
+            self._measure.unbound.setdefault(s['launch'].role,[]).append(accepted)
         executable=self.b.os.stat('/proc/'+str(pid)+'/exe')
         if (executable.st_dev,executable.st_ino)!=s.get('exec_identity'): _fail('PROGRAM_DENIED')
         links=tuple(self.b.os.readlink('/proc/'+str(pid)+'/fd/'+str(fd)) for fd in (3,4))

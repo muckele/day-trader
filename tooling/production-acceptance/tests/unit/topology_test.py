@@ -756,9 +756,18 @@ def install_set_bodies(pid):
 # AUDIT_FILTER_EXIT 4 (auditfilter.c:245, :277).
 INSTALL_RULE_BODIES = (AUDIT_UNSET_SESSION + ' op=add_rule key=(null) list=4 res=1',)
 
+# Task 23b (ruling S2-R111 m4; contract S4b, D5): each install request's length, sendto(2)'s return (exit, %d) and its a2
+# argument (%x), and the flags the owner passes (a3, %x), as derivations, never written as values: the netlink header
+# plus the AUDIT_SET status the owner builds (its length is the status layout's, whatever the pid), or plus the fixed
+# rule; and event_port's named flags constant. test_p90_install_lengths_are_the_bytes_the_owner_sent binds both lengths
+# to the kernel's own struct layouts, independently of topology.py.
+SET_REQUEST_BYTES = topology._EVENT_PORT._NLMSGHDR_BYTES + len(topology._audit_set_request(4242))
+RULE_REQUEST_BYTES = topology._EVENT_PORT._NLMSGHDR_BYTES + len(topology._FIXED_AUDIT_RULE)
+A3_NO_FLAGS = '%x' % topology._EVENT_PORT._NO_FLAGS
 
-def install_group(serial, bodies, *, pid=4242, syscall=206, success='yes', exit_code=60,
-                  proctitle=True, extra=(), fd=None, a0=None, a1='0', a2=None, a3='0', per=None, items=0, argv=None,
+
+def install_group(serial, bodies, *, pid=4242, syscall=206, success='yes', exit_code=SET_REQUEST_BYTES,
+                  proctitle=True, extra=(), fd=None, a0=None, a1='0', a2=None, a3=A3_NO_FLAGS, per=None, items=0, argv=None,
                   proctitle_first=False):
     """One install group as Linux 6.8 delivers it for the owner's pre-rule sendto(2)
     (P88): the CONFIG_CHANGE records logged in the syscall, then audit_log_exit's
@@ -770,7 +779,7 @@ def install_group(serial, bodies, *, pid=4242, syscall=206, success='yes', exit_
 
     Task 23 (S2-R107 D5; M09): the SYSCALL's arguments are those of the owner's own sendto(fd, message, length, 0,
     ...): a0 the owner's audit descriptor FD (default: the native double's for the receiver pid, else the offline
-    double's), a2 the length sent (the exit), a3 the flags 0; a1, the message address, is any value. No per=, items=0.
+    double's), a2 the length sent (the exit), a3 the flags passed (A3_NO_FLAGS); a1, the message address, is any value. No per=, items=0.
     The PROCTITLE (True) is the owner's own command line, ARGV (default this process's sys.orig_argv, constructed when
     the test runs, never committed), in the kernel's form (audit_proctitle_body); a str replaces its body, False drops
     it. PROCTITLE_FIRST puts the PROCTITLE before the SYSCALL, an order the kernel never writes (audit_log_exit logs
@@ -818,11 +827,11 @@ def audit_proctitle_body(argv):
 
 
 def kernel_install_records(pid=4242, *, proctitle_argv=None):
-    """Both install groups in kernel order: the AUDIT_SET request is 16 + 44 bytes,
-    the AUDIT_ADD_RULE request 16 + 1040 (sendto returns the bytes sent). Each
-    PROCTITLE is PROCTITLE_ARGV's (default this process's sys.orig_argv)."""
-    return (install_group(INSTALL_SET_SERIAL, install_set_bodies(pid), pid=pid, exit_code=60, argv=proctitle_argv)
-            + install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, pid=pid, exit_code=1056, argv=proctitle_argv))
+    """Both install groups in kernel order: the AUDIT_SET request is SET_REQUEST_BYTES
+    long, the AUDIT_ADD_RULE request RULE_REQUEST_BYTES (sendto returns the bytes sent).
+    Each PROCTITLE is PROCTITLE_ARGV's (default this process's sys.orig_argv)."""
+    return (install_group(INSTALL_SET_SERIAL, install_set_bodies(pid), pid=pid, exit_code=SET_REQUEST_BYTES, argv=proctitle_argv)
+            + install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, pid=pid, exit_code=RULE_REQUEST_BYTES, argv=proctitle_argv))
 
 
 # --- Stage 2 Task 4: the native event owner over the real NativeEventPort -----
@@ -865,14 +874,14 @@ def native_install_records(pid=RECEIVER_PID, *, argv=None, proctitle_argv=None):
     AUDIT_EXECVE between its SYSCALL and its PROCTITLE (S2-R102); the AUDIT_ADD_RULE group is clean (the full reset
     after the AUDIT_SET's exit cleared the type). ARGV is the AUDIT_EXECVE's three arguments and PROCTITLE_ARGV each
     PROCTITLE's command line (Task 23, S2-R107 D5); both default to this process's sys.orig_argv."""
-    return (install_group(INSTALL_SET_SERIAL, install_set_bodies(pid), pid=pid, exit_code=60,
+    return (install_group(INSTALL_SET_SERIAL, install_set_bodies(pid), pid=pid, exit_code=SET_REQUEST_BYTES,
                           extra=[stale_execve(INSTALL_SET_SERIAL, argv)], argv=proctitle_argv)
-            + install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, pid=pid, exit_code=1056, argv=proctitle_argv))
+            + install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, pid=pid, exit_code=RULE_REQUEST_BYTES, argv=proctitle_argv))
 
 
-# Task 23 (S2-R107 D5; M09): the install groups' request lengths (nlmsghdr 16 + the 44-byte AUDIT_SET status; 16 + the
-# 1040-byte rule) as the kernel prints sendto's return, and every field change that must end install.
-P90_LENGTHS = (60, 1056)
+# Task 23 (S2-R107 D5; M09): the install groups' request lengths (the nlmsghdr plus the AUDIT_SET status, or plus the
+# fixed rule; Task 23b derives them) as the kernel prints sendto's return, and every field change that must end install.
+P90_LENGTHS = (SET_REQUEST_BYTES, RULE_REQUEST_BYTES)
 
 
 def p90_mutations(index, fd):
@@ -903,8 +912,8 @@ def p90_records(index, pid, *, execve, **change):
     changes = (change, {}) if index == 0 else ({}, change)
     extra = [stale_execve(INSTALL_SET_SERIAL)] if execve else []
     return (install_group(INSTALL_SET_SERIAL, install_set_bodies(pid), extra=extra,
-                          **{'pid': pid, 'exit_code': 60, **changes[0]})
-            + install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, **{'pid': pid, 'exit_code': 1056, **changes[1]}))
+                          **{'pid': pid, 'exit_code': SET_REQUEST_BYTES, **changes[0]})
+            + install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, **{'pid': pid, 'exit_code': RULE_REQUEST_BYTES, **changes[1]}))
 
 
 def p90_native_records(index, **change):
@@ -2209,15 +2218,15 @@ class TopologyTests(unittest.TestCase):
         # count, one SYSCALL naming sendto with pid = the receiver and success=yes,
         # one PROCTITLE, nothing else. P63: either group may come first.
         pid, bodies = 4242, install_set_bodies(4242)
-        set_rows = install_group(INSTALL_SET_SERIAL, bodies, exit_code=60)
-        rule_rows = install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, exit_code=1056)
+        set_rows = install_group(INSTALL_SET_SERIAL, bodies, exit_code=SET_REQUEST_BYTES)
+        rule_rows = install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, exit_code=RULE_REQUEST_BYTES)
         accepted = {
             'in kernel order': set_rows + rule_rows,
             'ADD_RULE group first': rule_rows + set_rows,
             'records interleaved across serials': (set_rows[:5] + rule_rows[:1] + set_rows[5:6] + rule_rows[1:2]
                                                    + set_rows[6:] + rule_rows[2:]),
-            'ADD_RULE on the lower serial': (install_group(INSTALL_RULE_SERIAL, bodies, exit_code=60)
-                                             + install_group(INSTALL_SET_SERIAL, INSTALL_RULE_BODIES, exit_code=1056)),
+            'ADD_RULE on the lower serial': (install_group(INSTALL_RULE_SERIAL, bodies, exit_code=SET_REQUEST_BYTES)
+                                             + install_group(INSTALL_SET_SERIAL, INSTALL_RULE_BODIES, exit_code=RULE_REQUEST_BYTES)),
         }
         for name, groups in accepted.items():
             try:
@@ -2233,15 +2242,15 @@ class TopologyTests(unittest.TestCase):
             'wrong first SET body': install_group(INSTALL_SET_SERIAL, (bodies[0].replace('old=1', 'old=0'),) + bodies[1:]) + rule_rows,
             'wrong later SET body': install_group(INSTALL_SET_SERIAL, bodies[:1] + (bodies[1].replace('old=1', 'old=0'),) + bodies[2:]) + rule_rows,
             'wrong pid in the audit_pid body': install_group(INSTALL_SET_SERIAL, install_set_bodies(4243)) + rule_rows,
-            'wrong ADD_RULE body': set_rows + install_group(INSTALL_RULE_SERIAL, (INSTALL_RULE_BODIES[0].replace('list=4', 'list=5'),), exit_code=1056),
+            'wrong ADD_RULE body': set_rows + install_group(INSTALL_RULE_SERIAL, (INSTALL_RULE_BODIES[0].replace('list=4', 'list=5'),), exit_code=RULE_REQUEST_BYTES),
             'SET bodies out of order': install_group(INSTALL_SET_SERIAL, (bodies[1], bodies[0]) + bodies[2:]) + rule_rows,
             'extra 1305 in the SET group': install_group(INSTALL_SET_SERIAL, bodies + bodies[4:]) + rule_rows,
-            'extra 1305 in the ADD_RULE group': set_rows + install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES * 2, exit_code=1056),
+            'extra 1305 in the ADD_RULE group': set_rows + install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES * 2, exit_code=RULE_REQUEST_BYTES),
             'missing 1305': install_group(INSTALL_SET_SERIAL, bodies[:4]) + rule_rows,
             'foreign SYSCALL pid': install_group(INSTALL_SET_SERIAL, bodies, pid=4243) + rule_rows,
             'SYSCALL pid of a role': install_group(INSTALL_SET_SERIAL, bodies, pid=501) + rule_rows,
             'sendmsg, not sendto': install_group(INSTALL_SET_SERIAL, bodies, syscall=211) + rule_rows,
-            'write, not sendto': set_rows + install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, syscall=64, exit_code=1056),
+            'write, not sendto': set_rows + install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, syscall=64, exit_code=RULE_REQUEST_BYTES),
             'failed send': install_group(INSTALL_SET_SERIAL, bodies, success='no', exit_code=-13) + rule_rows,
             'missing PROCTITLE': install_group(INSTALL_SET_SERIAL, bodies, proctitle=False) + rule_rows,
             'extra CWD record': install_group(INSTALL_SET_SERIAL, bodies, extra=[audit_nlmsg(1307, b'audit(1.000:600): cwd="/"')]) + rule_rows,
@@ -2285,8 +2294,8 @@ class TopologyTests(unittest.TestCase):
         # boot record) were consumed. A group may complete after install returns,
         # inside the drain; a group still missing or open at the 1000 ms bound is
         # terminal EVENT_INSTALL_INCOMPLETE.
-        set_rows = install_group(INSTALL_SET_SERIAL, install_set_bodies(4242), exit_code=60)
-        rule_rows = install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, exit_code=1056)
+        set_rows = install_group(INSTALL_SET_SERIAL, install_set_bodies(4242), exit_code=SET_REQUEST_BYTES)
+        rule_rows = install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, exit_code=RULE_REQUEST_BYTES)
         for name, during, after in (('ADD_RULE group after install', set_rows, rule_rows),
                                     ('both groups after install', [], set_rows + rule_rows),
                                     ('ADD_RULE EOE after install', set_rows + rule_rows[:-1], rule_rows[-1:])):
@@ -2324,8 +2333,8 @@ class TopologyTests(unittest.TestCase):
         # :885-893), so the boot record is only ever the first record: accepted before
         # the groups (during install or in the drain), terminal between or after them.
         boot = audit_kernel_record(1)
-        set_rows = install_group(INSTALL_SET_SERIAL, install_set_bodies(4242), exit_code=60)
-        rule_rows = install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, exit_code=1056)
+        set_rows = install_group(INSTALL_SET_SERIAL, install_set_bodies(4242), exit_code=SET_REQUEST_BYTES)
+        rule_rows = install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, exit_code=RULE_REQUEST_BYTES)
         try:
             owner, native, _ = self.install_events(InstallRecords(groups=[boot] + set_rows + rule_rows))
         except topology.TopologyError as error:
@@ -4257,7 +4266,7 @@ class NativeEventOwnerTests(unittest.TestCase):
     # --- Task 23 (S2-R107 D5; M09, P90, C10-28): the install groups' SYSCALL and PROCTITLE fields ---------------
     def test_p90_install_group_fields_exact(self):
         # Each install group's SYSCALL is the owner's own sendto(2): a0 its audit descriptor, a2 = exit = the length
-        # of the request it sent (60 AUDIT_SET, 1056 AUDIT_ADD_RULE), a3 the flags it passed (0), items 0, no per=,
+        # of the request it sent (P90_LENGTHS: AUDIT_SET, AUDIT_ADD_RULE), a3 the flags it passed, items 0, no per=,
         # success yes; its PROCTITLE is the owner's own command line. a1 is never compared. Any other value in either
         # group is AUDIT_CONFIG_CHANGED, natively here.
         self.assertIsNone(native_install_code())
@@ -4276,16 +4285,26 @@ class NativeEventOwnerTests(unittest.TestCase):
         self.assertEqual(EventNative().open_audit().fileno(), OFFLINE_AUDIT_FD)
 
     def test_p90_install_lengths_are_the_bytes_the_owner_sent(self):
-        # 60 and 1056 are derived, never literals in topology.py: the port's sendto of each setup request, on the
-        # owner's audit descriptor with flags 0, is exactly the nlmsghdr plus the AUDIT_SET status (the reviewed
-        # reference's audit_status layout) and plus the fixed rule (audit_rule_data with its 1024 bytes of strings).
+        # Both lengths are derived, never literals in topology.py: the port's sendto of each setup request, on the
+        # owner's audit descriptor with no flags, is exactly the nlmsghdr plus the AUDIT_SET status and plus the fixed
+        # rule. Task 23b (S2-R111 m4): bound here, independently of topology.py, to the kernel's layouts: struct
+        # nlmsghdr (u32 len, u16 type, u16 flags, u32 seq, u32 pid; audit_nlmsg's '<IHHII'), struct audit_status
+        # (eleven u32 words; the reviewed reference's audit_status layout) and struct audit_rule_data as
+        # coverage_audit_rule builds it from the reviewed coverage v2 (include/uapi/linux/audit.h:510-520).
+        header = struct.calcsize('<IHHII')
+        lengths = (header + struct.calcsize('<11I'), header + len(coverage_audit_rule()))
+        # The fixtures' derived values first, before any fixture uses them to build an install group.
+        self.assertEqual((SET_REQUEST_BYTES, RULE_REQUEST_BYTES), lengths)
+        self.assertEqual(P90_LENGTHS, lengths)
         owner, kernel = native_owner()
         sends = [call for call in kernel.calls if call.name == 'sendto' and call.fd == NATIVE_AUDIT_FD]
         setup = [sent for sent in kernel.sent if sent.flags & event_port_fixture.cov('NLM_F_ACK')]
         self.assertEqual([(sent.type, sent.length) for sent in setup],
-                         [(event_port_fixture.cov('AUDIT_SET'), 60), (event_port_fixture.cov('AUDIT_ADD_RULE'), 1056)])
-        self.assertEqual([(call.length, call.flags) for call in sends[:2]], [(60, 0), (1056, 0)])
-        self.assertEqual(owner._install_request_bytes, {0: 60, 1: 1056})
+                         [(event_port_fixture.cov('AUDIT_SET'), lengths[0]),
+                          (event_port_fixture.cov('AUDIT_ADD_RULE'), lengths[1])])
+        self.assertEqual([(call.length, call.flags) for call in sends[:2]],
+                         [(lengths[0], topology._EVENT_PORT._NO_FLAGS), (lengths[1], topology._EVENT_PORT._NO_FLAGS)])
+        self.assertEqual(owner._install_request_bytes, {0: lengths[0], 1: lengths[1]})
 
     def test_p90_proctitle_model_of_the_bootstrap_argv(self):
         # The owner's expected PROCTITLE for the shipped bootstrap argv (guest/init.py _BOOTSTRAP_ARGV, exec'd as is):
@@ -5659,21 +5678,21 @@ def boot5_install_stream(argv):
     """The install stream of the boot-5 diagnosis (task-21-boot5-event-diagnosis.md), rebuilt from test values and the
     shipped argv ARGV, never from boot bytes: the held AUDIT_KERNEL record and the alternate-entry kill pair, then the
     PID 1 receiver's AUDIT_SET group (five CONFIG_CHANGE bodies; the sendto SYSCALL with a0 the native double's audit
-    descriptor NATIVE_AUDIT_FD (Task 23, S2-R107 D5; a test value, never a boot's), the 60-byte request (a2 3c), exit 60;
+    descriptor NATIVE_AUDIT_FD (Task 23, S2-R107 D5; a test value, never a boot's), a2 and exit the request's length (Task 23b);
     the stale AUDIT_EXECVE; a PROCTITLE of ARGV joined by NULs; EOE) and its clean AUDIT_ADD_RULE group."""
     def syscall(serial, length):
         return audit_nlmsg(1300, ('audit(1.000:%d): arch=c00000b7 syscall=206 success=yes exit=%d a0=%x a1=ffffd8a0 '
-                                  'a2=%x a3=0 items=0 ppid=0 pid=%d' % (serial, length, NATIVE_AUDIT_FD, length,
-                                                                        RECEIVER_PID))
+                                  'a2=%x a3=%s items=0 ppid=0 pid=%d' % (serial, length, NATIVE_AUDIT_FD, length,
+                                                                           A3_NO_FLAGS, RECEIVER_PID))
                            .encode('ascii'))
     def proctitle(serial):
         return audit_nlmsg(1327, ('audit(1.000:%d): proctitle=%s' % (
             serial, '\0'.join(argv).encode('ascii').hex().upper())).encode('ascii'))
     held = [audit_kernel_record(1)] + kill_pair(812)
     groups = ([audit_config_change(INSTALL_SET_SERIAL, body) for body in install_set_bodies(RECEIVER_PID)]
-              + [syscall(INSTALL_SET_SERIAL, 60), stale_execve(INSTALL_SET_SERIAL, argv[:3]),
+              + [syscall(INSTALL_SET_SERIAL, SET_REQUEST_BYTES), stale_execve(INSTALL_SET_SERIAL, argv[:3]),
                  proctitle(INSTALL_SET_SERIAL), audit_eoe(INSTALL_SET_SERIAL)]
-              + [audit_config_change(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES[0]), syscall(INSTALL_RULE_SERIAL, 1056),
+              + [audit_config_change(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES[0]), syscall(INSTALL_RULE_SERIAL, RULE_REQUEST_BYTES),
                  proctitle(INSTALL_RULE_SERIAL), audit_eoe(INSTALL_RULE_SERIAL)])
     return held, groups
 
@@ -5731,11 +5750,11 @@ class InstallExecveTests(unittest.TestCase):
     # --- refusals ---------------------------------------------------------------------------------------------------
     # Task 23 (S2-R107 D5): each group's PROCTITLE is ARGV's, the owner's own command line under native_code's patch.
     def set_group(self, *, extra=(), argv=TEST_ARGV):
-        return install_group(INSTALL_SET_SERIAL, install_set_bodies(RECEIVER_PID), pid=RECEIVER_PID, exit_code=60,
+        return install_group(INSTALL_SET_SERIAL, install_set_bodies(RECEIVER_PID), pid=RECEIVER_PID, exit_code=SET_REQUEST_BYTES,
                              extra=list(extra), argv=argv)
 
     def rule_group(self, *, extra=(), argv=TEST_ARGV):
-        return install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, pid=RECEIVER_PID, exit_code=1056,
+        return install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, pid=RECEIVER_PID, exit_code=RULE_REQUEST_BYTES,
                              extra=list(extra), argv=argv)
 
     def test_each_other_execve_shape_stays_audit_config_changed(self):
@@ -5809,22 +5828,22 @@ class InstallExecveTests(unittest.TestCase):
 
     # --- offline: optional, and the same shape when present ------------------------------------------------------
     def test_offline_the_record_is_optional_but_exact_when_present(self):
-        set_rows = install_group(INSTALL_SET_SERIAL, install_set_bodies(4242), exit_code=60, argv=TEST_ARGV)
-        rule_rows = install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, exit_code=1056, argv=TEST_ARGV)
+        set_rows = install_group(INSTALL_SET_SERIAL, install_set_bodies(4242), exit_code=SET_REQUEST_BYTES, argv=TEST_ARGV)
+        rule_rows = install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, exit_code=RULE_REQUEST_BYTES, argv=TEST_ARGV)
         good = stale_execve(INSTALL_SET_SERIAL, TEST_ARGV[:3])
         for name, groups in (('absent', set_rows + rule_rows),
-                             ('present', install_group(INSTALL_SET_SERIAL, install_set_bodies(4242), exit_code=60,
+                             ('present', install_group(INSTALL_SET_SERIAL, install_set_bodies(4242), exit_code=SET_REQUEST_BYTES,
                                                        extra=[good], argv=TEST_ARGV) + rule_rows)):
             with self.subTest(case=name):
                 self.assertEqual(self.offline_code(groups), None)
                 self.assertEqual(self.install_events(groups).barrier().generation, 1)
         for name, groups in (
                 ('in the AUDIT_ADD_RULE group', set_rows + install_group(
-                    INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, exit_code=1056,
+                    INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, exit_code=RULE_REQUEST_BYTES,
                     extra=[stale_execve(INSTALL_RULE_SERIAL, TEST_ARGV[:3])])),
-                ('two', install_group(INSTALL_SET_SERIAL, install_set_bodies(4242), exit_code=60,
+                ('two', install_group(INSTALL_SET_SERIAL, install_set_bodies(4242), exit_code=SET_REQUEST_BYTES,
                                       extra=[good, good]) + rule_rows),
-                ('argv mismatch', install_group(INSTALL_SET_SERIAL, install_set_bodies(4242), exit_code=60,
+                ('argv mismatch', install_group(INSTALL_SET_SERIAL, install_set_bodies(4242), exit_code=SET_REQUEST_BYTES,
                                                 extra=[stale_execve(INSTALL_SET_SERIAL, ['/bin/sh', '-I', '-B'])])
                  + rule_rows),
                 ('before the claim', [good] + set_rows + rule_rows)):
