@@ -252,10 +252,14 @@ def canned_events(**changes):
         'pairSamePid': [True], 'installMs': 12, 'drainCloseMs': 15,
         'installGroups': [{'install': 0, 'configs': 5, 'a0': '3', 'a1': 'ffffd8a0', 'a2': '3c', 'a3': '0',
                            'items': 0, 'per': None, 'success': 'yes', 'exit': 60, 'parse': None,
-                           'proctitleBytes': 9, 'proctitleHex': True},
+                           'proctitleBytes': 9, 'proctitleHex': True, 'closed': True,
+                           'kinds': [1300, 1305, 1309, 1320, 1327], 'counts': [1, 5, 1, 1, 1], 'execveArgc': 3,
+                           'execveFields': ['argc', 'a0', 'a1', 'a2'], 'argvMatch': True},
                           {'install': 1, 'configs': 1, 'a0': '3', 'a1': 'ffffd8a0', 'a2': '420', 'a3': '0',
                            'items': 0, 'per': None, 'success': 'yes', 'exit': 1056, 'parse': None,
-                           'proctitleBytes': 9, 'proctitleHex': True}],
+                           'proctitleBytes': 9, 'proctitleHex': True, 'closed': True,
+                           'kinds': [1300, 1305, 1320, 1327], 'counts': [1, 1, 1, 1], 'execveArgc': None,
+                           'execveFields': None, 'argvMatch': None}],
         'markers': [{'marker': 1, 'during': 'INSTALL', 'barrier': None, 'ms': 2},
                     {'marker': 2, 'during': 'BARRIER', 'barrier': 1, 'ms': 3},
                     {'marker': 7, 'during': 'FINAL', 'barrier': None, 'ms': 4}],
@@ -263,7 +267,7 @@ def canned_events(**changes):
         'health': [['INSTALL', None], ['BARRIER', 30], ['CADENCE', 50], ['CADENCE', 51], ['FINAL', 20]],
         'lockHolds': [['_cadence_tick', 40, 1, 6], ['barrier', 3, 9, 20], ['stop_owned', 1, 12, 12]],
         'killedInSyscall': [{'syscall': 221, 'per': None, 'items': 2, 'admitted': True, 'refusal': None}],
-        'latched': 'STOPPED'}
+        'latched': 'STOPPED', 'latchedAt': None}
     record.update(changes)
     return record
 

@@ -5,6 +5,7 @@ import inspect
 import json
 import os
 import pathlib
+import re
 import struct
 import sys
 import tempfile
@@ -786,6 +787,41 @@ event_port_fixture = (sys.modules.get('event_port_test')
                       or load('task4_event_port_fixture', 'tests/unit/event_port_test.py'))
 # Scan X27: natively the bootstrap is PID 1, the registered audit receiver.
 RECEIVER_PID = 1
+
+
+# --- Task 22f (ruling S2-R102; contract S4b): PID 1's stale AUDIT_EXECVE ---------
+def audit_execve_value(value):
+    """One short argument's value as audit_log_execve_info writes it (kernel/auditsc.c:1240-1276): UPPERCASE hex
+    (audit_log_n_hex, kernel/audit.c:2028-2055) when audit_string_contains_control finds a byte that is '"', below
+    0x21 or above 0x7e (:2094-2102), else in double quotes (audit_log_n_string, :2061-2086). The test's own
+    transcription, never topology.py's pattern."""
+    data = os.fsencode(value)
+    if any(byte == 0x22 or byte < 0x21 or byte > 0x7e for byte in data):
+        return data.hex().upper()
+    return '"%s"' % data.decode('ascii')
+
+
+def stale_execve(serial=INSTALL_SET_SERIAL, argv=None, *, argc=3, tail=''):
+    """The AUDIT_EXECVE (1309) the kernel writes in a PID 1 receiver's AUDIT_SET group (S2-R102): show_special's
+    audit_log_execve_info (kernel/auditsc.c:1472-1473, :1125-1294), "argc=%d" (:1162) with the init exec's argc 3
+    (fs/binfmt_script.c:106-123: the interpreter, the shebang's one argument, the script), then a0..a2 read at log
+    time from the current image's argument area (:1140): the owner's own argv, here this process's sys.orig_argv[:3]
+    (constructed when the test runs, never committed)."""
+    argv = sys.orig_argv[:3] if argv is None else argv
+    text = 'audit(1.000:%d): argc=%d' % (serial, argc)
+    text += ''.join(' a%d=%s' % (index, audit_execve_value(value)) for index, value in enumerate(argv))
+    return audit_nlmsg(1309, (text + tail).encode('ascii'))
+
+
+def native_install_records(pid=RECEIVER_PID, *, argv=None):
+    """Both install groups as Linux 6.8 delivers them to a PID 1 receiver: the AUDIT_SET group holds the stale
+    AUDIT_EXECVE between its SYSCALL and its PROCTITLE (S2-R102); the AUDIT_ADD_RULE group is clean (the full reset
+    after the AUDIT_SET's exit cleared the type)."""
+    return (install_group(INSTALL_SET_SERIAL, install_set_bodies(pid), pid=pid, exit_code=60,
+                          extra=[stale_execve(INSTALL_SET_SERIAL, argv)])
+            + install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, pid=pid, exit_code=1056))
+
+
 # The alternate-entry sample's killSyscall in these vectors: a test literal, never a
 # topology.py value. It is deliberately not the shipped one: Task 10's
 # appliance/helper-samples.json ships 1073742022 (the alternate-entry bit with
@@ -873,7 +909,7 @@ class NativeKernel(event_port_fixture.Recorder):
         self.os = NativeOS(self)
         self.ms = 1000
         held = [audit_kernel_record(1)] + kill_pair(812) if held is None else list(held)
-        groups = list(kernel_install_records(RECEIVER_PID) if groups is None else groups)
+        groups = list(native_install_records() if groups is None else groups)
         self.scripts = {'SET': ['REPLY'] + held, 'RULE': ['REPLY'] + groups}
         self.scripts.update(scripts or {})
         self.lost, self.order, self.sent_markers, self.sequences = lost, [], [], []
@@ -4027,7 +4063,7 @@ class NativeEventOwnerTests(unittest.TestCase):
             with self.subTest(case=name):
                 self.assertEqual(native_install_code(held=held), 'ROLE_ABNORMAL_END')
         # Otherwise valid install-group records between the two halves are still not adjacent.
-        groups = list(kernel_install_records(RECEIVER_PID)) + [abend_record(701, pid=812)]
+        groups = list(native_install_records()) + [abend_record(701, pid=812)]
         with self.subTest(case='install groups between'):
             self.assertEqual(native_install_code(held=[audit_kernel_record(1), seccomp_record(700, pid=812)],
                                                  groups=groups), 'ROLE_ABNORMAL_END')
@@ -4092,7 +4128,7 @@ class NativeEventOwnerTests(unittest.TestCase):
             native_owner(kernel)
         self.assertEqual(kernel.sent_markers, [1])
         # Marker 1 closes the drain: an install group still missing at it is EVENT_INSTALL_INCOMPLETE.
-        groups = list(kernel_install_records(RECEIVER_PID))
+        groups = list(native_install_records())
         kernel = NativeKernel(scripts={'RULE': ['REPLY'] + groups[:6]})
         kernel.marker_mode[1] = lambda k, sent, number, nonce: [
             marker_record(k.next_serial(), number, nonce)] + groups[6:]
@@ -4100,7 +4136,7 @@ class NativeEventOwnerTests(unittest.TestCase):
             native_owner(kernel)
 
     def test_held_and_install_records_interleaved_with_replies_consumed(self):  # C10-25
-        groups = list(kernel_install_records(RECEIVER_PID))
+        groups = list(native_install_records())
         boot, (seccomp, abend) = audit_kernel_record(1), kill_pair(812)
         kernel = NativeKernel(scripts={'SET': [boot, 'REPLY', seccomp], 'RULE': [abend, 'REPLY'] + groups[:3],
                                        'GET': groups[3:] + ['REPLY']})
@@ -5342,6 +5378,265 @@ class ProxyStopFactsTests(unittest.TestCase):
         for seal in (None, object(), 'seal', confinement.MeasureSeal):
             with self.subTest(seal=seal), self.assertRaisesRegex(topology.TopologyError, '^MEASURE_DENIED$'):
                 authority.observe_stop(seal)
+
+
+# --- Task 22f (ruling S2-R102; contract S4b): the AUDIT_SET group's one AUDIT_EXECVE ---------------------------------
+INIT_FILE = ROOT / 'guest/init.py'
+SWIFT_VM_CONFIGURATION = ROOT / 'host/Sources/AcceptanceCore/VMConfiguration.swift'
+# include/uapi/linux/binfmts.h:19 BINPRM_BUF_SIZE: load_script sees only this much of the script (fs/binfmt_script.c:58).
+BINPRM_BUF_SIZE = 256
+# A test value for the owner's argv: printable, so every argument is quoted.
+TEST_ARGV = ['/opt/acceptance/runtime/python/bin/python3', '-I', '-B', '/opt/acceptance/guest/confinement.py',
+             'bootstrap']
+
+
+def load_script_argv(head, argv):
+    """The test's transcription of load_script (fs/binfmt_script.c:34-123) for a script whose first BINPRM_BUF_SIZE
+    bytes are HEAD, exec'd with ARGV: the argv the interpreter gets, or None (-ENOEXEC, or a line that does not end
+    inside the buffer: the truncated-line branch :60-70 is not transcribed, so it is refused here, :58-59). Trailing
+    spaces and tabs are trimmed (:72-73); the interpreter name runs to the first space, tab or NUL (:76-83, :26-32); everything after the spaces
+    that follow it, to the line's end, is the one optional argument (:84-86). remove_arg_zero drops argv[0] (:106),
+    then the interpreter, the optional argument and the script's filename lead the new argv (:109-123, stored in
+    reverse)."""
+    buf = head[:BINPRM_BUF_SIZE]
+    if buf[:2] != b'#!' or b'\n' not in buf:
+        return None
+    end = buf.index(b'\n')
+    while buf[end - 1:end] in (b' ', b'\t'):
+        end -= 1
+    start = 2
+    while start < end and buf[start:start + 1] in (b' ', b'\t'):
+        start += 1
+    if start == end:
+        return None
+    sep = start
+    while sep < end and buf[sep:sep + 1] not in (b' ', b'\t', b'\0'):
+        sep += 1
+    interpreter, argument = buf[start:sep].decode('ascii'), None
+    if sep < end and buf[sep:sep + 1] != b'\0':
+        first = sep
+        while buf[first:first + 1] in (b' ', b'\t'):
+            first += 1
+        argument = buf[first:end].split(b'\0')[0].decode('ascii')
+    return [interpreter] + ([] if argument is None else [argument]) + [argv[0]] + list(argv[1:])
+
+
+def boot_argv_init(line):
+    """init/main.c: the kernel's argv_init for INIT (= the init= value) under boot LINE: argv_init[0] is the init
+    filename (run_init_process, :1345-1357); init= clears every earlier argument (init_setup, :578-590); after it, a
+    bare word (no '=') that no __setup consumes joins argv_init (unknown_bootoption, :561-572) and anything after "--"
+    does too (set_init_arg, :503-521). This transcription refuses (None) any bare word or "--" after init=, so it
+    never has to decide which bare words a __setup consumes."""
+    words = line.split()
+    inits = [index for index, word in enumerate(words) if word.startswith('init=')]
+    if len(inits) != 1:
+        return None
+    after = words[inits[0] + 1:]
+    if any('=' not in word for word in after):
+        return None
+    return [words[inits[0]][len('init='):]]
+
+
+def boot5_install_stream(argv):
+    """The install stream of the boot-5 diagnosis (task-21-boot5-event-diagnosis.md), rebuilt from test values and the
+    shipped argv ARGV, never from boot bytes: the held AUDIT_KERNEL record and the alternate-entry kill pair, then the
+    PID 1 receiver's AUDIT_SET group (five CONFIG_CHANGE bodies; the sendto SYSCALL with a0 5, the 60-byte request
+    (a2 3c), exit 60; the stale AUDIT_EXECVE; a PROCTITLE of ARGV joined by NULs; EOE) and its clean AUDIT_ADD_RULE
+    group."""
+    def syscall(serial, length):
+        return audit_nlmsg(1300, ('audit(1.000:%d): arch=c00000b7 syscall=206 success=yes exit=%d a0=5 a1=ffffd8a0 '
+                                  'a2=%x a3=0 items=0 ppid=0 pid=%d' % (serial, length, length, RECEIVER_PID))
+                           .encode('ascii'))
+    def proctitle(serial):
+        return audit_nlmsg(1327, ('audit(1.000:%d): proctitle=%s' % (
+            serial, '\0'.join(argv).encode('ascii').hex().upper())).encode('ascii'))
+    held = [audit_kernel_record(1)] + kill_pair(812)
+    groups = ([audit_config_change(INSTALL_SET_SERIAL, body) for body in install_set_bodies(RECEIVER_PID)]
+              + [syscall(INSTALL_SET_SERIAL, 60), stale_execve(INSTALL_SET_SERIAL, argv[:3]),
+                 proctitle(INSTALL_SET_SERIAL), audit_eoe(INSTALL_SET_SERIAL)]
+              + [audit_config_change(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES[0]), syscall(INSTALL_RULE_SERIAL, 1056),
+                 proctitle(INSTALL_RULE_SERIAL), audit_eoe(INSTALL_RULE_SERIAL)])
+    return held, groups
+
+
+class InstallExecveTests(unittest.TestCase):
+    """Task 22f (ruling S2-R102; contract S4b): natively the event owner is PID 1, and the exit of its AUDIT_SET writes
+    one stale AUDIT_EXECVE between that group's SYSCALL and PROCTITLE. Exactly that record is admitted, required on the
+    native path; anything else in an install group stays AUDIT_CONFIG_CHANGED. Records are literal test values."""
+
+    def native_code(self, groups, *, argv=TEST_ARGV, held=None):
+        with mock.patch.object(topology.sys, 'orig_argv', list(argv)):
+            return native_install_code(groups=groups, **({} if held is None else {'held': held}))
+
+    def install_events(self, groups, *, argv=TEST_ARGV):
+        native = InstallRecords(groups=groups)
+        budget = topology.CleanupBudget(clock=Clock((100, 10), (100, 10), (100, 10)))
+        with mock.patch.object(topology.sys, 'orig_argv', list(argv)):
+            return topology.LinuxBootstrapEventSource.install(
+                event_binding(), topology.qualify_offline_event_native(native), budget, expected_kills=())
+
+    def shipped_argv(self):
+        init = load('task22f_init', 'guest/init.py')
+        return list(init._BOOTSTRAP_ARGV)
+
+    # --- the boot-5 stream ------------------------------------------------------------------------------------------
+    def test_boot5_install_stream_installs(self):
+        """The diagnosed boot-5 stream (its AUDIT_SET group holds the stale AUDIT_EXECVE) installs, with the owner's
+        argv the shipped bootstrap argv (guest/init.py _BOOTSTRAP_ARGV, exec'd as is). Before Task 22f it latched
+        AUDIT_CONFIG_CHANGED at the group's close (8 records against configs + 2)."""
+        argv = self.shipped_argv()
+        held, groups = boot5_install_stream(argv)
+        self.assertEqual(self.native_code(groups, argv=argv, held=held), None)
+        with mock.patch.object(topology.sys, 'orig_argv', argv):
+            owner, kernel = native_owner(NativeKernel(held=held, groups=groups))
+        self.assertTrue(owner._installed)
+        self.assertEqual(owner.barrier().generation, 1)
+        self.assertEqual(len(groups), 13)   # 5 + SYSCALL + EXECVE + PROCTITLE + EOE, then 1 + 3
+
+    def test_native_install_with_the_stale_record_from_this_process(self):
+        """The default native fixture: the record is built from this process's own sys.orig_argv, as the owner reads
+        it; the owner installs and publishes."""
+        owner, _ = native_owner()
+        self.assertTrue(owner._installed)
+        self.assertEqual(owner.barrier().generation, 1)
+
+    # --- refusals ---------------------------------------------------------------------------------------------------
+    def set_group(self, *, extra=()):
+        return install_group(INSTALL_SET_SERIAL, install_set_bodies(RECEIVER_PID), pid=RECEIVER_PID, exit_code=60,
+                             extra=list(extra))
+
+    def rule_group(self, *, extra=()):
+        return install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, pid=RECEIVER_PID, exit_code=1056,
+                             extra=list(extra))
+
+    def test_each_other_execve_shape_stays_audit_config_changed(self):
+        good = stale_execve(INSTALL_SET_SERIAL, TEST_ARGV[:3])
+        set_rows = self.set_group(extra=[good])
+        self.assertEqual(self.native_code(set_rows + self.rule_group()), None)   # the control
+        def body(text):
+            return audit_nlmsg(1309, ('audit(1.000:%d): %s' % (INSTALL_SET_SERIAL, text)).encode('ascii'))
+        quoted = ['"%s"' % value for value in TEST_ARGV[:3]]
+        cases = {
+            'absent on the native path (required)': self.set_group() + self.rule_group(),
+            'in the AUDIT_ADD_RULE group instead': (
+                self.set_group() + self.rule_group(extra=[stale_execve(INSTALL_RULE_SERIAL, TEST_ARGV[:3])])),
+            'in the AUDIT_ADD_RULE group too': (
+                set_rows + self.rule_group(extra=[stale_execve(INSTALL_RULE_SERIAL, TEST_ARGV[:3])])),
+            'two in the AUDIT_SET group': self.set_group(extra=[good, good]) + self.rule_group(),
+            'before the SYSCALL': set_rows[:5] + [good] + set_rows[5:6] + set_rows[7:] + self.rule_group(),
+            'after the PROCTITLE': set_rows[:6] + set_rows[7:8] + [good] + set_rows[8:] + self.rule_group(),
+            'before the group claim': [good] + set_rows[:6] + set_rows[7:] + self.rule_group(),
+            'fields out of order': self.set_group(extra=[body('argc=3 a0=%s a2=%s a1=%s' % (
+                quoted[0], quoted[2], quoted[1]))]) + self.rule_group(),
+            'a renamed field': self.set_group(extra=[body('argc=3 a0=%s a1=%s b2=%s' % tuple(quoted))]) + self.rule_group(),
+            'a missing field': self.set_group(extra=[body('argc=3 a0=%s a1=%s' % tuple(quoted[:2]))]) + self.rule_group(),
+            'an extra field': self.set_group(extra=[stale_execve(INSTALL_SET_SERIAL, TEST_ARGV[:3], tail=' key=(null)')])
+                              + self.rule_group(),
+            'a fourth argument': self.set_group(extra=[stale_execve(INSTALL_SET_SERIAL, TEST_ARGV[:4], argc=4)])
+                                 + self.rule_group(),
+            'argc 2': self.set_group(extra=[stale_execve(INSTALL_SET_SERIAL, TEST_ARGV[:3], argc=2)]) + self.rule_group(),
+            'argc 4': self.set_group(extra=[stale_execve(INSTALL_SET_SERIAL, TEST_ARGV[:3], argc=4)]) + self.rule_group(),
+            'a0 differs': self.set_group(extra=[stale_execve(INSTALL_SET_SERIAL, ['/usr/bin/python3', '-I', '-B'])])
+                          + self.rule_group(),
+            'a2 differs': self.set_group(extra=[stale_execve(INSTALL_SET_SERIAL, TEST_ARGV[:2] + ['-S'])])
+                          + self.rule_group(),
+            'a value hex-encoded that the kernel quotes': self.set_group(extra=[body('argc=3 a0=%s a1=%s a2=%s' % (
+                TEST_ARGV[0].encode('ascii').hex().upper(), quoted[1], quoted[2]))]) + self.rule_group(),
+            'the long form': self.set_group(extra=[body('argc=3 a0_len=%d a0[0]=%s a1=%s a2=%s' % (
+                len(TEST_ARGV[0]), quoted[0], quoted[1], quoted[2]))]) + self.rule_group(),
+            'another extra kind beside it': self.set_group(extra=[good, audit_nlmsg(1307, (
+                'audit(1.000:%d): cwd="/"' % INSTALL_SET_SERIAL).encode('ascii'))]) + self.rule_group(),
+        }
+        for name, groups in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(self.native_code(groups), 'AUDIT_CONFIG_CHANGED')
+        # A repeated field name is malformed before the install check: the source latches terminal (pre-existing).
+        self.assertEqual(self.native_code(self.set_group(extra=[body('argc=3 a0=%s a1=%s a1=%s' % (
+            quoted[0], quoted[1], quoted[1]))]) + self.rule_group()), 'EVENT_SOURCE_TERMINAL')
+
+    def test_an_owner_argv_that_cannot_be_modelled_refuses_natively(self):
+        """With fewer than three argv strings the owner has no expected text, so no AUDIT_EXECVE is admitted and the
+        native install (where it is required) refuses."""
+        groups = self.set_group(extra=[stale_execve(INSTALL_SET_SERIAL, ['/x', '-I'], argc=3)]) + self.rule_group()
+        self.assertEqual(self.native_code(groups, argv=['/x', '-I']), 'AUDIT_CONFIG_CHANGED')
+        self.assertEqual(self.native_code(self.set_group() + self.rule_group(), argv=['/x', '-I']),
+                         'AUDIT_CONFIG_CHANGED')
+
+    def test_hex_encoded_arguments_compare_in_the_kernels_encoding(self):
+        """An argument holding a space, a quote, a control byte or a byte above 0x7e is UPPERCASE hex: the owner
+        admits the record only in that encoding."""
+        argv = ['/opt/a b/python3', '-I"', '-\tBé']
+        groups = self.set_group(extra=[stale_execve(INSTALL_SET_SERIAL, argv)]) + self.rule_group()
+        self.assertEqual(self.native_code(groups, argv=argv), None)
+        quoted = audit_nlmsg(1309, ('audit(1.000:%d): argc=3 a0="%s" a1="%s" a2="%s"' % (
+            INSTALL_SET_SERIAL, argv[0], argv[1], '-B')).encode('ascii'))
+        self.assertEqual(self.native_code(self.set_group(extra=[quoted]) + self.rule_group(), argv=argv),
+                         'AUDIT_CONFIG_CHANGED')
+
+    # --- offline: optional, and the same shape when present ------------------------------------------------------
+    def test_offline_the_record_is_optional_but_exact_when_present(self):
+        set_rows = install_group(INSTALL_SET_SERIAL, install_set_bodies(4242), exit_code=60)
+        rule_rows = install_group(INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, exit_code=1056)
+        good = stale_execve(INSTALL_SET_SERIAL, TEST_ARGV[:3])
+        for name, groups in (('absent', set_rows + rule_rows),
+                             ('present', install_group(INSTALL_SET_SERIAL, install_set_bodies(4242), exit_code=60,
+                                                       extra=[good]) + rule_rows)):
+            with self.subTest(case=name):
+                owner = self.install_events(groups)
+                self.assertEqual(owner.barrier().generation, 1)
+        for name, groups in (
+                ('in the AUDIT_ADD_RULE group', set_rows + install_group(
+                    INSTALL_RULE_SERIAL, INSTALL_RULE_BODIES, exit_code=1056,
+                    extra=[stale_execve(INSTALL_RULE_SERIAL, TEST_ARGV[:3])])),
+                ('two', install_group(INSTALL_SET_SERIAL, install_set_bodies(4242), exit_code=60,
+                                      extra=[good, good]) + rule_rows),
+                ('argv mismatch', install_group(INSTALL_SET_SERIAL, install_set_bodies(4242), exit_code=60,
+                                                extra=[stale_execve(INSTALL_SET_SERIAL, ['/bin/sh', '-I', '-B'])])
+                 + rule_rows),
+                ('before the claim', [good] + set_rows + rule_rows)):
+            with self.subTest(case=name), self.assertRaisesRegex(topology.TopologyError, '^AUDIT_CONFIG_CHANGED$'):
+                self.install_events(groups)
+
+    # --- the expected text and its encoding --------------------------------------------------------------------
+    def test_expected_text_is_the_kernels_short_form(self):
+        text = topology._install_execve_text
+        self.assertEqual(text(TEST_ARGV), 'argc=3 a0="%s" a1="-I" a2="-B"' % TEST_ARGV[0])
+        self.assertEqual(text(['', 'a"b', '\x7f']), 'argc=3 a0="" a1=%s a2=7F' % b'a"b'.hex().upper())
+        for argv in (None, (), [], ['a'], ['a', 'b'], ('a', 'b', 'c'), ['a', 'b', 3], ['a', None, 'c']):
+            with self.subTest(argv=argv):
+                self.assertIsNone(text(argv))
+        # Every byte but NUL, alone and inside text: the owner's encoding equals the test's transcription.
+        for byte in range(1, 256):
+            value = os.fsdecode(bytes([byte]))
+            with self.subTest(byte=byte):
+                self.assertEqual(text([value, 'x' + value + 'y', '-B']),
+                                 'argc=3 a0=%s a1=%s a2="-B"' % (audit_execve_value(value),
+                                                                 audit_execve_value('x' + value + 'y')))
+
+    def test_argc_is_the_shipped_init_exec(self):
+        """_INSTALL_EXECVE_ARGC is the argc of the kernel's own exec of init.py: the boot line's init= with no bare word
+        after it (argv_init is the init path alone), through load_script and the shipped shebang's one interpreter
+        argument. A shebang with no optional argument, or a different one, breaks this test."""
+        found = re.findall(r'static let bootCommandLine = "([^"]*)"', SWIFT_VM_CONFIGURATION.read_text())
+        self.assertEqual(len(found), 1)
+        argv_init = boot_argv_init(found[0])
+        self.assertEqual(argv_init, ['/opt/acceptance/guest/init.py'])
+        head = INIT_FILE.read_bytes()[:BINPRM_BUF_SIZE]
+        argv = load_script_argv(head, argv_init)
+        self.assertEqual(argv, [TEST_ARGV[0], '-IB', '/opt/acceptance/guest/init.py'])
+        self.assertEqual(len(argv), topology._INSTALL_EXECVE_ARGC)
+        # The shipped bootstrap argv's first three strings are what the record's a0..a2 hold on the device.
+        self.assertEqual(self.shipped_argv()[:3], TEST_ARGV[:3])
+        # The transcriptions themselves.
+        for line, want in ((b'#!/i\n', ['/i', 'S']), (b'#! /i  \t\n', ['/i', 'S']), (b'#!/i -IB\n', ['/i', '-IB', 'S']),
+                           (b'#!/i  -I -B  \n', ['/i', '-I -B', 'S']), (b'#!/i\0x y\n', ['/i', 'S']),
+                           (b'#!\n', None), (b'#!/i', None), (b'/i\n', None)):
+            with self.subTest(line=line):
+                self.assertEqual(load_script_argv(line, ['S']), want)
+        for line, want in (('a init=/x', ['/x']), ('ro init=/x b=1', ['/x']), ('init=/x ro', None),
+                           ('init=/x -- y', None), ('ro', None), ('init=/x init=/y', None)):
+            with self.subTest(line=line):
+                self.assertEqual(boot_argv_init(line), want)
 
 
 if __name__ == '__main__':

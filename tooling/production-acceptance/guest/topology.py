@@ -470,6 +470,41 @@ def _install_config_bodies(pid):
             1: ('%s op=add_rule key=(null) list=%d res=1' % (_AUDIT_UNSET_SESSION, listnr),)}
 
 
+# Task 22f (ruling S2-R102; contract S4b, the scoped exception to P86(b')): natively the event owner is PID 1, whose
+# audit context the kernel's own exec of init.py left typed AUDIT_EXECVE with that exec's argc (kernel/auditsc.c:
+# 2659-2665); dummy syscalls never clear it (:976-978), so the exit of the owner's AUDIT_SET, PID 1's first non-dummy
+# syscall, writes one AUDIT_EXECVE between that group's SYSCALL and PROCTITLE (show_special, :1753-1754, :1472-1473).
+# Its argc is the init exec's: init.py's shebang names one interpreter argument, so load_script makes argv the
+# interpreter, that argument and the script (fs/binfmt_script.c:106-123), and the boot line adds no bare word to
+# argv_init (init/main.c:528-575, :587-588, :1345-1357); a test binds this to the shipped shebang and boot line.
+_INSTALL_EXECVE_ARGC = 3
+# audit_log_execve_info's value of one short argument (kernel/auditsc.c:1240-1276): " a%d=" then the whole argument,
+# UPPERCASE hex (audit_log_n_hex, kernel/audit.c:2028-2055) when audit_string_contains_control finds a byte that is
+# '"', below 0x21 or above 0x7e (:2094-2102), else in double quotes (audit_log_n_string, :2061-2086). The long form
+# (" a%d_len=" with " a%d[%d]=" pieces) and a record split are not modelled: they never equal this text, so they fail
+# closed.
+_AUDIT_QUOTED_VALUE = re.compile(r'[\x21\x23-\x7e]*')
+
+
+def _install_execve_text(argv):
+    """S2-R102: the exact AUDIT_EXECVE body (after the "audit(...): " header) the kernel writes in the owner's
+    AUDIT_SET group: "argc=%d" (kernel/auditsc.c:1162) with the init exec's argc, then a0..a2, read at log time from
+    the current image's argument area (:1140), which is the owner's own: ARGV, CPython's sys.orig_argv, whose original
+    bytes os.fsencode returns (the sys.argv documentation's rule). None when ARGV holds fewer than three strings or one
+    cannot be encoded back; natively the owner then refuses the install group."""
+    if type(argv) is not list or len(argv) < _INSTALL_EXECVE_ARGC:
+        return None
+    text = 'argc=%d' % _INSTALL_EXECVE_ARGC
+    for index, value in enumerate(argv[:_INSTALL_EXECVE_ARGC]):
+        if type(value) is not str:
+            return None
+        try: data = os.fsencode(value)
+        except (UnicodeError, ValueError): return None
+        quoted = _AUDIT_QUOTED_VALUE.fullmatch(data.decode('latin-1')) is not None
+        text += ' a%d=%s' % (index, '"%s"' % data.decode('ascii') if quoted else data.hex().upper())
+    return text
+
+
 def _audit_set_request(pid):
     """P86(b'), P88: the install's AUDIT_SET body, a struct audit_status (the
     reviewed reference's audit_status layout, the same '<11I' the health check
@@ -779,6 +814,17 @@ _AUDIT_STATUS_WORDS = ('mask', 'enabled', 'failure', 'pid', 'rateLimit', 'backlo
 # A policy bound on each measured list (M07, M09, M10, M11, M25): measure.py's list bound, so a long run cannot grow
 # the record past what a MEASUREMENT value may hold.
 _MEASURE_ROWS = 256
+# M09 (Task 22f): an AUDIT_EXECVE's argc is kept only as plain decimal ("argc=%d", kernel/auditsc.c:1162), at most nine
+# digits, so it is always a safe measurement integer.
+_MEASURE_DECIMAL = re.compile(r'0|[1-9][0-9]{0,8}')
+# latchedAt (Task 22f, S2-R102): the owner methods (and nested functions) that call _terminate, by code name; a test
+# binds this to the class's own calls. Any other caller is measured as OTHER.
+_EVENT_LATCH_SITES = (
+    '_accept_browser_transition', '_attribute', '_audit_exchange', '_audit_record', '_cadence_tick', '_check_binding',
+    '_check_pending', '_claim_serial', '_close_install_drain', '_close_install_group', '_consume_records',
+    '_final_fence', '_install', '_install_config', '_install_execve', '_kill_record', '_marker_fence', '_marker_record',
+    '_measure_status_before', '_next_audit_sequence', '_proxy_facts', '_record', '_sealed_fence',
+    '_verify_health_and_rules', 'barrier', 'before_end', 'commit_browser_transition', 'reserve_browser_transition')
 
 
 class _HeldRecordRefused(Exception):
@@ -793,7 +839,7 @@ class _EventMeasure:
     __slots__ = ('holding', 'current', 'status_before', 'status_install', 'held', 'pair_same_pid', 'last_kill',
                  'install_ms', 'drain_close_ms', 'install_groups', 'group_facts', 'markers', 'marker_sent',
                  'barriers', 'health', 'lock_holds', 'killed_in_syscall', 'pair_check', 'task_exit', 'open_row',
-                 'status_before_ms')
+                 'status_before_ms', 'handling', 'latched_at', 'install_rows')
 
     def __init__(self):
         self.holding, self.current, self.last_kill, self.marker_sent = False, None, None, None
@@ -802,6 +848,10 @@ class _EventMeasure:
         self.held, self.pair_same_pid, self.install_groups, self.markers = [], [], [], []
         self.health, self.lock_holds, self.killed_in_syscall, self.group_facts = [], {}, [], {}
         self.barriers = 0
+        # Task 22f (S2-R102): the record being handled, (kind, stream order), private; the first latch's site
+        # {method, kind, order}; and each claimed install group's M09 row by serial, private (the rows themselves are
+        # in install_groups).
+        self.handling, self.latched_at, self.install_rows = None, None, {}
 
     @staticmethod
     def append(rows, row):
@@ -818,7 +868,7 @@ class _EventMeasure:
             'installGroups': self.install_groups, 'markers': self.markers, 'barriers': self.barriers,
             'health': self.health, 'lockHolds': [[name] + values for name, values in sorted(self.lock_holds.items())],
             'killedInSyscall': self.killed_in_syscall,
-            'latched': latched}))
+            'latched': latched, 'latchedAt': self.latched_at}))
 
 
 class _MeasuredLock:
@@ -923,6 +973,9 @@ class BootstrapEventOwner:
         # install's start on the event clock and whether its steps returned.
         self._install_expected = _install_config_bodies(self._port.audit_receiver_pid)
         self._install_claims, self._install_started, self._install_done = {}, None, False
+        # S2-R102 (contract S4b): the AUDIT_SET group's one admitted AUDIT_EXECVE body, from the owner's own argv,
+        # compared in memory; required on the native path (self._native_fence), optional offline.
+        self._install_execve_expected = _install_execve_text(getattr(sys, 'orig_argv', None))
         self._uevent_sequence = None
         self._drift = False
         self._last_clock = None
@@ -946,6 +999,7 @@ class BootstrapEventOwner:
         if self._measure is None:
             _fail('MEASURE_DENIED')
         with self._lock._lock:   # the plain RLock: reading the record is not itself a measured hold
+            self._measure_open_rows()   # Task 22f: a claimed install group still pending, as it stands now
             return self._measure.export(self._terminal if type(self._terminal) is str else None)
 
     def latched_code(self):
@@ -1152,6 +1206,8 @@ class BootstrapEventOwner:
         if self._measure is not None and self._measure.holding:
             raise _HeldRecordRefused(code)
         if self._terminal is None:
+            if self._measure is not None:
+                self._measure_latch(sys._getframe(1).f_code.co_name)
             self._terminal = code; self.generation += 1
             self._pending_groups.clear()
             self._pending_count = self._pending_bytes = 0
@@ -1558,6 +1614,10 @@ class BootstrapEventOwner:
             group['paths'].append(fields)
         elif kind == 1309:
             group['execves'].append(fields)
+            if 'install' in group:
+                # S2-R102 (contract S4b): the one AUDIT_EXECVE an install group may hold.
+                self._install_execve(group, text[match.end() + 1:] if match.start() == 0
+                                     and text[match.end():match.end() + 1] == ' ' else '')
         elif kind == 1306:
             try: address = bytes.fromhex(fields['saddr'])
             except (KeyError, ValueError): self._terminate('EVENT_SOURCE_TERMINAL')
@@ -1572,8 +1632,22 @@ class BootstrapEventOwner:
             body = (text[match.end() + 1:] if match.start() == 0
                     and text[match.end():match.end() + 1] == ' ' else '')
             self._install_config(group, body)
+            if self._measure is not None:
+                self._measure_install_claim(serial, group)
         elif kind == 1327:
             group['proctitles'] += 1
+
+    def _install_execve(self, group, body):
+        """S2-R102 (contract S4b, the scoped exception to P86(b')): the AUDIT_SET install group (claimed index 0) may
+        hold exactly one AUDIT_EXECVE, after its one SYSCALL record and before its PROCTITLE, whose body is exactly
+        _install_execve_text of the owner's own argv (fields argc a0 a1 a2 in that order, argc 3, each value in the
+        kernel's encoding). Any other AUDIT_EXECVE in an install group is terminal AUDIT_CONFIG_CHANGED; one that came
+        before the group's claim is caught by the count at its close."""
+        if (group['install'] != 0 or 'execve' in group or len(group['syscalls']) != 1
+                or group['proctitles'] != 0 or self._install_execve_expected is None
+                or body != self._install_execve_expected):
+            self._terminate('AUDIT_CONFIG_CHANGED')
+        group['execve'] = True
 
     def _install_config(self, group, body):
         """P86(b'): during install a CONFIG_CHANGE is only the next expected body
@@ -1597,14 +1671,19 @@ class BootstrapEventOwner:
         """P86(b'), P87: an install group closed by EOE inside the drain holds
         exactly its expected CONFIG_CHANGE bodies (compared on arrival, counted
         here), the owner's one sendto SYSCALL record and one PROCTITLE, and nothing
-        else. Consuming the second group completes install."""
+        else, but for S2-R102's one AUDIT_EXECVE (contract S4b): admitted on arrival
+        only in the AUDIT_SET group (_install_execve), counted here, and required
+        there on the native path, where the owner is PID 1. Consuming the second
+        group completes install."""
         if observed - self._install_started > 1000:
             self._terminate('EVENT_INSTALL_INCOMPLETE')
         index, syscalls = group['install'], group['syscalls']
+        execve = 1 if 'execve' in group else 0
         if (len(group['configs']) != len(self._install_expected[index])
                 or len(syscalls) != 1 or syscalls[0]['role'] != _EVENT_OWNER
                 or group['proctitles'] != 1
-                or group['count'] != len(group['configs']) + 2):
+                or (index == 0 and self._native_fence and not execve)
+                or group['count'] != len(group['configs']) + 2 + execve):
             self._terminate('AUDIT_CONFIG_CHANGED')
         del self._install_expected[index], self._install_claims[index]
         self._complete_install()
@@ -2025,6 +2104,7 @@ class BootstrapEventOwner:
         guards it)."""
         measure = self._measure
         outer = (measure.holding, measure.current, measure.pair_check, measure.task_exit)
+        handling = measure.handling   # Task 22f: latchedAt's record, restored with the rest
         counted = self._audit_records
         try:
             for attempt in (1, 2):
@@ -2050,6 +2130,7 @@ class BootstrapEventOwner:
             if self._kill_open is None:
                 measure.open_row = None
             measure.holding, measure.current, measure.pair_check, measure.task_exit = outer
+            measure.handling = handling
 
     def _measure_drop_pair(self, code):
         """I1 (S2-R71): the gate's pair check refused a record between a kill pair's halves. The drop is recorded with
@@ -2069,8 +2150,11 @@ class BootstrapEventOwner:
           is recorded (_measure_audit);
         - a task-exit SYSCALL record (its fixed prefix without success=/exit=, not exit or exit_group) is M25's: its
           row is recorded and every check of its handling becomes non-latching (S2-R71 I2);
-        - during install the install groups' SYSCALL prefix and PROCTITLE facts are kept by serial (M09)."""
+        - during install the install groups' SYSCALL prefix and PROCTITLE facts are kept by serial (M09), and (Task
+          22f) every record's kind is counted by serial, with the first AUDIT_EXECVE's facts (_measure_execve);
+        - (Task 22f) the record's kind and stream order are latchedAt's while it is handled."""
         measure, order = self._measure, self._audit_records
+        measure.handling = (kind, order)
         pairs = _AUDIT_FIELD.findall(body)
         fields = dict(pairs)
         # The held-record kinds whose handling measure mode records instead of terminating (S2-R67 R6): AUDIT_SECCOMP,
@@ -2113,9 +2197,10 @@ class BootstrapEventOwner:
                        'refusal': None}
                 measure.append(measure.killed_in_syscall, row)
                 measure.current, measure.holding, measure.task_exit = row, True, True
-        if not self._installed and kind in (1300, 1327) and (serial in measure.group_facts
-                                                             or len(measure.group_facts) < _MEASURE_ROWS):
+        if not self._installed and (serial in measure.group_facts or len(measure.group_facts) < _MEASURE_ROWS):
             facts = measure.group_facts.setdefault(serial, {})
+            kinds = facts.setdefault('kinds', {})
+            kinds[kind] = kinds.get(kind, 0) + 1
             if kind == 1300:
                 prefix = _MEASURE_SYSCALL_PREFIX.match(body)
                 if prefix is None:
@@ -2130,19 +2215,78 @@ class BootstrapEventOwner:
                 facts['proctitleHex'] = _MEASURE_PROCTITLE_HEX.fullmatch(title) is not None
                 facts['proctitleBytes'] = (len(title) // 2 if facts['proctitleHex']
                                            else len(quoted.group(1)) if quoted is not None else None)
+            elif kind == 1309 and 'execveFields' not in facts:
+                self._measure_execve(facts, pairs)
+
+    def _measure_execve(self, facts, pairs):
+        """M09 (Task 22f, S2-R102): an install-window group's first AUDIT_EXECVE: its argc when it is plain decimal
+        (execveArgc), its field names in order (execveFields), and whether its a0..a2 values equal, compared in memory,
+        those of the owner's expected text (argvMatch; null when the owner has none). No value is kept."""
+        fields = dict(pairs)
+        argc = fields.get('argc', '')
+        facts['execveArgc'] = int(argc) if _MEASURE_DECIMAL.fullmatch(argc) is not None else None
+        facts['execveFields'] = [name for name, _ in pairs][:_MEASURE_ROWS]
+        expected = self._install_execve_expected
+        want = None if expected is None else dict(_AUDIT_FIELD.findall(expected))
+        facts['argvMatch'] = None if want is None else all(
+            fields.get('a%d' % index) == want['a%d' % index] for index in range(_INSTALL_EXECVE_ARGC))
+
+    def _measure_group_row(self, serial, group, row, closed):
+        """M09: ROW, updated in place from the install group's state and its facts by serial."""
+        facts = self._measure.group_facts.get(serial, {})
+        kinds = facts.get('kinds', {})
+        row.update({
+            'install': group.get('install'), 'closed': closed, 'configs': len(group['configs']),
+            **{name: facts.get(name) for name in _MEASURE_ARGUMENTS},
+            'items': facts.get('items'), 'per': facts.get('per'), 'success': facts.get('success'),
+            'exit': facts.get('exit'), 'parse': facts.get('parse'),
+            'proctitleBytes': facts.get('proctitleBytes'), 'proctitleHex': facts.get('proctitleHex'),
+            'kinds': sorted(kinds), 'counts': [kinds[kind] for kind in sorted(kinds)],
+            'execveArgc': facts.get('execveArgc'), 'execveFields': facts.get('execveFields'),
+            'argvMatch': facts.get('argvMatch')})
+        return row
+
+    def _measure_install_claim(self, serial, group):
+        """M09 (Task 22f): an install group's row from the record that claimed its install index on (closed false), so
+        a group that never closes is still seen; it is refreshed at a latch, when the record is read, and at the
+        group's close."""
+        rows = self._measure.install_rows
+        if 'install' in group and serial not in rows:
+            rows[serial] = self._measure_group_row(serial, group, {}, False)
+            self._measure.append(self._measure.install_groups, rows[serial])
+
+    def _measure_open_rows(self):
+        """M09 (Task 22f): each claimed install group still pending, refreshed as it stands now."""
+        for serial, row in self._measure.install_rows.items():
+            group = self._pending_groups.get(serial)
+            if group is not None:
+                self._measure_group_row(serial, group, row, False)
+
+    def _measure_latch(self, method):
+        """latchedAt (Task 22f, S2-R102): the owner's first latch: METHOD, the _terminate caller's code name (one of
+        _EVENT_LATCH_SITES, else OTHER), and the kind and stream order of the audit record being handled (null outside
+        record handling); claimed install groups still pending are refreshed first. It never raises."""
+        try:
+            self._measure_open_rows()
+            handling = self._measure.handling
+            self._measure.latched_at = {'method': method if method in _EVENT_LATCH_SITES else 'OTHER',
+                                        'kind': None if handling is None else handling[0],
+                                        'order': None if handling is None else handling[1]}
+        except Exception:
+            pass
 
     def _measure_install_group(self, serial, group):
         """M09 (C10-28): an install group closing (its EOE), before the gate checks it: which install request it
         answers (0 AUDIT_SET, 1 AUDIT_ADD_RULE), its CONFIG_CHANGE count, its SYSCALL's fixed prefix (a0-a3 as %lx
         text, items, per, success, exit; SYSCALL_PREFIX_DENIED when the prefix does not parse) and its PROCTITLE's
-        length."""
-        facts = self._measure.group_facts.pop(serial, {})
-        self._measure.append(self._measure.install_groups, {
-            'install': group.get('install'), 'configs': len(group['configs']),
-            **{name: facts.get(name) for name in _MEASURE_ARGUMENTS},
-            'items': facts.get('items'), 'per': facts.get('per'), 'success': facts.get('success'),
-            'exit': facts.get('exit'), 'parse': facts.get('parse'),
-            'proctitleBytes': facts.get('proctitleBytes'), 'proctitleHex': facts.get('proctitleHex')})
+        length; and (Task 22f) closed true, its records' counts by kind (its EOE included) and its first AUDIT_EXECVE's
+        facts. The row its claim made is completed in place."""
+        row = self._measure.install_rows.pop(serial, None)
+        if row is None:
+            row = {}
+            self._measure.append(self._measure.install_groups, row)
+        self._measure_group_row(serial, group, row, True)
+        self._measure.group_facts.pop(serial, None)
 
     def _measure_marker(self, number):
         """M10 (C10-34): marker NUMBER's round trip, its send to its record's consumption on the event clock, and

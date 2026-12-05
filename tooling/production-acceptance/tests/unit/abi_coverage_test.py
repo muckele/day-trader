@@ -758,16 +758,18 @@ COMPARE_SITES = {
         ('Eq', ('AUDIT_SECCOMP',)),
     ]),
     # Stage 2 Task 16b-2 (S2-R67 R6): the measuring owner's held kinds (M07), the kill pair's halves, any other record
-    # dropping an open pair, and the install groups' SYSCALL and PROCTITLE facts (M09).
+    # dropping an open pair, and the install groups' SYSCALL and PROCTITLE facts (M09). Task 22f (P14, S2-R102): every
+    # record's kind is now counted during install, so the (AUDIT_SYSCALL, AUDIT_PROCTITLE) filter before the facts went,
+    # and the first AUDIT_EXECVE's facts are kept (M09).
     'event_measure_kinds': ('topology.py', 'BootstrapEventOwner._measure_held', ('kind',), [
         ('In', ('AUDIT_SECCOMP', 'AUDIT_ANOM_ABEND', 'AUDIT_KERNEL')),
         ('Eq', ('AUDIT_ANOM_ABEND',)),
         ('Eq', ('AUDIT_SECCOMP',)),
         ('NotEq', ('AUDIT_ANOM_ABEND',)),
         ('Eq', ('AUDIT_SYSCALL',)),                          # fix round 1 (S2-R71 I2): an M25 record is held
-        ('In', ('AUDIT_SYSCALL', 'AUDIT_PROCTITLE')),
         ('Eq', ('AUDIT_SYSCALL',)),
         ('Eq', ('AUDIT_PROCTITLE',)),
+        ('Eq', ('AUDIT_EXECVE',)),
     ]),
     # Task 16b-2 fix round 1 (S2-R71 I2): an M25 record is a task-exit SYSCALL record other than exit and exit_group
     # (those are the gate's own case).
@@ -956,6 +958,35 @@ KILL_AND_MARKER_COMPARES = {
         ('self._measure', 'IsNot', 'None'),   # Task 16b-2: the measuring owner times the marker (M10)
     ],
 }
+# Stage 2 Task 22f (ruling S2-R102; contract S4b, the scoped exception to P86(b')): every comparison of the AUDIT_SET
+# group's one AUDIT_EXECVE admission and of the install groups' close, in source order, as (left, operator,
+# comparator); their int literals exactly (the install index 0, one SYSCALL, no PROCTITLE yet; the 1000 ms bound, the
+# PROCTITLE count, the configs + 2 count). The record's text is compared whole with the owner's own expected text.
+INSTALL_GROUP_COMPARES = {
+    'BootstrapEventOwner._install_execve': [
+        ("group['install']", 'NotEq', '0'),
+        ("'execve'", 'In', 'group'),
+        ("len(group['syscalls'])", 'NotEq', '1'),
+        ("group['proctitles']", 'NotEq', '0'),
+        ('self._install_execve_expected', 'Is', 'None'),
+        ('body', 'NotEq', 'self._install_execve_expected'),
+    ],
+    'BootstrapEventOwner._close_install_group': [
+        ('observed - self._install_started', 'Gt', '1000'),
+        ("'execve'", 'In', 'group'),
+        ("len(group['configs'])", 'NotEq', 'len(self._install_expected[index])'),
+        ('len(syscalls)', 'NotEq', '1'),
+        ("syscalls[0]['role']", 'NotEq', '_EVENT_OWNER'),
+        ("group['proctitles']", 'NotEq', '1'),
+        ('index', 'Eq', '0'),
+        ("group['count']", 'NotEq', "len(group['configs']) + 2 + execve"),
+    ],
+}
+INSTALL_GROUP_INTS = {'BootstrapEventOwner._install_execve': [0, 1, 0],
+                      'BootstrapEventOwner._close_install_group': [1000, 1, 0, 1, 0, 1, 0, 2]}
+# The one character class of audit_string_contains_control's printable bytes (kernel/audit.c:2094-2102): what the
+# PROCTITLE text pattern admits, and what the install AUDIT_EXECVE's expected text quotes.
+AUDIT_QUOTED_CLASS = r'[\x21\x23-\x7e]'
 # _KERNEL_DEFAULT_IPV6_ROWS, in order (fib6 null entry, ::1/128 local route): the flag constants whose OR is the
 # printed flags column (field index 7 of each shape).
 KERNEL_IPV6_ROW_FLAGS = (('_RTF_NONEXTHOP', '_RTF_REJECT'), ('_RTF_LOCAL', '_RTF_NONEXTHOP', '_RTF_UP'))
@@ -2847,6 +2878,28 @@ class CodeBindingTests(unittest.TestCase):
                                 'BootstrapEventOwner._kill_task': [], 'BootstrapEventOwner._marker_record': [1]})
         for qual in KILL_AND_MARKER_COMPARES:
             self.assertNotIn("'ip'", ast.unparse(self.nodes('topology.py', qual, ast.FunctionDef)[0]), qual)
+
+    def test_topology_install_execve_admission_is_exact(self):
+        """Stage 2 Task 22f (S2-R102; contract S4b): the AUDIT_SET group's AUDIT_EXECVE admission and the install
+        groups' close compare exactly INSTALL_GROUP_COMPARES, in source order, with exactly INSTALL_GROUP_INTS. The
+        expected text names no int (its argc is _INSTALL_EXECVE_ARGC, bound to the shipped shebang by topology_test),
+        and its quoted form is exactly AUDIT_QUOTED_CLASS, the PROCTITLE text pattern's own class (S2-R71 I3)."""
+        for qual, want in INSTALL_GROUP_COMPARES.items():
+            got = [(ast.unparse(n.left), type(n.ops[0]).__name__, ast.unparse(n.comparators[0]))
+                   for n in self.nodes('topology.py', qual, ast.Compare)]
+            self.assertEqual(got, want, qual)
+            self.assertEqual(_int_constants(self.nodes('topology.py', qual, ast.FunctionDef)[0]),
+                             INSTALL_GROUP_INTS[qual], qual)
+        text = self.nodes('topology.py', '_install_execve_text', ast.FunctionDef)
+        self.assertEqual(len(text), 1)
+        self.assertEqual(_int_constants(text[0]), [])
+        value = self.module_assign('_AUDIT_QUOTED_VALUE')
+        self.assertEqual((ast.unparse(value.func), len(value.args), value.keywords), ('re.compile', 1, []))
+        self.assertEqual((type(value.args[0]), value.args[0].value), (ast.Constant, AUDIT_QUOTED_CLASS + '*'))
+        self.assertIn('"(' + AUDIT_QUOTED_CLASS + '{0,%d})"', PROCTITLE_PATTERNS['_MEASURE_PROCTITLE_TEXT'])
+        quoted = re.compile(AUDIT_QUOTED_CLASS)
+        self.assertEqual([byte for byte in range(256) if quoted.fullmatch(chr(byte))],
+                         [byte for byte in range(256) if not (byte == 0x22 or byte < 0x21 or byte > 0x7e)])
 
     def test_probe_expected_kill_literals_match_named_symbols(self):
         """Stage 2 Task 4 (S2-D4 A): the one expectation registration passes the covered AUDIT_ARCH_AARCH64 and

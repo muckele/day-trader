@@ -935,18 +935,23 @@ class MeasurementCompositionTests(unittest.TestCase):
         status = mt.CANNED_STATUS
         self.assertEqual(run.value_of('M06'), {'beforeSet': dict(status, pidSet=False), 'beforeSetMs': 2,
                                                'atInstall': dict(status, failure=0, backlogLimit=256,
-                                                                 pidIsReceiver=True), 'latched': 'STOPPED'})
+                                                                 pidIsReceiver=True), 'latched': 'STOPPED',
+                                               'latchedAt': None})
         m07 = run.value_of('M07')
         self.assertEqual([(row['kind'], row['order'], row['admitted']) for row in m07['records']],
                          [(2000, 1, True), (1326, 2, True), (1701, 3, True)])
         self.assertEqual(m07['records'][1]['values']['syscall'], '1073741996')
         self.assertEqual((m07['pairSamePid'], m07['records'][2]['exe']),
                          ([True], '/opt/acceptance/tests/fixtures/alternate-entry'))
-        self.assertEqual(run.value_of('M08'), {'installMs': 12, 'drainCloseMs': 15, 'latched': 'STOPPED'})
+        self.assertEqual(run.value_of('M08'), {'installMs': 12, 'drainCloseMs': 15, 'latched': 'STOPPED',
+                                               'latchedAt': None})
         self.assertEqual(run.value_of('M09')['groups'][1], {'install': 1, 'configs': 1, 'a0': '3', 'a1': 'ffffd8a0',
                                                            'a2': '420', 'a3': '0', 'items': 0, 'per': None,
                                                            'success': 'yes', 'exit': 1056, 'parse': None,
-                                                           'proctitleBytes': 9, 'proctitleHex': True})
+                                                           'proctitleBytes': 9, 'proctitleHex': True, 'closed': True,
+                                                           'kinds': [1300, 1305, 1320, 1327], 'counts': [1, 1, 1, 1],
+                                                           'execveArgc': None, 'execveFields': None,
+                                                           'argvMatch': None})
         self.assertEqual(run.value_of('M10'), {'markers': mt.canned_events()['markers'],
                                                'barriers': [['OBSERVED', 6, None], ['OBSERVED', 5, None],
                                                             ['OBSERVED', 7, None]]})

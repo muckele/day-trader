@@ -43,6 +43,13 @@ DENIED = '^MEASURE_DENIED$'
 # values (the transcription gives the layout, and pid 0 with no receiver; it does not give the initial failure, backlog
 # limit, feature bitmap or backlog wait time).
 BEFORE = (0, 1, 1, 0, 0, 64, 0, 0, 127, 60000, 0)
+# Task 22f (S2-R102): M09's new keys for the default native install groups (topology_test.native_install_records): the
+# AUDIT_SET group's records by kind (SYSCALL, five CONFIG_CHANGE, the AUDIT_EXECVE, EOE, PROCTITLE) and that
+# AUDIT_EXECVE's facts; the AUDIT_ADD_RULE group's, with no AUDIT_EXECVE.
+M09_EXECVE = {'kinds': [1300, 1305, 1309, 1320, 1327], 'counts': [1, 5, 1, 1, 1], 'execveArgc': 3,
+              'execveFields': ['argc', 'a0', 'a1', 'a2'], 'argvMatch': True}
+M09_CLEAN = {'kinds': [1300, 1305, 1320, 1327], 'counts': [1, 1, 1, 1], 'execveArgc': None, 'execveFields': None,
+             'argvMatch': None}
 
 
 def measured_owner(kernel=None, *, expected=None, measure=True, before=BEFORE, before_ms=0):
@@ -345,12 +352,15 @@ class EventHookTests(unittest.TestCase):
 
     def test_m09_install_group_syscall_arguments_items_proctitle_and_exit(self):
         """M09 (C10-28): each install group as it closes: its request (0 AUDIT_SET, 1 AUDIT_ADD_RULE), its
-        CONFIG_CHANGE count, its SYSCALL's a0-a3 text, items and exit, and its PROCTITLE's length (hex: 9 bytes)."""
+        CONFIG_CHANGE count, its SYSCALL's a0-a3 text, items and exit, and its PROCTITLE's length (hex: 9 bytes); and
+        (Task 22f) closed, its records' counts by kind (EOE included) and the AUDIT_SET group's one admitted
+        AUDIT_EXECVE: argc 3, its field names, and a0-a2 matching the owner's argv."""
         owner, _ = measured_owner()
         common = {'a0': 'a', 'a1': '0', 'a2': '0', 'a3': '0', 'items': 0, 'per': None, 'success': 'yes', 'parse': None,
-                  'proctitleBytes': 9, 'proctitleHex': True}
+                  'proctitleBytes': 9, 'proctitleHex': True, 'closed': True}
         self.assertEqual(owner.observe_measurement()['installGroups'],
-                         [dict(common, install=0, configs=5, exit=60), dict(common, install=1, configs=1, exit=1056)])
+                         [dict(common, install=0, configs=5, exit=60, **M09_EXECVE),
+                          dict(common, install=1, configs=1, exit=1056, **M09_CLEAN)])
 
     def test_m10_marker_round_trip_per_barrier(self):
         """M10 (C10-34, F3): each marker's send-to-record time and where it ran: marker 1 closes the drain, each
@@ -453,12 +463,15 @@ class EventHookTests(unittest.TestCase):
                        tf.audit_eoe(serial)])
         groups = (group(tf.INSTALL_SET_SERIAL, tf.install_set_bodies(tf.RECEIVER_PID), 60, '41' * 129)
                   + group(tf.INSTALL_RULE_SERIAL, tf.INSTALL_RULE_BODIES, 1056, '"(null)"'))
+        groups.insert(6, tf.stale_execve(tf.INSTALL_SET_SERIAL))   # Task 22f: PID 1's AUDIT_EXECVE after the SYSCALL
         owner, _ = measured_owner(tf.NativeKernel(groups=groups))
         common = {'a0': 'a', 'a1': 'ffffd8a0', 'a2': '3c', 'a3': '0', 'items': 0, 'per': '8', 'success': 'yes',
-                  'parse': None}
+                  'parse': None, 'closed': True}
         self.assertEqual(owner.observe_measurement()['installGroups'],
-                         [dict(common, install=0, configs=5, exit=60, proctitleBytes=None, proctitleHex=False),
-                          dict(common, install=1, configs=1, exit=1056, proctitleBytes=6, proctitleHex=False)])
+                         [dict(common, install=0, configs=5, exit=60, proctitleBytes=None, proctitleHex=False,
+                               **M09_EXECVE),
+                          dict(common, install=1, configs=1, exit=1056, proctitleBytes=6, proctitleHex=False,
+                               **M09_CLEAN)])
 
     def test_m25_reads_only_the_fixed_prefix(self):
         """A task-exit SYSCALL record (return_valid AUDITSC_INVALID, auditsc.c:1697, :1843-1850) has no success=/exit=
@@ -501,7 +514,7 @@ class EventHookTests(unittest.TestCase):
                          [(2000, 1, True, None, None), (1326, 2, True, None, 'ROLE_ABNORMAL_END'),
                           (1326, 3, False, 'ROLE_ABNORMAL_END', None), (1701, 4, False, 'ROLE_ABNORMAL_END', None)])
         self.assertEqual((code, value['latched']), ('EVENT_INSTALL_INCOMPLETE', 'EVENT_INSTALL_INCOMPLETE'))
-        groups = list(tf.kernel_install_records(tf.RECEIVER_PID)) + [tf.abend_record(701, pid=812)]
+        groups = list(tf.native_install_records()) + [tf.abend_record(701, pid=812)]
         held = [tf.audit_kernel_record(1), tf.seccomp_record(700, pid=812)]
         self.assertEqual(tf.native_install_code(held=held, groups=groups), 'ROLE_ABNORMAL_END')
         owner, code = install_failure(tf.NativeKernel(held=held, groups=groups))
@@ -560,8 +573,9 @@ class EventHookTests(unittest.TestCase):
         handles it once more with only _audit_records restored. That is sound only while nothing before the pair check
         changes state but that count. So _audit_record's statements before the check store only self._audit_records
         and call only the parse, its terminal exits, the serial's reading and the measuring hook. _measure_held's
-        non-held path before its pair-check return stores only measure.last_kill (reset, so idempotent) and calls only
-        the field split. An edit there fails this test, so its effect on the retry is reviewed."""
+        non-held path before its pair-check return stores only measure.last_kill (reset, so idempotent) and (Task 22f)
+        measure.handling, latchedAt's (kind, stream order), which the retry sets to the same pair because _audit_records is
+        restored, and calls only the field split. An edit there fails this test, so its effect on the retry is reviewed."""
         def before(method, check, held_test=None):
             body = ast.parse(textwrap.dedent(inspect.getsource(method))).body[0].body
             index = [i for i, stmt in enumerate(body) if isinstance(stmt, ast.If) and ast.unparse(stmt.test) == check]
@@ -583,7 +597,7 @@ class EventHookTests(unittest.TestCase):
                                                     'self._terminate']))
         self.assertEqual(before(T.BootstrapEventOwner._measure_held, 'kind != 1701 and self._kill_open is not None',
                                 'kind in (1326, 1701, 2000)'),
-                         (['measure.last_kill'], ['_AUDIT_FIELD.findall', 'dict']))
+                         (['measure.handling', 'measure.last_kill'], ['_AUDIT_FIELD.findall', 'dict']))
 
     def test_other_sites_stay_terminal_in_measure_mode_and_the_latch_is_measured(self):
         """R6: drift, loss, the rule list, a missing marker, a configuration change after install and a record from an
@@ -619,6 +633,165 @@ class EventHookTests(unittest.TestCase):
                 with self.assertRaisesRegex(T.TopologyError, '^' + code + '$'):
                     owner.barrier()
                 self.assertEqual(owner.observe_measurement()['latched'], code)
+
+
+# Task 22f: a test value for the owner's argv, distinctive so that its absence from every record can be checked.
+MARKED_ARGV = ['/opt/zz-argv-marker/python3', '-I', '-B', '/opt/acceptance/guest/confinement.py', 'bootstrap']
+
+
+class InstallExecveMeasureTests(unittest.TestCase):
+    """Task 22f (ruling S2-R102; contract S11): the measure-only detail for the AUDIT_SET group's AUDIT_EXECVE. M09
+    rows from an install group's claim, with counts by kind and the first AUDIT_EXECVE's argc, field names and argv
+    match; latchedAt beside each latched. Integers, booleans and fixed tokens only, under the MeasureSeal; the gate
+    never runs these hooks. Test values only."""
+
+    def measured(self, groups, *, argv=MARKED_ARGV):
+        """(owner, code) for a measuring owner over GROUPS, with ARGV the owner's argv: code None when it installed."""
+        with mock.patch.object(T.sys, 'orig_argv', list(argv)):
+            try:
+                owner, _ = measured_owner(tf.NativeKernel(groups=groups))
+            except T.TopologyError as error:
+                return error.cleanup, str(error)
+        return owner, None
+
+    def test_latched_at_names_the_site_the_record_kind_and_its_order(self):
+        """Orders count audit records: the held AUDIT_KERNEL record and kill pair are 1-3, then the AUDIT_SET group's
+        five CONFIG_CHANGE (4-8), SYSCALL (9), AUDIT_EXECVE (10), PROCTITLE (11) and EOE (12), then the AUDIT_ADD_RULE
+        group's."""
+        argv = MARKED_ARGV[:3]
+        rule_execve = tf.install_group(tf.INSTALL_RULE_SERIAL, tf.INSTALL_RULE_BODIES, pid=tf.RECEIVER_PID,
+                                       exit_code=1056, extra=[tf.stale_execve(tf.INSTALL_RULE_SERIAL, argv)])
+        owner, code = self.measured(list(tf.native_install_records(argv=argv))[:9] + rule_execve)
+        value = owner.observe_measurement()
+        self.assertEqual((code, value['latched'], value['latchedAt']),
+                         ('AUDIT_CONFIG_CHANGED', 'AUDIT_CONFIG_CHANGED',
+                          {'method': '_install_execve', 'kind': 1309, 'order': 15}))
+        self.assertEqual([(row['install'], row['closed'], row['kinds'], row['counts'], row['execveArgc'],
+                           row['execveFields'], row['argvMatch']) for row in value['installGroups']],
+                         [(0, True, [1300, 1305, 1309, 1320, 1327], [1, 5, 1, 1, 1], 3, ['argc', 'a0', 'a1', 'a2'], True),
+                          (1, False, [1300, 1305, 1309], [1, 1, 1], 3, ['argc', 'a0', 'a1', 'a2'], True)])
+        # Required natively and absent: the AUDIT_SET group's close latches, at its EOE.
+        owner, code = self.measured(tf.kernel_install_records(tf.RECEIVER_PID))
+        value = owner.observe_measurement()
+        self.assertEqual((code, value['latchedAt']),
+                         ('AUDIT_CONFIG_CHANGED', {'method': '_close_install_group', 'kind': 1320, 'order': 11}))
+        self.assertEqual([(row['install'], row['closed'], row['kinds'], row['counts'], row['execveArgc'],
+                           row['execveFields'], row['argvMatch']) for row in value['installGroups']],
+                         [(0, True, [1300, 1305, 1320, 1327], [1, 5, 1, 1], None, None, None)])
+        # A latch outside record handling has no record kind or order.
+        owner, kernel = measured_owner()
+        kernel.lost = 1
+        with self.assertRaisesRegex(T.TopologyError, '^EVENT_SOURCE_TERMINAL$'):
+            owner.barrier()
+        self.assertEqual(owner.observe_measurement()['latchedAt'],
+                         {'method': '_verify_health_and_rules', 'kind': None, 'order': None})
+
+    def test_latched_at_is_null_while_healthy_and_after_a_clean_stop(self):
+        owner, _ = measured_owner()
+        self.assertIsNone(owner.observe_measurement()['latchedAt'])
+        owner.stop_owned(2000)
+        value = owner.observe_measurement()
+        self.assertEqual((value['latched'], value['latchedAt']), ('STOPPED', None))
+
+    def test_a_claimed_install_group_that_never_closes_is_seen(self):
+        """The AUDIT_SET group's EOE never arrives: marker 1 closes the drain with it open. Its row, made when it
+        claimed index 0, shows it as it stood at the latch: not closed, its records by kind and its AUDIT_EXECVE."""
+        groups = list(tf.native_install_records(argv=MARKED_ARGV[:3]))
+        owner, code = self.measured(groups[:8] + groups[9:])
+        value = owner.observe_measurement()
+        self.assertEqual(code, 'EVENT_INSTALL_INCOMPLETE')
+        self.assertEqual([(row['install'], row['closed'], row['configs'], row['kinds'], row['counts'],
+                           row['argvMatch']) for row in value['installGroups']],
+                         [(0, False, 5, [1300, 1305, 1309, 1327], [1, 5, 1, 1], True),
+                          (1, True, 1, [1300, 1305, 1320, 1327], [1, 1, 1, 1], None)])
+        # The latch came while marker 1's own record (AUDIT_FIRST_USER_MSG, order 16) closed the drain.
+        self.assertEqual(value['latchedAt'], {'method': '_close_install_drain', 'kind': 1100, 'order': 16})
+
+    def test_argv_match_is_computed_in_memory_and_no_argv_text_is_kept(self):
+        """A mismatching AUDIT_EXECVE is refused, and M09 says only argvMatch false; neither argv's text, the record
+        text nor a pid reaches the owner's record or the measurement items."""
+        other = tf.install_group(tf.INSTALL_SET_SERIAL, tf.install_set_bodies(tf.RECEIVER_PID), pid=tf.RECEIVER_PID,
+                                 exit_code=60, extra=[tf.stale_execve(tf.INSTALL_SET_SERIAL,
+                                                                      ['/opt/yy-other-argv/python3', '-I', '-B'])])
+        for name, groups, code, match in (
+                ('match', tf.native_install_records(argv=MARKED_ARGV[:3]), None, True),
+                ('mismatch', other + list(tf.native_install_records(argv=MARKED_ARGV[:3]))[9:],
+                 'AUDIT_CONFIG_CHANGED', False)):
+            with self.subTest(case=name):
+                owner, got = self.measured(list(groups))
+                record = owner.observe_measurement()
+                self.assertEqual((got, record['installGroups'][0]['argvMatch']), (code, match))
+                run = mt.measure(composition=mt.CannedComposition(mt.canned_record(events=record)))
+                text = json.dumps([record, run.value_of('M09'), run.value_of('M06')])
+                for forbidden in ('zz-argv-marker', 'yy-other-argv', 'python3', 'audit(', 'argc=', 'pid='):
+                    self.assertNotIn(forbidden, text)
+
+    def test_the_gate_never_runs_the_measure_hooks(self):
+        """The latch, claim and refresh hooks run only for a measuring owner: a gate owner installs, refuses a missing
+        AUDIT_EXECVE with its code, and latches without them."""
+        with mock.patch.object(T.BootstrapEventOwner, '_measure_latch', side_effect=AssertionError('latch hook')), \
+                mock.patch.object(T.BootstrapEventOwner, '_measure_install_claim', side_effect=AssertionError('claim')), \
+                mock.patch.object(T.BootstrapEventOwner, '_measure_open_rows', side_effect=AssertionError('rows')):
+            owner, kernel = tf.native_owner()
+            self.assertEqual(owner.barrier().generation, 1)
+            kernel.lost = 1
+            with self.assertRaisesRegex(T.TopologyError, '^EVENT_SOURCE_TERMINAL$'):
+                owner.barrier()
+            self.assertEqual(tf.native_install_code(groups=tf.kernel_install_records(tf.RECEIVER_PID)),
+                             'AUDIT_CONFIG_CHANGED')
+            with self.assertRaisesRegex(T.TopologyError, DENIED):
+                owner.observe_measurement()
+
+    def test_latch_sites_are_the_owners_terminate_callers(self):
+        """_EVENT_LATCH_SITES is exactly the owner's methods and nested functions that call self._terminate, so a
+        latch's method is always a fixed token; any other caller is OTHER, and the hook never raises."""
+        tree = ast.parse(Path(T.__file__).read_text())
+        cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'BootstrapEventOwner')
+        callers = set()
+        def visit(function):
+            stack = list(ast.iter_child_nodes(function))
+            while stack:
+                node = stack.pop()
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    visit(node)
+                    continue
+                if isinstance(node, ast.Lambda):
+                    self.assertNotIn('self._terminate', ast.unparse(node))
+                    continue
+                if isinstance(node, ast.Call) and ast.unparse(node.func) == 'self._terminate':
+                    callers.add(function.name)
+                stack.extend(ast.iter_child_nodes(node))
+        for node in cls.body:
+            if isinstance(node, ast.FunctionDef):
+                visit(node)
+        self.assertEqual(sorted(T._EVENT_LATCH_SITES), sorted(callers))
+        self.assertEqual(len(T._EVENT_LATCH_SITES), len(set(T._EVENT_LATCH_SITES)))
+        owner, _ = measured_owner()
+        owner._measure_latch('elsewhere')
+        self.assertEqual(owner._measure.latched_at, {'method': 'OTHER', 'kind': None, 'order': None})
+        owner, kernel = measured_owner()
+        owner._measure.install_rows = None   # the refresh now raises inside the hook
+        kernel.lost = 1
+        with self.assertRaisesRegex(T.TopologyError, '^EVENT_SOURCE_TERMINAL$'):
+            owner.barrier()
+        self.assertEqual(owner.latched_code(), 'EVENT_SOURCE_TERMINAL')
+
+    def test_measure_items_carry_latched_at_and_the_m09_detail_sanitized(self):
+        """measure.py: latchedAt beside each latched (M06, M07, M08), its method a token and its kind and order integers
+        or null; M09's execveFields tokens, closed and argvMatch booleans."""
+        at = {'method': '_install_execve', 'kind': 1309, 'order': 15}
+        run = mt.measure(composition=mt.CannedComposition(mt.canned_record(
+            events=mt.canned_events(latched='AUDIT_CONFIG_CHANGED', latchedAt=at))))
+        self.assertEqual([run.value_of(item)['latchedAt'] for item in ('M06', 'M07', 'M08')], [at] * 3)
+        bad = {'method': 'not a token', 'kind': '1309', 'order': True}
+        groups = [dict(mt.canned_events()['installGroups'][0], execveFields=['argc', 'a b'], closed=1, argvMatch='yes')]
+        run = mt.measure(composition=mt.CannedComposition(mt.canned_record(
+            events=mt.canned_events(latchedAt=bad, installGroups=groups))))
+        self.assertEqual(run.value_of('M06')['latchedAt'], {'method': 'UNREPRESENTABLE', 'kind': None, 'order': None})
+        row = run.value_of('M09')['groups'][0]
+        self.assertEqual((row['execveFields'], row['closed'], row['argvMatch'], row['kinds'], row['counts'],
+                          row['execveArgc']),
+                         (['argc', 'UNREPRESENTABLE'], False, False, [1300, 1305, 1309, 1320, 1327], [1, 5, 1, 1, 1], 3))
 
 
 if __name__ == '__main__':

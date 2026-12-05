@@ -540,13 +540,25 @@ def _status(status):
     return dict(status)
 
 
+def _latched_at(value):
+    """latchedAt (Task 22f, S2-R102), beside each `latched`: where the event owner first latched, {method, kind,
+    order}: the latching method as a fixed token, and the kind and stream order of the audit record it was handling
+    (integers, or null outside record handling); null when the owner never latched through its terminal path."""
+    if value is None:
+        return None
+    return {'method': _token(value['method']),
+            'kind': value['kind'] if type(value['kind']) is int else None,
+            'order': value['order'] if type(value['order']) is int else None}
+
+
 def _m06(composed):
     """M06 (C10-22, C10-23): the AUDIT_GET reply before the event owner's AUDIT_SET registers it (the status as found:
     any earlier receiver or configuration), that measure-only exchange's own ms (beforeSetMs; M08 excludes it), the
-    status at install (the owner's first health check), and the owner's latched code."""
+    status at install (the owner's first health check), and the owner's latched code and (Task 22f) latchedAt."""
     events = _events_of(composed)
     return {'beforeSet': _status(events['statusBefore']), 'beforeSetMs': events['statusBeforeMs'],
-            'atInstall': _status(events['statusInstall']), 'latched': _optional_token(events['latched'])}
+            'atInstall': _status(events['statusInstall']), 'latched': _optional_token(events['latched']),
+            'latchedAt': _latched_at(events['latchedAt'])}
 
 
 def _m07(composed):
@@ -566,7 +578,7 @@ def _m07(composed):
              'admitted': row['admitted'], 'refusal': _optional_token(row['refusal'])} for row in events['held']]
     return {'records': rows, 'pairSamePid': [None if value is None else value is True
                                              for value in events['pairSamePid']],
-            'latched': _optional_token(events['latched'])}
+            'latched': _optional_token(events['latched']), 'latchedAt': _latched_at(events['latchedAt'])}
 
 
 def _m08(composed):
@@ -574,18 +586,25 @@ def _m08(composed):
     counts from there), on the event clock, less M06's measure-only AUDIT_GET (timed on its own: beforeSetMs)."""
     events = _events_of(composed)
     return {'installMs': events['installMs'], 'drainCloseMs': events['drainCloseMs'],
-            'latched': _optional_token(events['latched'])}
+            'latched': _optional_token(events['latched']), 'latchedAt': _latched_at(events['latchedAt'])}
 
 
 def _m09(composed):
-    """M09 (C10-28): each install group as it closed: which request (0 AUDIT_SET, 1 AUDIT_ADD_RULE), its
-    CONFIG_CHANGE count, its SYSCALL's fixed prefix (a0-a3 as %lx text, items, per, success, exit; `parse` when it
-    did not parse), and its PROCTITLE's length."""
+    """M09 (C10-28): each install group from the record that claimed its install request (Task 22f) to its close:
+    which request (0 AUDIT_SET, 1 AUDIT_ADD_RULE), whether it closed, its CONFIG_CHANGE count, its SYSCALL's fixed
+    prefix (a0-a3 as %lx text, items, per, success, exit; `parse` when it did not parse), its PROCTITLE's length, and
+    (Task 22f, S2-R102) its records' counts by kind (`kinds` ascending, `counts` beside them) and, for its first
+    AUDIT_EXECVE, the argc, the field names and whether a0-a2 matched the owner's own argv (never the text)."""
     groups = _events_of(composed)['installGroups']
     return {'groups': [dict({name: _optional_token(row[name]) for name in ('a0', 'a1', 'a2', 'a3', 'per', 'success',
                                                                            'parse')},
                             install=row['install'], configs=row['configs'], items=row['items'], exit=row['exit'],
-                            proctitleBytes=row['proctitleBytes'], proctitleHex=row['proctitleHex'])
+                            proctitleBytes=row['proctitleBytes'], proctitleHex=row['proctitleHex'],
+                            closed=row['closed'] is True, kinds=list(row['kinds']), counts=list(row['counts']),
+                            execveArgc=row['execveArgc'],
+                            execveFields=(None if row['execveFields'] is None
+                                          else [_token(name) for name in row['execveFields']]),
+                            argvMatch=None if row['argvMatch'] is None else row['argvMatch'] is True)
                        for row in groups]}
 
 
